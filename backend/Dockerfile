@@ -39,4 +39,7 @@ USER opspilot
 
 EXPOSE 8000
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=2s --retries=3 \
+    CMD ["python", "-c", "import http.client, json; conn = http.client.HTTPConnection('127.0.0.1', 8000, timeout=3); conn.request('GET', '/health'); response = conn.getresponse(); raise SystemExit(0 if response.status == 200 and json.load(response).get('status') == 'healthy' else 1)"]
+
 CMD ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
