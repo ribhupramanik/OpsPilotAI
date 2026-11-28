@@ -21,6 +21,7 @@ def test_create_app_uses_provided_settings():
     assert application.title == "OpsPilot Test"
     assert application.version == "0.2.0"
     assert application.debug is True
+    assert application.state.settings is settings
 
 
 def test_create_app_uses_default_settings(monkeypatch):
