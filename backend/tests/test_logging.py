@@ -1,6 +1,8 @@
 import json
 import logging
 
+import pytest
+
 
 def test_json_formatter_produces_structured_log():
     from app.core.logging import JsonFormatter
@@ -111,3 +113,105 @@ def test_json_formatter_excludes_unapproved_context_fields():
     assert "secret-password" not in formatted_log
     assert "secret-api-key" not in formatted_log
     assert "secret-token" not in formatted_log
+
+
+@pytest.fixture
+def isolated_opspilot_logger():
+    logger = logging.getLogger("opspilot")
+
+    original_handlers = logger.handlers[:]
+    original_level = logger.level
+    original_propagate = logger.propagate
+
+    logger.handlers = []
+
+    try:
+        yield logger
+    finally:
+        for handler in logger.handlers[:]:
+            logger.removeHandler(handler)
+            handler.close()
+
+        logger.handlers = original_handlers
+        logger.setLevel(original_level)
+        logger.propagate = original_propagate
+
+
+def test_configure_logging_sets_requested_level(
+    isolated_opspilot_logger,
+):
+    from app.core.logging import configure_logging
+
+    configure_logging("WARNING")
+
+    assert isolated_opspilot_logger.level == logging.WARNING
+    assert isolated_opspilot_logger.propagate is False
+
+
+def test_configure_logging_outputs_structured_json(
+    isolated_opspilot_logger,
+    capsys,
+):
+    from app.core.logging import configure_logging
+
+    configure_logging("INFO")
+
+    logger = logging.getLogger("opspilot.demo")
+    logger.info("Application started")
+
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+
+    assert result["level"] == "INFO"
+    assert result["service"] == "opspilot-api"
+    assert result["logger"] == "opspilot.demo"
+    assert result["message"] == "Application started"
+
+
+def test_configure_logging_filters_lower_priority_messages(
+    isolated_opspilot_logger,
+    capsys,
+):
+    from app.core.logging import configure_logging
+
+    configure_logging("WARNING")
+
+    logger = logging.getLogger("opspilot.demo")
+
+    logger.debug("Debug message")
+    logger.info("Info message")
+    logger.warning("Warning message")
+    logger.error("Error message")
+
+    captured = capsys.readouterr()
+
+    records = [json.loads(line) for line in captured.out.splitlines()]
+
+    assert len(records) == 2
+    assert [record["level"] for record in records] == [
+        "WARNING",
+        "ERROR",
+    ]
+
+
+def test_configure_logging_does_not_duplicate_handlers(
+    isolated_opspilot_logger,
+    capsys,
+):
+    from app.core.logging import configure_logging
+
+    configure_logging("INFO")
+    configure_logging("DEBUG")
+    configure_logging("DEBUG")
+
+    assert len(isolated_opspilot_logger.handlers) == 1
+    assert isolated_opspilot_logger.level == logging.DEBUG
+
+    logger = logging.getLogger("opspilot.demo")
+    logger.info("Single log message")
+
+    captured = capsys.readouterr()
+    records = captured.out.splitlines()
+
+    assert len(records) == 1
+    assert json.loads(records[0])["message"] == "Single log message"

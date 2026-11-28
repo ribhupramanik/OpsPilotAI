@@ -1,5 +1,6 @@
 import json
 import logging
+import sys
 from datetime import UTC, datetime
 
 ALLOWED_CONTEXT_FIELDS = (
@@ -33,3 +34,19 @@ class JsonFormatter(logging.Formatter):
                 payload[field] = getattr(record, field)
 
         return json.dumps(payload, ensure_ascii=False)
+
+
+def configure_logging(log_level: str = "INFO") -> None:
+    logger = logging.getLogger("opspilot")
+    logger.setLevel(log_level)
+    logger.propagate = False
+
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
+
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setLevel(log_level)
+    handler.setFormatter(JsonFormatter())
+
+    logger.addHandler(handler)
