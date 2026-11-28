@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
+from app.middleware.http_logging import HTTPLoggingMiddleware
 from app.middleware.request_id import RequestIDMiddleware
 
 
@@ -51,7 +52,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     application.state.settings = settings
+
+    application.add_middleware(HTTPLoggingMiddleware)
     application.add_middleware(RequestIDMiddleware)
+
     application.include_router(api_router)
 
     return application
