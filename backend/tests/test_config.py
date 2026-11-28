@@ -57,3 +57,51 @@ def test_settings_reject_invalid_debug_value(monkeypatch):
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+def test_settings_load_values_from_env_file(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "OPSPILOT_APP_NAME=OpsPilot Test\n"
+        "OPSPILOT_ENVIRONMENT=testing\n"
+        "OPSPILOT_DEBUG=true\n"
+        "OPSPILOT_LOG_LEVEL=DEBUG\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=env_file)
+
+    assert settings.app_name == "OpsPilot Test"
+    assert settings.environment == "testing"
+    assert settings.debug is True
+    assert settings.log_level == "DEBUG"
+
+
+def test_environment_variables_override_env_file(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "OPSPILOT_ENVIRONMENT=development\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("OPSPILOT_ENVIRONMENT", "production")
+
+    settings = Settings(_env_file=env_file)
+
+    assert settings.environment == "production"
+
+
+def test_get_settings_returns_cached_instance(monkeypatch):
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("OPSPILOT_ENVIRONMENT", "testing")
+
+    try:
+        first_settings = get_settings()
+        second_settings = get_settings()
+
+        assert first_settings is second_settings
+        assert first_settings.environment == "testing"
+    finally:
+        get_settings.cache_clear()
