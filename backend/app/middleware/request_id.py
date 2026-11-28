@@ -3,6 +3,8 @@ from uuid import uuid4
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.request_context import reset_request_id, set_request_id
+
 
 class RequestIDMiddleware:
     def __init__(self, app: ASGIApp) -> None:
@@ -22,6 +24,8 @@ class RequestIDMiddleware:
 
         scope.setdefault("state", {})["request_id"] = request_id
 
+        token = set_request_id(request_id)
+
         async def send_with_request_id(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
@@ -29,4 +33,7 @@ class RequestIDMiddleware:
 
             await send(message)
 
-        await self.app(scope, receive, send_with_request_id)
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            reset_request_id(token)

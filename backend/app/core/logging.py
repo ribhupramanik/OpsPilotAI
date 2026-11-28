@@ -3,6 +3,8 @@ import logging
 import sys
 from datetime import UTC, datetime
 
+from app.core.request_context import get_request_id
+
 ALLOWED_CONTEXT_FIELDS = (
     "event",
     "request_id",
@@ -32,6 +34,11 @@ class JsonFormatter(logging.Formatter):
         for field in ALLOWED_CONTEXT_FIELDS:
             if hasattr(record, field):
                 payload[field] = getattr(record, field)
+
+        request_id = get_request_id()
+
+        if request_id is not None:
+            payload["request_id"] = request_id
 
         return json.dumps(payload, ensure_ascii=False)
 
