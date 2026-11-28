@@ -1,7 +1,11 @@
 import json
 import logging
+from unittest.mock import Mock
 
 import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
 
 
 def test_json_formatter_produces_structured_log():
@@ -215,3 +219,98 @@ def test_configure_logging_does_not_duplicate_handlers(
 
     assert len(records) == 1
     assert json.loads(records[0])["message"] == "Single log message"
+
+
+def test_application_configures_logging_during_startup(
+    isolated_opspilot_logger,
+    monkeypatch,
+):
+    from app import main
+
+    configure_logging_mock = Mock()
+
+    monkeypatch.setattr(
+        main,
+        "configure_logging",
+        configure_logging_mock,
+    )
+
+    settings = Settings(
+        environment="testing",
+        log_level="DEBUG",
+        _env_file=None,
+    )
+
+    application = main.create_app(settings)
+
+    configure_logging_mock.assert_not_called()
+
+    with TestClient(application):
+        configure_logging_mock.assert_called_once_with("DEBUG")
+
+
+def test_application_emits_structured_lifecycle_logs(
+    isolated_opspilot_logger,
+    capsys,
+):
+    from app.main import create_app
+
+    settings = Settings(
+        environment="testing",
+        log_level="INFO",
+        _env_file=None,
+    )
+
+    application = create_app(settings)
+
+    with TestClient(application):
+        startup_output = capsys.readouterr()
+
+        startup_records = [json.loads(line) for line in startup_output.out.splitlines()]
+
+        assert len(startup_records) == 1
+        assert startup_records[0]["level"] == "INFO"
+        assert startup_records[0]["logger"] == "opspilot.application"
+        assert startup_records[0]["event"] == "application_started"
+        assert startup_records[0]["message"] == "Application started"
+
+    shutdown_output = capsys.readouterr()
+
+    shutdown_records = [json.loads(line) for line in shutdown_output.out.splitlines()]
+
+    assert len(shutdown_records) == 1
+    assert shutdown_records[0]["level"] == "INFO"
+    assert shutdown_records[0]["logger"] == "opspilot.application"
+    assert shutdown_records[0]["event"] == "application_stopped"
+    assert shutdown_records[0]["message"] == "Application stopped"
+    assert isolated_opspilot_logger.handlers == []
+
+
+def test_application_respects_configured_log_level(
+    isolated_opspilot_logger,
+    capsys,
+):
+    from app.main import create_app
+
+    settings = Settings(
+        environment="testing",
+        log_level="WARNING",
+        _env_file=None,
+    )
+
+    application = create_app(settings)
+
+    with TestClient(application):
+        logger = logging.getLogger("opspilot.demo")
+
+        logger.debug("Debug message")
+        logger.info("Info message")
+        logger.warning("Warning message")
+
+    captured = capsys.readouterr()
+
+    records = [json.loads(line) for line in captured.out.splitlines()]
+
+    assert len(records) == 1
+    assert records[0]["level"] == "WARNING"
+    assert records[0]["message"] == "Warning message"
