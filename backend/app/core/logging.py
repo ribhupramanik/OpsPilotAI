@@ -3,6 +3,10 @@ import logging
 import sys
 from datetime import UTC, datetime
 
+from app.core.log_sanitization import (
+    sanitize_context_value,
+    sanitize_text,
+)
 from app.core.request_context import get_request_id
 
 ALLOWED_CONTEXT_FIELDS = (
@@ -28,20 +32,27 @@ class JsonFormatter(logging.Formatter):
             "timestamp": timestamp,
             "level": record.levelname,
             "service": "opspilot-api",
-            "logger": record.name,
-            "message": record.getMessage(),
+            "logger": sanitize_text(record.name),
+            "message": sanitize_text(record.getMessage()),
         }
 
         for field in ALLOWED_CONTEXT_FIELDS:
-            if hasattr(record, field):
-                payload[field] = getattr(record, field)
+            value = getattr(record, field, None)
+            sanitized_value = sanitize_context_value(field, value)
+
+            if sanitized_value is not None:
+                payload[field] = sanitized_value
 
         request_id = get_request_id()
 
         if request_id is not None:
-            payload["request_id"] = request_id
+            payload["request_id"] = sanitize_text(request_id)
 
-        return json.dumps(payload, ensure_ascii=False)
+        return json.dumps(
+            payload,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
 
 
 def configure_logging(log_level: str = "INFO") -> None:
