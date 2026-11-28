@@ -1,11 +1,13 @@
 from fastapi import APIRouter
 
+from app.schemas.health import HealthResponse
+
 router = APIRouter(tags=["Health"])
 
 
-@router.get("/health")
-def health_check() -> dict[str, str]:
-    return {
-        "status": "healthy",
-        "service": "opspilot-api",
-    }
+@router.get("/health", response_model=HealthResponse)
+def health_check() -> HealthResponse:
+    return HealthResponse(
+        status="healthy",
+        service="opspilot-api",
+    )
