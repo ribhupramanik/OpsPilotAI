@@ -1,60 +1,228 @@
-## Running with Docker
+# OpsPilotAI
+
+[![OpsPilotAI CI](https://github.com/ribhupramanik/OpsPilotAI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ribhupramanik/OpsPilotAI/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.12.16-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.165.0-009688)
+![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED)
+![Coverage](https://img.shields.io/badge/Statement%20Coverage-100%25-brightgreen)
+![Status](https://img.shields.io/badge/Status-In%20Development-orange)
+
+## Overview
+
+OpsPilotAI is an agentic DevOps incident investigation and remediation system designed to detect operational incidents, collect infrastructure evidence, identify potential root causes, propose remediation strategies, and verify system recovery.
+
+The project aims to combine large language models, agentic workflows, infrastructure observability, and controlled automation to assist DevOps engineers in investigating and resolving operational failures.
+
+The system is being developed with an emphasis on reliability, security, explainability, human oversight, and test-driven development.
+
+## Current Features
+
+- Modular FastAPI backend architecture
+- Centralized and validated application configuration
+- Structured JSON application logging
+- Request correlation using UUID-based identifiers
+- Concurrent request context isolation
+- HTTP request logging and execution duration tracking
+- Structured exception handling and failure correlation
+- Sensitive credential pattern redaction
+- Application lifecycle logging
+- Multi-stage Docker builds
+- Non-root container execution
+- Automated container health checks
+- Docker Compose orchestration
+- Automated container smoke testing
+- Pinned production and development dependencies
+- GitHub Actions continuous integration
+
+## Planned Agentic Capabilities
+
+- Automated infrastructure incident detection
+- Operational metrics and log collection
+- Multi-step AI-powered incident investigation
+- Evidence-based root cause analysis
+- Automated remediation planning
+- Human approval before remediation execution
+- Controlled infrastructure remediation
+- Post-remediation recovery verification
+- Incident reports and investigation timelines
+- Agent performance evaluation and benchmarking
+
+## Technology Stack
+
+### Currently Implemented
+
+| Component               | Technology        |
+| ----------------------- | ----------------- |
+| Programming Language    | Python 3.12.16    |
+| Backend Framework       | FastAPI           |
+| ASGI Server             | Uvicorn           |
+| Configuration           | Pydantic Settings |
+| Validation              | Pydantic          |
+| Testing                 | Pytest            |
+| Test Coverage           | Pytest-cov        |
+| Linting and Formatting  | Ruff              |
+| Containerization        | Docker            |
+| Container Orchestration | Docker Compose    |
+| Continuous Integration  | GitHub Actions    |
+
+### Planned Technologies
+
+| Component                      | Technology                                |
+| ------------------------------ | ----------------------------------------- |
+| Agentic Workflow               | LangGraph                                 |
+| LLM Integration                | Groq / Provider-independent LLM interface |
+| Database                       | PostgreSQL                                |
+| ORM                            | SQLAlchemy                                |
+| Database Migrations            | Alembic                                   |
+| Background Task Infrastructure | Redis                                     |
+| Metrics Collection             | Prometheus                                |
+| Log Aggregation                | Loki                                      |
+| Infrastructure Visualization   | Grafana                                   |
+| Frontend                       | React and Vite                            |
+
+## Planned Incident Investigation Workflow
+
+```mermaid
+flowchart TD
+    A[Incident Detection] --> B[Evidence Collection]
+    B --> C[Agentic Investigation]
+    C --> D[Root Cause Analysis]
+    D --> E[Remediation Planning]
+    E --> F{Human Approval}
+    F -->|Approved| G[Controlled Execution]
+    F -->|Rejected| H[Manual Review]
+    G --> I[Recovery Verification]
+    I --> J[Incident Report]
+```
+
+The above diagram represents the target architecture. Agentic investigation and remediation capabilities are planned for subsequent development phases.
+
+## Project Structure
+
+```text
+OpsPilotAI/
+├── .github/
+│   └── workflows/
+│       └── ci.yml
+├── backend/
+│   ├── app/
+│   │   ├── api/
+│   │   │   ├── routes/
+│   │   │   └── router.py
+│   │   ├── core/
+│   │   │   ├── config.py
+│   │   │   ├── logging.py
+│   │   │   ├── log_sanitization.py
+│   │   │   └── request_context.py
+│   │   ├── middleware/
+│   │   │   ├── http_logging.py
+│   │   │   └── request_id.py
+│   │   ├── schemas/
+│   │   └── main.py
+│   ├── tests/
+│   ├── .dockerignore
+│   ├── Dockerfile
+│   ├── pyproject.toml
+│   ├── requirements.txt
+│   └── requirements-dev.txt
+├── scripts/
+│   └── container_smoke_test.py
+├── .env.example
+├── .gitignore
+├── compose.yaml
+└── README.md
+```
+
+## Getting Started
 
 ### Prerequisites
 
+- Python 3.12.16
+- Git
 - Docker Engine or Docker Desktop
 - Docker Compose with support for `--wait`
-- Python 3.12 for running the automated smoke test
 
-### Build and start the application
+### Clone the Repository
+
+```bash
+git clone https://github.com/ribhupramanik/OpsPilotAI.git
+cd OpsPilotAI
+```
+
+## Local Development
+
+### Create a Virtual Environment
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+```
+
+### Install Dependencies
+
+```bash
+python -m pip install -r backend/requirements-dev.txt
+python -m pip check
+```
+
+### Configure Environment Variables
+
+```bash
+cp .env.example .env
+```
+
+The application supports the following configuration variables:
+
+| Variable               | Default     |
+| ---------------------- | ----------- |
+| `OPSPILOT_APP_NAME`    | OpsPilot AI |
+| `OPSPILOT_APP_VERSION` | 0.1.0       |
+| `OPSPILOT_ENVIRONMENT` | development |
+| `OPSPILOT_DEBUG`       | false       |
+| `OPSPILOT_LOG_LEVEL`   | INFO        |
+
+### Start the Development Server
+
+```bash
+cd backend
+
+python -m uvicorn app.main:app --reload --port 8000 --no-access-log
+```
+
+The application is available at:
+
+- Health endpoint: http://127.0.0.1:8000/health
+- Swagger documentation: http://127.0.0.1:8000/docs
+- OpenAPI schema: http://127.0.0.1:8000/openapi.json
+
+## Running with Docker
+
+### Build and Start the Application
 
 ```bash
 docker compose up -d --build --wait
 ```
 
-The API is available at:
+The containerized API is available at:
 
 - Health endpoint: http://127.0.0.1:8001/health
 - Swagger documentation: http://127.0.0.1:8001/docs
 - OpenAPI schema: http://127.0.0.1:8001/openapi.json
 
-### Container status and logs
+### Container Status and Logs
 
 ```bash
 docker compose ps
 docker compose logs -f api
 ```
 
-### Stop the application
+### Stop the Application
 
 ```bash
 docker compose down
 ```
 
-### Automated container smoke testing
-
-Stop the normal Compose application before running the smoke test.
-
-```bash
-docker compose down
-python scripts/container_smoke_test.py
-```
-
-The smoke test verifies:
-
-- Docker image build and container startup
-- Application health
-- Non-root execution and restricted Linux capabilities
-- Production environment configuration
-- Python dependency consistency
-- HTTP responses and request correlation IDs
-- Structured logging and sensitive query parameter exclusion
-- Graceful shutdown
-- Container and network cleanup
-
-Each smoke test execution uses a unique Docker Compose project name.
-
-### Container security
+### Container Security
 
 The backend container uses:
 
@@ -68,3 +236,182 @@ The backend container uses:
 - Credential pattern redaction
 - Container log rotation
 - HTTP-based health checks
+
+## API Endpoints
+
+| Method | Endpoint        | Description                       |
+| ------ | --------------- | --------------------------------- |
+| GET    | `/health`       | Application health status         |
+| GET    | `/docs`         | Interactive Swagger documentation |
+| GET    | `/openapi.json` | OpenAPI specification             |
+
+### Example Health Response
+
+```json
+{
+  "status": "healthy",
+  "service": "opspilot-api"
+}
+```
+
+HTTP responses generated through the application middleware include an `X-Request-ID` header for request correlation and operational tracing.
+
+## Structured Logging
+
+OpsPilotAI generates structured JSON application logs designed to support future automated incident investigation and operational evidence collection.
+
+Example HTTP request log:
+
+```json
+{
+  "timestamp": "2026-11-28T06:40:12.000000Z",
+  "level": "INFO",
+  "service": "opspilot-api",
+  "logger": "opspilot.http",
+  "message": "HTTP request completed",
+  "event": "http_request_completed",
+  "method": "GET",
+  "path": "/health",
+  "status_code": 200,
+  "duration_ms": 1.25,
+  "request_id": "15947067-cfab-4bf3-8ab6-e8575e563af1"
+}
+```
+
+The logging system supports:
+
+- Automatic request correlation
+- Request execution duration measurement
+- Dynamic severity classification
+- Application startup and shutdown events
+- Exception type identification
+- Credential pattern redaction
+- Structured metadata validation
+- Sensitive query parameter exclusion
+
+Log sanitization is implemented as a defence-in-depth mechanism and is not a substitute for avoiding sensitive data exposure at its source.
+
+## Testing and Code Quality
+
+OpsPilotAI follows an incremental test-driven development approach.
+
+### Run Backend Tests
+
+From the project root:
+
+```bash
+cd backend
+python -m pytest -v
+```
+
+### Run Tests with Coverage Enforcement
+
+```bash
+python -m pytest \
+  --cov=app \
+  --cov-report=term-missing \
+  --cov-fail-under=100 \
+  -v
+```
+
+### Verify Linting and Formatting
+
+From the project root:
+
+```bash
+python -m ruff check --config backend/pyproject.toml backend/ scripts/
+
+python -m ruff format --config backend/pyproject.toml --check backend/ scripts/
+```
+
+### Automated Container Smoke Testing
+
+Stop the normal Compose application before running the smoke test.
+
+```bash
+docker compose down
+python scripts/container_smoke_test.py
+```
+
+The smoke test verifies:
+
+- Docker Compose configuration
+- Docker image build and container startup
+- Application health
+- Non-root execution and restricted Linux capabilities
+- Container log rotation
+- Production environment configuration
+- Python dependency consistency
+- HTTP responses and request correlation IDs
+- Structured logging and sensitive query parameter exclusion
+- Graceful shutdown
+- Container and network cleanup
+
+Each smoke test execution uses a unique Docker Compose project name.
+
+### Current Verification Results
+
+| Verification                        | Result     |
+| ----------------------------------- | ---------- |
+| Backend tests                       | 57 passing |
+| Application statement coverage      | 100%       |
+| Container smoke test checks         | 12 passing |
+| Ruff linting                        | Passing    |
+| Ruff formatting                     | Passing    |
+| Linux ARM64 container compatibility | Verified   |
+| Linux AMD64 container compatibility | Verified   |
+| CI failure detection                | Verified   |
+
+## Dependency Management
+
+OpsPilotAI uses Python 3.12.16 with explicitly pinned direct and transitive dependencies.
+
+- `backend/requirements.txt`: Production dependencies
+- `backend/requirements-dev.txt`: Production and development dependencies
+- Docker uses a digest-pinned Python base image
+
+Dependency updates should be deliberate and verified through the backend test suite, Docker smoke tests, and GitHub Actions CI.
+
+## Continuous Integration
+
+GitHub Actions automatically verifies pushes to `main` and pull requests targeting `main`.
+
+The workflow consists of two independent jobs.
+
+### Backend Quality and Tests
+
+- Python environment setup
+- Dependency installation and consistency verification
+- Ruff linting
+- Ruff formatting
+- Pytest unit and integration tests
+- 100% statement coverage enforcement
+
+### Docker Build and Smoke Tests
+
+- Docker environment verification
+- Docker Compose configuration validation
+- Linux AMD64 image build
+- Automated container smoke testing
+- Container architecture verification
+
+The CI pipeline has also been tested against an intentionally failing test on a temporary branch to verify regression detection.
+
+## Development Roadmap
+
+| Phase   | Description                                      | Status             |
+| ------- | ------------------------------------------------ | ------------------ |
+| Phase 1 | Project foundation, logging, Docker and CI       | Final verification |
+| Phase 2 | DevOps infrastructure sandbox                    | Planned            |
+| Phase 3 | Incident detection and evidence collection       | Planned            |
+| Phase 4 | Agentic investigation and root cause analysis    | Planned            |
+| Phase 5 | Remediation planning and human approval          | Planned            |
+| Phase 6 | Controlled execution and recovery verification   | Planned            |
+| Phase 7 | Agent evaluation and benchmarking                | Planned            |
+| Phase 8 | Dashboard, deployment and portfolio presentation | Planned            |
+
+## Project Status
+
+OpsPilotAI is currently under active development.
+
+The application foundation, structured logging system, container infrastructure, automated testing, and continuous integration pipeline have been implemented. Infrastructure monitoring, incident investigation, and agentic remediation capabilities will be introduced incrementally in subsequent development phases.
