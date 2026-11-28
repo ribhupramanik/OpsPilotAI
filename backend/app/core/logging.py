@@ -12,6 +12,7 @@ ALLOWED_CONTEXT_FIELDS = (
     "path",
     "status_code",
     "duration_ms",
+    "error_type",
 )
 
 
