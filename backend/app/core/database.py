@@ -1,4 +1,5 @@
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import URL, Engine
@@ -33,10 +34,23 @@ def create_database_engine(settings: DatabaseSettings) -> Engine:
 
 
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:
-    raise NotImplementedError
+    return sessionmaker(
+        bind=engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
 
 
+@contextmanager
 def session_scope(
     factory: sessionmaker[Session],
-) -> AbstractContextManager[Session]:
-    raise NotImplementedError
+) -> Iterator[Session]:
+    session = factory()
+
+    try:
+        yield session
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
