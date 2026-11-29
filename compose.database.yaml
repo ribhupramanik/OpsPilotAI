@@ -1,5 +1,17 @@
 services:
   api:
+    environment:
+      OPSPILOT_DATABASE_ENABLED: "true"
+      OPSPILOT_POSTGRES_HOST: postgres
+      OPSPILOT_POSTGRES_PORT: "5432"
+      OPSPILOT_POSTGRES_DATABASE: opspilot
+      OPSPILOT_POSTGRES_USERNAME: opspilot_app
+      OPSPILOT_POSTGRES_APP_PASSWORD: "${OPSPILOT_POSTGRES_APP_PASSWORD:?PostgreSQL application password is required}"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
     networks:
       - control
 

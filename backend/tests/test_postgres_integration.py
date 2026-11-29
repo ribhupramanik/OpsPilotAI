@@ -3,6 +3,7 @@ import secrets
 import subprocess
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -51,7 +52,7 @@ def postgres_infrastructure():
             input=input_sql,
             text=True,
             check=True,
-            timeout=120,
+            timeout=300,
         )
 
     settings = DatabaseSettings(
@@ -215,6 +216,73 @@ def test_postgres_outage_detection_and_recovery(
 
         assert initial_response.status_code == 200
         assert initial_response.json()["database"] == "available"
+
+        compose("stop", "postgres")
+
+        try:
+            outage_response = client.get("/ready")
+
+            assert outage_response.status_code == 503
+            assert outage_response.json() == {
+                "status": "not_ready",
+                "service": "opspilot-api",
+                "database": "unavailable",
+            }
+
+            assert client.get("/health").status_code == 200
+        finally:
+            compose(
+                "up",
+                "-d",
+                "--wait",
+                "--wait-timeout",
+                "90",
+                "postgres",
+            )
+
+        recovered_response = client.get("/ready")
+
+        assert recovered_response.status_code == 200
+        assert recovered_response.json() == {
+            "status": "ready",
+            "service": "opspilot-api",
+            "database": "available",
+        }
+
+        assert client.get("/health").status_code == 200
+
+
+def test_containerized_api_database_integration(
+    postgres_infrastructure,
+):
+    _, compose = postgres_infrastructure
+
+    compose(
+        "up",
+        "-d",
+        "--build",
+        "--wait",
+        "--wait-timeout",
+        "90",
+        "api",
+    )
+
+    with httpx.Client(
+        base_url="http://127.0.0.1:8001",
+        timeout=15.0,
+        trust_env=False,
+    ) as client:
+        health_response = client.get("/health")
+        readiness_response = client.get("/ready")
+
+        assert health_response.status_code == 200
+        assert readiness_response.status_code == 200
+
+        assert readiness_response.json() == {
+            "status": "ready",
+            "service": "opspilot-api",
+            "database": "available",
+        }
 
         compose("stop", "postgres")
 
