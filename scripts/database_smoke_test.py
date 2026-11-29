@@ -198,6 +198,8 @@ def verify_missing_password_rejected() -> None:
 
 def verify_database_runtime() -> None:
     project = f"opspilot-db-smoke-{uuid4().hex[:12]}"
+    client_name = f"{project}-client"
+    network_name = f"{project}_control"
     password = secrets.token_hex(24)
     migrator_password = secrets.token_hex(24)
     app_password = secrets.token_hex(24)
@@ -365,6 +367,46 @@ def verify_database_runtime() -> None:
         )
 
         return json.loads(result.stdout)[0]
+
+    def peer_sql(
+        image: str,
+        statement: str,
+        wrong_password: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        return run_command(
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            client_name,
+            "--network",
+            network_name,
+            "--env",
+            "OPSPILOT_POSTGRES_APP_PASSWORD",
+            "--entrypoint",
+            "sh",
+            image,
+            "-ec",
+            (
+                'export PGPASSWORD="$OPSPILOT_POSTGRES_APP_PASSWORD"; '
+                'if [ "$1" = "wrong" ]; then '
+                'export PGPASSWORD="intentionally-incorrect-password"; '
+                "fi; "
+                "export PGCONNECT_TIMEOUT=5; "
+                "exec psql "
+                "-X -Atq "
+                "-h postgres "
+                "-p 5432 "
+                "-U opspilot_app "
+                "-d opspilot "
+                '-w -v ON_ERROR_STOP=1 -c "$2"'
+            ),
+            "sh",
+            "wrong" if wrong_password else "correct",
+            statement,
+            allow_failure=wrong_password,
+            timeout=120,
+        )
 
     try:
         dc(
@@ -670,7 +712,141 @@ def verify_database_runtime() -> None:
 
         print("PASS: Migration role table removal permissions")
 
+        dc(
+            "up",
+            "-d",
+            "--build",
+            "--wait",
+            "--wait-timeout",
+            "60",
+            "api",
+            timeout=600,
+        )
+
+        api_id = dc("ps", "-q", "api").stdout.strip()
+
+        require(
+            bool(api_id),
+            "OpsPilotAI API container not found",
+        )
+
+        api_container = inspect_container(api_id)
+        postgres_container = inspect_container(get_container_id())
+
+        api_networks = api_container["NetworkSettings"]["Networks"]
+        postgres_networks = postgres_container["NetworkSettings"]["Networks"]
+
+        require(
+            set(api_networks) == {network_name},
+            "API container has unexpected network membership",
+        )
+
+        require(
+            set(postgres_networks) == {network_name},
+            "PostgreSQL container has unexpected network membership",
+        )
+
+        require(
+            api_networks[network_name]["NetworkID"]
+            == postgres_networks[network_name]["NetworkID"],
+            "API and PostgreSQL are not connected to the same network",
+        )
+
+        print("PASS: Dedicated control plane network membership")
+
+        port_bindings = postgres_container["HostConfig"]["PortBindings"]
+
+        require(
+            port_bindings.get("5432/tcp")
+            == [
+                {
+                    "HostIp": "127.0.0.1",
+                    "HostPort": "5433",
+                }
+            ],
+            "PostgreSQL port is not restricted to localhost",
+        )
+
+        print("PASS: PostgreSQL localhost-only port binding")
+
+        result = dc(
+            "exec",
+            "-T",
+            "api",
+            "python",
+            "-c",
+            (
+                "import socket\n"
+                "socket.getaddrinfo('postgres', 5432)\n"
+                "with socket.create_connection("
+                "('postgres', 5432), timeout=5):\n"
+                "    print('connected')\n"
+            ),
+        )
+
+        require(
+            result.stdout.strip() == "connected",
+            "API could not establish a connection to PostgreSQL",
+        )
+
+        print("PASS: API-to-PostgreSQL DNS and TCP connectivity")
+
+        postgres_image = postgres_container["Config"]["Image"]
+
+        result = peer_sql(
+            postgres_image,
+            "SELECT current_user, current_database();",
+        )
+
+        require(
+            result.stdout.strip() == "opspilot_app|opspilot",
+            "Inter-container database authentication failed",
+        )
+
+        print("PASS: Inter-container application role authentication")
+
+        result = peer_sql(
+            postgres_image,
+            "SELECT 1;",
+            wrong_password=True,
+        )
+
+        require(
+            result.returncode != 0,
+            "Incorrect inter-container database password was accepted",
+        )
+
+        require(
+            "password authentication failed" in result.stderr.lower(),
+            "Inter-container authentication failed for an unexpected reason",
+        )
+
+        print("PASS: Incorrect inter-container password rejected")
+
+        api_environment_keys = {
+            entry.split("=", 1)[0] for entry in api_container["Config"]["Env"]
+        }
+
+        for credential in (
+            "POSTGRES_PASSWORD",
+            "OPSPILOT_POSTGRES_PASSWORD",
+            "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        ):
+            require(
+                credential not in api_environment_keys,
+                f"Privileged database credential exposed to API: {credential}",
+            )
+
+        print("PASS: Privileged database credentials excluded from API")
+
     finally:
+        run_command(
+            "docker",
+            "rm",
+            "-f",
+            client_name,
+            allow_failure=True,
+        )
         dc("down", "--volumes", timeout=90)
 
         label = f"label=com.docker.compose.project={project}"
@@ -704,6 +880,19 @@ def verify_database_runtime() -> None:
         require(not containers, "Database smoke test containers remain")
         require(not networks, "Database smoke test networks remain")
         require(not volumes, "Database smoke test volumes remain")
+
+        clients = run_command(
+            "docker",
+            "ps",
+            "-aq",
+            "--filter",
+            f"name={client_name}",
+        ).stdout.strip()
+
+        require(
+            not clients,
+            "Temporary PostgreSQL client containers remain",
+        )
 
         print("PASS: Database container, network and volume cleanup")
 
