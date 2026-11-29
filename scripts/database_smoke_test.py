@@ -154,10 +154,14 @@ def verify_missing_password_rejected() -> None:
 def verify_database_runtime() -> None:
     project = f"opspilot-db-smoke-{uuid4().hex[:12]}"
     password = secrets.token_hex(24)
+    migrator_password = secrets.token_hex(24)
+    app_password = secrets.token_hex(24)
 
     environment = {
         **os.environ,
         "OPSPILOT_POSTGRES_PASSWORD": password,
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD": migrator_password,
+        "OPSPILOT_POSTGRES_APP_PASSWORD": app_password,
     }
 
     compose_command = (
@@ -184,10 +188,17 @@ def verify_database_runtime() -> None:
         )
 
         if result.returncode != 0 and not allow_failure:
-            error = result.stderr.replace(
+            error = result.stderr
+
+            for credential in (
                 password,
-                "[REDACTED]",
-            )
+                migrator_password,
+                app_password,
+            ):
+                error = error.replace(
+                    credential,
+                    "[REDACTED]",
+                )
 
             raise RuntimeError(
                 f"Command failed with exit code {result.returncode}\n{error}"
@@ -237,6 +248,59 @@ def verify_database_runtime() -> None:
 
     def query(statement: str) -> str:
         return sql("-Atc", statement).stdout.strip()
+
+    def role_sql(
+        role: str,
+        statement: str,
+        allow_failure: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        return dc(
+            "exec",
+            "-T",
+            "postgres",
+            "sh",
+            "-ec",
+            (
+                'case "$1" in '
+                "opspilot_migrator) "
+                'export PGPASSWORD="$OPSPILOT_POSTGRES_MIGRATOR_PASSWORD";; '
+                "opspilot_app) "
+                'export PGPASSWORD="$OPSPILOT_POSTGRES_APP_PASSWORD";; '
+                "*) exit 2;; "
+                "esac; "
+                "exec psql "
+                "-X -Atq "
+                "-h 127.0.0.1 "
+                '-U "$1" '
+                '-d "$POSTGRES_DB" '
+                "-w -v ON_ERROR_STOP=1 "
+                '-v VERBOSITY=verbose -c "$2"'
+            ),
+            "sh",
+            role,
+            statement,
+            allow_failure=allow_failure,
+        )
+
+    def role_query(role: str, statement: str) -> str:
+        return role_sql(role, statement).stdout.strip()
+
+    def require_permission_denied(statement: str) -> None:
+        result = role_sql(
+            "opspilot_app",
+            statement,
+            allow_failure=True,
+        )
+
+        require(
+            result.returncode != 0,
+            f"Application role unexpectedly permitted: {statement}",
+        )
+
+        require(
+            "42501" in result.stderr,
+            f"Operation failed for an unexpected reason: {statement}",
+        )
 
     def get_container_id() -> str:
         container_id = dc("ps", "-q", "postgres").stdout.strip()
@@ -398,6 +462,168 @@ def verify_database_runtime() -> None:
         )
 
         print("PASS: PostgreSQL resource limits")
+
+        require(
+            query(
+                "SELECT COUNT(*) FROM pg_roles "
+                "WHERE rolname IN "
+                "('opspilot_migrator', 'opspilot_app');"
+            )
+            == "2",
+            "Required restricted PostgreSQL roles are missing",
+        )
+
+        print("PASS: Restricted PostgreSQL roles exist")
+
+        require(
+            query(
+                "SELECT COUNT(*) FROM pg_roles "
+                "WHERE rolname IN "
+                "('opspilot_migrator', 'opspilot_app') "
+                "AND rolcanlogin "
+                "AND NOT rolsuper "
+                "AND NOT rolcreatedb "
+                "AND NOT rolcreaterole "
+                "AND NOT rolreplication "
+                "AND NOT rolbypassrls;"
+            )
+            == "2",
+            "Restricted roles have incorrect administrative privileges",
+        )
+
+        require(
+            query(
+                "SELECT COUNT(*) FROM pg_auth_members "
+                "WHERE member IN ("
+                "SELECT oid FROM pg_roles "
+                "WHERE rolname IN "
+                "('opspilot_migrator', 'opspilot_app')"
+                ");"
+            )
+            == "0",
+            "Restricted roles have unexpected role memberships",
+        )
+
+        print("PASS: Restricted roles have no administrative privileges")
+
+        for role in (
+            "opspilot_migrator",
+            "opspilot_app",
+        ):
+            require(
+                role_query(role, "SELECT current_user;") == role,
+                f"Authentication failed for {role}",
+            )
+
+            require(
+                role_query(role, "SELECT current_database();") == "opspilot",
+                f"Incorrect database for {role}",
+            )
+
+        print("PASS: Independent restricted role authentication")
+
+        require(
+            query(
+                "SELECT pg_get_userbyid(nspowner) "
+                "FROM pg_namespace "
+                "WHERE nspname = 'opspilot';"
+            )
+            == "opspilot_migrator",
+            "Application schema has incorrect ownership",
+        )
+
+        role_sql(
+            "opspilot_migrator",
+            "CREATE TABLE opspilot.role_smoke_probe ("
+            "id BIGSERIAL PRIMARY KEY, "
+            "value TEXT NOT NULL"
+            ");",
+        )
+
+        role_sql(
+            "opspilot_migrator",
+            "ALTER TABLE opspilot.role_smoke_probe ADD COLUMN description TEXT;",
+        )
+
+        print("PASS: Migration role schema management permissions")
+
+        record_id = role_query(
+            "opspilot_app",
+            "INSERT INTO opspilot.role_smoke_probe (value) "
+            "VALUES ('initial_value') RETURNING id;",
+        )
+
+        require(
+            record_id == "1",
+            "Application role could not insert a record",
+        )
+
+        require(
+            role_query(
+                "opspilot_app",
+                "SELECT value FROM opspilot.role_smoke_probe WHERE id = 1;",
+            )
+            == "initial_value",
+            "Application role could not read a record",
+        )
+
+        require(
+            role_query(
+                "opspilot_app",
+                "UPDATE opspilot.role_smoke_probe "
+                "SET value = 'updated_value' "
+                "WHERE id = 1 RETURNING value;",
+            )
+            == "updated_value",
+            "Application role could not update a record",
+        )
+
+        require(
+            role_query(
+                "opspilot_app",
+                "DELETE FROM opspilot.role_smoke_probe WHERE id = 1 RETURNING id;",
+            )
+            == "1",
+            "Application role could not delete a record",
+        )
+
+        print("PASS: Application role CRUD and sequence permissions")
+
+        denied_statements = (
+            "CREATE TABLE opspilot.unauthorized_table (id INTEGER);",
+            "CREATE TABLE public.unauthorized_table (id INTEGER);",
+            "ALTER TABLE opspilot.role_smoke_probe ADD COLUMN unauthorized TEXT;",
+            "DROP TABLE opspilot.role_smoke_probe;",
+            "TRUNCATE TABLE opspilot.role_smoke_probe;",
+            "CREATE DATABASE unauthorized_database;",
+            "CREATE ROLE unauthorized_role;",
+            "CREATE SCHEMA unauthorized_schema;",
+            "CREATE TEMP TABLE unauthorized_temp (id INTEGER);",
+            "SET ROLE opspilot_admin;",
+            "SET ROLE opspilot_migrator;",
+        )
+
+        for statement in denied_statements:
+            require_permission_denied(statement)
+
+        print("PASS: Application role unauthorized operations rejected")
+
+        role_sql(
+            "opspilot_migrator",
+            "DROP TABLE opspilot.role_smoke_probe;",
+        )
+
+        require(
+            query(
+                "SELECT COUNT(*) FROM information_schema.tables "
+                "WHERE table_schema = 'opspilot' "
+                "AND table_name = 'role_smoke_probe';"
+            )
+            == "0",
+            "Migration role could not remove its own table",
+        )
+
+        print("PASS: Migration role table removal permissions")
 
     finally:
         dc("down", "--volumes", timeout=90)
