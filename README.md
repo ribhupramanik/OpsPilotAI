@@ -245,6 +245,108 @@ OpsPilotAI uses a dedicated PostgreSQL 16 database for control plane persistence
 
 The database infrastructure is configured separately from the base application through `compose.database.yaml`.
 
+### Database Integration
+
+OpsPilotAI uses SQLAlchemy 2.0 and Psycopg 3 for synchronous PostgreSQL connectivity.
+
+The database integration provides:
+
+- Application-scoped database engine and connection pool.
+- Request-scoped database sessions through FastAPI dependency injection.
+- Explicit transaction commits and automatic rollback on exceptions.
+- Guaranteed session cleanup attempts and engine disposal during application shutdown.
+- Environment-driven database activation.
+- Restricted application-role authentication.
+- Independent liveness and database readiness endpoints.
+- Database outage detection and connection recovery without restarting the API.
+
+#### Health and Readiness
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Application liveness |
+| `GET /ready` | Authenticated database connectivity |
+
+The readiness endpoint executes `SELECT 1` and returns HTTP 503 when PostgreSQL is unavailable or database connectivity has not been configured.
+
+Database activation is disabled by default and can be enabled using `OPSPILOT_DATABASE_ENABLED=true`.
+
+The database Docker Compose overlay automatically enables PostgreSQL connectivity using the restricted application role.
+
+#### PostgreSQL Integration Tests
+
+The integration suite verifies real database authentication, connection reuse, transaction persistence, rollback, outage detection and recovery, including communication between the containerized API and PostgreSQL.
+
+Run the integration tests from the backend directory:
+
+```bash
+OPSPILOT_RUN_POSTGRES_INTEGRATION=1 \
+python -m pytest tests/test_postgres_integration.py -v
+```
+
+Integration tests require Docker and available local ports 5433 and 8001. They create an isolated Docker Compose project with temporary credentials and storage, which are cleaned up after testing.
+
+The regular backend test suite does not require Docker.
+
+#### Current Verification
+
+- 106 regular backend tests.
+- 4 PostgreSQL integration tests.
+- 100% application statement coverage.
+- 12 container infrastructure smoke checks.
+- 23 PostgreSQL infrastructure smoke checks.
+
+### Database Integration
+
+OpsPilotAI uses SQLAlchemy 2.0 and Psycopg 3 for synchronous PostgreSQL connectivity.
+
+The database integration provides:
+
+- Application-scoped database engine and connection pool.
+- Request-scoped database sessions through FastAPI dependency injection.
+- Explicit transaction commits and automatic rollback on exceptions.
+- Guaranteed session cleanup attempts and engine disposal during application shutdown.
+- Environment-driven database activation.
+- Restricted application-role authentication.
+- Independent liveness and database readiness endpoints.
+- Database outage detection and connection recovery without restarting the API.
+
+#### Health and Readiness
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Application liveness |
+| `GET /ready` | Authenticated database connectivity |
+
+The readiness endpoint executes `SELECT 1` and returns HTTP 503 when PostgreSQL is unavailable or database connectivity has not been configured.
+
+Database activation is disabled by default and can be enabled using `OPSPILOT_DATABASE_ENABLED=true`.
+
+The database Docker Compose overlay automatically enables PostgreSQL connectivity using the restricted application role.
+
+#### PostgreSQL Integration Tests
+
+The integration suite verifies real database authentication, connection reuse, transaction persistence, rollback, outage detection and recovery, including communication between the containerized API and PostgreSQL.
+
+Run the integration tests from the backend directory:
+
+```bash
+OPSPILOT_RUN_POSTGRES_INTEGRATION=1 \
+python -m pytest tests/test_postgres_integration.py -v
+```
+
+Integration tests require Docker and available local ports 5433 and 8001. They create an isolated Docker Compose project with temporary credentials and storage, which are cleaned up after testing.
+
+The regular backend test suite does not require Docker.
+
+#### Current Verification
+
+- 106 regular backend tests.
+- 4 PostgreSQL integration tests.
+- 100% application statement coverage.
+- 12 container infrastructure smoke checks.
+- 23 PostgreSQL infrastructure smoke checks.
+
 ### Database Configuration
 
 | Property | Value |

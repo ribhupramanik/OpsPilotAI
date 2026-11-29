@@ -108,3 +108,19 @@ jobs:
 
       - name: Run PostgreSQL infrastructure smoke tests
         run: python scripts/database_smoke_test.py
+
+      - name: Install PostgreSQL integration test dependencies
+        working-directory: backend
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pip check
+
+      - name: Run PostgreSQL integration tests
+        working-directory: backend
+        env:
+          OPSPILOT_RUN_POSTGRES_INTEGRATION: "1"
+        run: |
+          python -m pytest \
+            tests/test_postgres_integration.py \
+            -v \
+            --tb=short
