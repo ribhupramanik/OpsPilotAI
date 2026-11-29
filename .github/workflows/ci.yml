@@ -107,10 +107,4 @@ jobs:
           test -x infrastructure/postgres/init/01-create-roles.sh
 
       - name: Run PostgreSQL infrastructure smoke tests
-        run: python scripts/database_smoke_test.py      - name: Verify PostgreSQL initialization script
-        run: |
-          bash -n infrastructure/postgres/init/01-create-roles.sh
-          test -x infrastructure/postgres/init/01-create-roles.sh
-
-      - name: Run PostgreSQL infrastructure smoke tests
         run: python scripts/database_smoke_test.py
