@@ -12,12 +12,15 @@ services:
       POSTGRES_PASSWORD: "${OPSPILOT_POSTGRES_PASSWORD:?PostgreSQL password is required}"
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+      OPSPILOT_POSTGRES_MIGRATOR_PASSWORD: "${OPSPILOT_POSTGRES_MIGRATOR_PASSWORD:?PostgreSQL migrator password is required}"
+      OPSPILOT_POSTGRES_APP_PASSWORD: "${OPSPILOT_POSTGRES_APP_PASSWORD:?PostgreSQL application password is required}"
 
     ports:
       - "127.0.0.1:5433:5432"
 
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init:/docker-entrypoint-initdb.d:ro
 
     networks:
       - control

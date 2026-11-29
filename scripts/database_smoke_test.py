@@ -17,6 +17,8 @@ COMPOSE_COMMAND = (
 )
 
 TEST_PASSWORD = "opspilot-smoke-placeholder-password"
+TEST_MIGRATOR_PASSWORD = "opspilot-smoke-placeholder-migrator-password"
+TEST_APP_PASSWORD = "opspilot-smoke-placeholder-app-password"
 
 
 def require(condition: bool, message: str) -> None:
@@ -28,6 +30,8 @@ def load_compose_configuration() -> dict:
     environment = {
         **os.environ,
         "OPSPILOT_POSTGRES_PASSWORD": TEST_PASSWORD,
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD": TEST_MIGRATOR_PASSWORD,
+        "OPSPILOT_POSTGRES_APP_PASSWORD": TEST_APP_PASSWORD,
     }
 
     result = subprocess.run(
@@ -72,6 +76,17 @@ def verify_database_configuration() -> None:
     )
 
     require(
+        environment.get("OPSPILOT_POSTGRES_MIGRATOR_PASSWORD")
+        == TEST_MIGRATOR_PASSWORD,
+        "Migration role password injection is not configured",
+    )
+
+    require(
+        environment.get("OPSPILOT_POSTGRES_APP_PASSWORD") == TEST_APP_PASSWORD,
+        "Application role password injection is not configured",
+    )
+
+    require(
         environment.get("POSTGRES_HOST_AUTH_METHOD") == "scram-sha-256",
         "Secure PostgreSQL host authentication is not configured",
     )
@@ -105,6 +120,18 @@ def verify_database_configuration() -> None:
     )
 
     require(
+        any(
+            volume.get("type") == "bind"
+            and volume.get("target") == "/docker-entrypoint-initdb.d"
+            and volume.get("read_only") is True
+            and Path(volume["source"])
+            == PROJECT_ROOT / "infrastructure" / "postgres" / "init"
+            for volume in volumes
+        ),
+        "PostgreSQL initialization directory is not mounted read-only",
+    )
+
+    require(
         "control" in postgres.get("networks", {}),
         "PostgreSQL control plane network is missing",
     )
@@ -123,32 +150,50 @@ def verify_database_configuration() -> None:
 
 
 def verify_missing_password_rejected() -> None:
-    environment = {
-        **os.environ,
-        "OPSPILOT_POSTGRES_PASSWORD": "",
+    credentials = {
+        "OPSPILOT_POSTGRES_PASSWORD": TEST_PASSWORD,
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD": TEST_MIGRATOR_PASSWORD,
+        "OPSPILOT_POSTGRES_APP_PASSWORD": TEST_APP_PASSWORD,
     }
 
-    result = subprocess.run(
-        (*COMPOSE_COMMAND, "config", "--quiet"),
-        cwd=PROJECT_ROOT,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    expected_errors = {
+        "OPSPILOT_POSTGRES_PASSWORD": "PostgreSQL password is required",
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD": (
+            "PostgreSQL migrator password is required"
+        ),
+        "OPSPILOT_POSTGRES_APP_PASSWORD": (
+            "PostgreSQL application password is required"
+        ),
+    }
 
-    require(
-        result.returncode != 0,
-        "Compose accepted an empty PostgreSQL password",
-    )
+    for variable, expected_error in expected_errors.items():
+        environment = {
+            **os.environ,
+            **credentials,
+            variable: "",
+        }
 
-    require(
-        "PostgreSQL password is required" in result.stderr,
-        "Compose failed for an unexpected reason",
-    )
+        result = subprocess.run(
+            (*COMPOSE_COMMAND, "config", "--quiet"),
+            cwd=PROJECT_ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
 
-    print("PASS: Missing PostgreSQL password rejected")
+        require(
+            result.returncode != 0,
+            f"Compose accepted an empty password for {variable}",
+        )
+
+        require(
+            expected_error in result.stderr,
+            f"Compose rejected {variable} for an unexpected reason",
+        )
+
+    print("PASS: All missing PostgreSQL role passwords rejected")
 
 
 def verify_database_runtime() -> None:
