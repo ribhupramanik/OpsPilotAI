@@ -1,8 +1,10 @@
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import psycopg
 import pytest
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Engine
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import QueuePool
 
 from app.core import database
@@ -166,5 +168,101 @@ def test_database_engine_does_not_connect_on_creation(
 
     try:
         connect_mock.assert_not_called()
+    finally:
+        engine.dispose()
+
+
+def test_create_session_factory(database_settings):
+    engine = database.create_database_engine(database_settings)
+
+    try:
+        factory = database.create_session_factory(engine)
+
+        assert isinstance(factory, sessionmaker)
+
+        with factory() as first_session, factory() as second_session:
+            assert isinstance(first_session, Session)
+            assert first_session.get_bind() is engine
+            assert first_session.autoflush is False
+            assert first_session.expire_on_commit is False
+            assert first_session is not second_session
+            assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_session_scope_closes_session_on_success():
+    session = Mock(spec=Session)
+    factory = Mock(return_value=session)
+
+    with database.session_scope(factory) as active_session:
+        assert active_session is session
+
+    factory.assert_called_once_with()
+    session.close.assert_called_once_with()
+    session.commit.assert_not_called()
+    session.rollback.assert_not_called()
+
+
+def test_session_scope_rolls_back_and_closes_on_exception():
+    session = Mock(spec=Session)
+    factory = Mock(return_value=session)
+
+    error = ValueError("Database operation failed")
+
+    with pytest.raises(ValueError) as exc_info:
+        with database.session_scope(factory):
+            raise error
+
+    assert exc_info.value is error
+
+    factory.assert_called_once_with()
+    session.commit.assert_not_called()
+
+    assert session.method_calls == [
+        call.rollback(),
+        call.close(),
+    ]
+
+
+def test_session_scope_requires_explicit_commit():
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE TABLE session_probe "
+                    "(id INTEGER PRIMARY KEY, value TEXT NOT NULL)"
+                )
+            )
+
+        factory = database.create_session_factory(engine)
+
+        with database.session_scope(factory) as session:
+            session.execute(
+                text("INSERT INTO session_probe (value) VALUES ('uncommitted')")
+            )
+
+        with engine.connect() as connection:
+            count = connection.execute(
+                text("SELECT COUNT(*) FROM session_probe")
+            ).scalar_one()
+
+            assert count == 0
+
+        with database.session_scope(factory) as session:
+            session.execute(
+                text("INSERT INTO session_probe (value) VALUES ('committed')")
+            )
+
+            session.commit()
+
+        with engine.connect() as connection:
+            value = connection.execute(
+                text("SELECT value FROM session_probe")
+            ).scalar_one()
+
+            assert value == "committed"
     finally:
         engine.dispose()
