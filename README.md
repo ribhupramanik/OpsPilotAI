@@ -55,6 +55,7 @@ The system is being developed with an emphasis on reliability, security, explain
 | ----------------------- | ----------------- |
 | Programming Language    | Python 3.12.16    |
 | Backend Framework       | FastAPI           |
+| Database                | PostgreSQL 16.16  |
 | ASGI Server             | Uvicorn           |
 | Configuration           | Pydantic Settings |
 | Validation              | Pydantic          |
@@ -237,6 +238,85 @@ The backend container uses:
 - Container log rotation
 - HTTP-based health checks
 
+
+## PostgreSQL Infrastructure
+
+OpsPilotAI uses a dedicated PostgreSQL 16 database for control plane persistence.
+
+The database infrastructure is configured separately from the base application through `compose.database.yaml`.
+
+### Database Configuration
+
+| Property | Value |
+|---|---|
+| Database | opspilot |
+| Application schema | opspilot |
+| Docker hostname | postgres |
+| Internal port | 5432 |
+| Local host port | 5433 |
+| Host binding | 127.0.0.1 |
+| Authentication | SCRAM-SHA-256 |
+| Memory limit | 512 MiB |
+| CPU limit | 1 CPU |
+| Shared memory | 128 MiB |
+
+### Database Roles
+
+| Role | Responsibility |
+|---|---|
+| opspilot_admin | Database initialization and administration |
+| opspilot_migrator | Application schema ownership and database migrations |
+| opspilot_app | Restricted application data access |
+
+The application role can read, insert, update and delete application records but cannot perform administrative operations or modify the application schema.
+
+PostgreSQL initialization scripts establish role separation, schema ownership and default table and sequence privileges.
+
+### Required Environment Variables
+
+- `OPSPILOT_POSTGRES_PASSWORD`
+- `OPSPILOT_POSTGRES_MIGRATOR_PASSWORD`
+- `OPSPILOT_POSTGRES_APP_PASSWORD`
+
+All three passwords must be non-empty and distinct.
+
+Actual credentials must be stored outside version control.
+
+### Automated PostgreSQL Smoke Testing
+
+Ensure ports 8001 and 5433 are available before running the database smoke test.
+
+```bash
+python scripts/database_smoke_test.py
+```
+
+The smoke test automatically verifies:
+
+- Docker Compose database configuration
+- Mandatory password injection
+- PostgreSQL startup and health
+- SCRAM-SHA-256 authentication
+- Incorrect password rejection
+- Database read and write operations
+- Persistence across container recreation
+- CPU and memory limits
+- Restricted database role permissions
+- Application CRUD and sequence permissions
+- Unauthorized SQL operation rejection
+- Docker network membership
+- API-to-database DNS and TCP connectivity
+- Inter-container database authentication
+- Privileged credential isolation
+- Temporary container, network and volume cleanup
+
+Each execution generates independent temporary credentials and creates a uniquely named Docker Compose project.
+
+The database smoke test does not require permanent database credentials or an existing database volume.
+
+Database initialization scripts are executed only when PostgreSQL initializes a fresh data directory.
+
+SQLAlchemy application integration and Alembic database migrations are planned for the next development milestones.
+
 ## API Endpoints
 
 | Method | Endpoint        | Description                       |
@@ -361,6 +441,12 @@ Each smoke test execution uses a unique Docker Compose project name.
 | Linux ARM64 container compatibility | Verified   |
 | Linux AMD64 container compatibility | Verified   |
 | CI failure detection                | Verified   |
+| PostgreSQL smoke test checks | 24 passing |
+| PostgreSQL authentication | SCRAM-SHA-256 verified |
+| Database privilege separation | Verified |
+| Unauthorized SQL operations | 11 rejected |
+| Inter-container database connectivity | Verified |
+| Database persistence | Verified |
 
 ## Dependency Management
 
@@ -394,6 +480,10 @@ The workflow consists of two independent jobs.
 - Linux AMD64 image build
 - Automated container smoke testing
 - Container architecture verification
+- PostgreSQL initialization script verification
+- Automated PostgreSQL infrastructure smoke testing
+- Database authentication and permission verification
+- Database persistence and network connectivity verification
 
 The CI pipeline has also been tested against an intentionally failing test on a temporary branch to verify regression detection.
 
@@ -401,8 +491,8 @@ The CI pipeline has also been tested against an intentionally failing test on a 
 
 | Phase   | Description                                      | Status             |
 | ------- | ------------------------------------------------ | ------------------ |
-| Phase 1 | Project foundation, logging, Docker and CI       | Final verification |
-| Phase 2 | DevOps infrastructure sandbox                    | Planned            |
+| Phase 1 | Project foundation, logging, Docker and CI       | Complete           |
+| Phase 2 | DevOps infrastructure sandbox                    | In progress        |
 | Phase 3 | Incident detection and evidence collection       | Planned            |
 | Phase 4 | Agentic investigation and root cause analysis    | Planned            |
 | Phase 5 | Remediation planning and human approval          | Planned            |
