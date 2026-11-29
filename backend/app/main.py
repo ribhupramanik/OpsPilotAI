@@ -32,6 +32,9 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.session_factory = None
 
     try:
+        if database_settings is None and settings.database_enabled:
+            database_settings = DatabaseSettings()
+
         if database_settings is not None:
             engine = create_database_engine(database_settings)
 
