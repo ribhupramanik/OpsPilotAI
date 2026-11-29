@@ -1,0 +1,54 @@
+services:
+  api:
+    networks:
+      - control
+
+  postgres:
+    image: postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+
+    environment:
+      POSTGRES_DB: opspilot
+      POSTGRES_USER: opspilot_admin
+      POSTGRES_PASSWORD: "${OPSPILOT_POSTGRES_PASSWORD:?PostgreSQL password is required}"
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+
+    ports:
+      - "127.0.0.1:5433:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    networks:
+      - control
+
+    mem_limit: 512m
+    cpus: 1.0
+    shm_size: 128m
+
+    restart: "no"
+
+    stop_grace_period: 30s
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - PGPASSWORD="$$POSTGRES_PASSWORD" pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      start_interval: 2s
+      retries: 5
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  postgres_data:
+
+networks:
+  control:
+    driver: bridge

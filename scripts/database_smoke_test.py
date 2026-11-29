@@ -69,6 +69,17 @@ def verify_database_configuration() -> None:
         "PostgreSQL password injection is not configured",
     )
 
+    require(
+        environment.get("POSTGRES_HOST_AUTH_METHOD") == "scram-sha-256",
+        "Secure PostgreSQL host authentication is not configured",
+    )
+
+    require(
+        environment.get("POSTGRES_INITDB_ARGS")
+        == "--auth-host=scram-sha-256 --auth-local=scram-sha-256",
+        "Secure PostgreSQL initialization authentication is missing",
+    )
+
     ports = postgres.get("ports", [])
 
     require(
