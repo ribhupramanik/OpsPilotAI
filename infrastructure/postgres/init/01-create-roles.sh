@@ -54,6 +54,12 @@ GRANT CONNECT ON DATABASE opspilot
 REVOKE ALL PRIVILEGES ON SCHEMA public FROM PUBLIC;
 
 CREATE SCHEMA opspilot AUTHORIZATION opspilot_migrator;
+CREATE SCHEMA opspilot_migrations
+    AUTHORIZATION opspilot_migrator;
+
+REVOKE ALL ON SCHEMA opspilot_migrations FROM PUBLIC;
+
+REVOKE ALL ON SCHEMA opspilot_migrations FROM opspilot_app;
 
 REVOKE ALL PRIVILEGES ON SCHEMA opspilot FROM PUBLIC;
 

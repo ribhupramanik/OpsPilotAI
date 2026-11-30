@@ -7,9 +7,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from app.core.config import PROJECT_ROOT, Settings
-from app.core.database import session_scope
+from app.core.database import create_database_engine, session_scope
 from app.core.database_config import DatabaseSettings
 from app.main import create_app
 
@@ -317,3 +318,119 @@ def test_containerized_api_database_integration(
         }
 
         assert client.get("/health").status_code == 200
+
+
+def test_migration_schema_isolation(postgres_infrastructure):
+    settings, compose = postgres_infrastructure
+
+    def migration_sql(statement):
+        compose(
+            "exec",
+            "-T",
+            "postgres",
+            "sh",
+            "-ec",
+            (
+                'export PGPASSWORD="$OPSPILOT_POSTGRES_MIGRATOR_PASSWORD"; '
+                "exec psql -X "
+                "--host=127.0.0.1 "
+                "--username=opspilot_migrator "
+                "--dbname=opspilot "
+                "--no-password "
+                "--set=ON_ERROR_STOP=1 "
+                '--command="$1"'
+            ),
+            "sh",
+            statement,
+        )
+
+    migration_sql(
+        """
+        DO $check$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM pg_namespace
+                WHERE nspname = 'opspilot_migrations'
+                AND pg_get_userbyid(nspowner) = 'opspilot_migrator'
+            ) THEN
+                RAISE EXCEPTION 'Migration schema missing or incorrectly owned';
+            END IF;
+
+            IF NOT has_schema_privilege(
+                current_user, 'opspilot_migrations', 'USAGE'
+            ) OR NOT has_schema_privilege(
+                current_user, 'opspilot_migrations', 'CREATE'
+            ) THEN
+                RAISE EXCEPTION 'Migration role lacks schema privileges';
+            END IF;
+
+            IF has_schema_privilege(
+                'opspilot_app', 'opspilot_migrations', 'USAGE'
+            ) OR has_schema_privilege(
+                'opspilot_app', 'opspilot_migrations', 'CREATE'
+            ) THEN
+                RAISE EXCEPTION 'Application role has migration schema privileges';
+            END IF;
+
+            IF has_schema_privilege(
+                'public', 'opspilot_migrations', 'USAGE'
+            ) OR has_schema_privilege(
+                'public', 'opspilot_migrations', 'CREATE'
+            ) THEN
+                RAISE EXCEPTION 'Migration schema exposes public privileges';
+            END IF;
+        END
+        $check$;
+        """
+    )
+
+    migration_sql(
+        """
+        CREATE TABLE opspilot_migrations.permission_probe (
+            version_num VARCHAR(32) PRIMARY KEY
+        );
+
+        INSERT INTO opspilot_migrations.permission_probe
+        VALUES ('test_revision');
+        """
+    )
+
+    try:
+        engine = create_database_engine(settings)
+
+        try:
+            prohibited_statements = (
+                "SELECT * FROM opspilot_migrations.permission_probe",
+                """
+                INSERT INTO opspilot_migrations.permission_probe
+                VALUES ('unauthorized')
+                """,
+                """
+                UPDATE opspilot_migrations.permission_probe
+                SET version_num = 'unauthorized'
+                """,
+                "DELETE FROM opspilot_migrations.permission_probe",
+                """
+                CREATE TABLE opspilot_migrations.unauthorized (
+                    id INTEGER
+                )
+                """,
+                "DROP TABLE opspilot_migrations.permission_probe",
+            )
+
+            for statement in prohibited_statements:
+                with engine.connect() as connection:
+                    with pytest.raises(DBAPIError) as error:
+                        connection.execute(text(statement))
+
+                    assert error.value.orig.sqlstate == "42501"
+
+            with engine.connect() as connection:
+                assert connection.execute(text("SELECT 1")).scalar_one() == 1
+
+        finally:
+            engine.dispose()
+
+    finally:
+        migration_sql("DROP TABLE opspilot_migrations.permission_probe")
