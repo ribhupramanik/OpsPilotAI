@@ -42,3 +42,45 @@ def test_alembic_offline_version_table_generation(monkeypatch):
     assert "CREATE TABLE opspilot_migrations.alembic_version" in generated_sql
 
     assert "version_num" in generated_sql
+
+
+def test_initial_incident_migration_upgrade_sql():
+    output = StringIO()
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+        output_buffer=output,
+    )
+
+    command.upgrade(config, "head", sql=True)
+
+    generated_sql = output.getvalue()
+
+    assert "CREATE TABLE opspilot.incidents" in generated_sql
+    assert "pk_incidents" in generated_sql
+    assert "ck_incidents_valid_severity" in generated_sql
+    assert "ck_incidents_valid_status" in generated_sql
+    assert "ix_incidents_service_name_status" in generated_sql
+    assert "ix_incidents_created_at" in generated_sql
+
+
+def test_initial_incident_migration_downgrade_sql():
+    output = StringIO()
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+        output_buffer=output,
+    )
+
+    command.downgrade(
+        config,
+        "0001_create_incidents:base",
+        sql=True,
+    )
+
+    generated_sql = output.getvalue()
+
+    assert "DROP TABLE opspilot.incidents" in generated_sql
+    assert "DROP INDEX" in generated_sql
+    assert "ix_incidents_service_name_status" in generated_sql
+    assert "ix_incidents_created_at" in generated_sql
