@@ -61,6 +61,48 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  demo-workload:
+    image: opspilot-api:dev
+
+    profiles:
+      - workload
+
+    command:
+      - python
+      - -m
+      - app.demo
+      - --requests
+      - "60"
+      - --interval
+      - "0.25"
+
+    depends_on:
+      demo-api:
+        condition: service_healthy
+
+    networks:
+      - sandbox
+
+    mem_limit: 64m
+    cpus: 0.25
+
+    restart: "no"
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    healthcheck:
+      disable: true
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 networks:
   sandbox:
     driver: bridge
