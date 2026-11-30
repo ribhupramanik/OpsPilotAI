@@ -1,0 +1,48 @@
+services:
+  migrate:
+    image: opspilot-api:dev
+
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+
+    entrypoint:
+      - python
+      - -m
+      - alembic
+
+    command:
+      - upgrade
+      - head
+
+    environment:
+      OPSPILOT_POSTGRES_HOST: postgres
+      OPSPILOT_POSTGRES_PORT: "5432"
+      OPSPILOT_POSTGRES_DATABASE: opspilot
+      OPSPILOT_POSTGRES_MIGRATOR_PASSWORD: "${OPSPILOT_POSTGRES_MIGRATOR_PASSWORD:?PostgreSQL migrator password is required}"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    networks:
+      - control
+
+    restart: "no"
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    healthcheck:
+      disable: true
+
+    stop_grace_period: 30s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

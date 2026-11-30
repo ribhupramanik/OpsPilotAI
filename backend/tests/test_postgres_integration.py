@@ -666,3 +666,125 @@ def test_incident_migration_lifecycle(
     finally:
         app_engine.dispose()
         migration_engine.dispose()
+
+
+def test_containerized_migration_service(postgres_infrastructure):
+    settings, compose = postgres_infrastructure
+
+    def migration_compose(*arguments):
+        compose(
+            "-f",
+            "compose.migrations.yaml",
+            *arguments,
+        )
+
+    migration_compose("build", "migrate")
+
+    migration_compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "migrate",
+        "downgrade",
+        "base",
+    )
+
+    app_engine = create_database_engine(settings)
+
+    try:
+        assert not inspect(app_engine).has_table(
+            "incidents",
+            schema="opspilot",
+        )
+
+        migration_compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "migrate",
+        )
+
+        assert inspect(app_engine).has_table(
+            "incidents",
+            schema="opspilot",
+        )
+
+        migration_compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "migrate",
+        )
+
+        migration_compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "--entrypoint",
+            "python",
+            "migrate",
+            "-c",
+            """
+import os
+
+from sqlalchemy import create_engine, text
+
+from app.core.migration_config import (
+    MigrationDatabaseSettings,
+    build_migration_database_url,
+)
+
+assert os.getuid() != 0
+
+assert "OPSPILOT_POSTGRES_APP_PASSWORD" not in os.environ
+assert "OPSPILOT_POSTGRES_PASSWORD" not in os.environ
+assert "POSTGRES_PASSWORD" not in os.environ
+
+settings = MigrationDatabaseSettings()
+
+assert settings.host == "postgres"
+assert settings.port == 5432
+assert settings.username == "opspilot_migrator"
+
+engine = create_engine(
+    build_migration_database_url(settings),
+    connect_args={"connect_timeout": 5},
+    hide_parameters=True,
+)
+
+try:
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT current_user")
+        ).scalar_one() == "opspilot_migrator"
+
+        assert connection.execute(
+            text(
+                "SELECT version_num "
+                "FROM opspilot_migrations.alembic_version"
+            )
+        ).scalar_one() == "0001_create_incidents"
+finally:
+    engine.dispose()
+
+print("PASS: Containerized migration identity and credentials")
+""",
+        )
+
+        with app_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM opspilot.incidents")
+                ).scalar_one()
+                == 0
+            )
+
+            with pytest.raises(DBAPIError) as error:
+                connection.execute(
+                    text("SELECT version_num FROM opspilot_migrations.alembic_version")
+                )
+
+            assert error.value.orig.sqlstate == "42501"
+
+    finally:
+        app_engine.dispose()

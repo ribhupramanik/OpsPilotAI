@@ -35,6 +35,9 @@ COPY --from=builder /opt/venv /opt/venv
 
 COPY app ./app
 
+COPY alembic.ini ./alembic.ini
+COPY migrations ./migrations
+
 USER opspilot
 
 EXPOSE 8000
