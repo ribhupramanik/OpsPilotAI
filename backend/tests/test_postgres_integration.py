@@ -5,14 +5,25 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from alembic import command
+from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import create_engine, inspect, pool, text
 from sqlalchemy.exc import DBAPIError
 
 from app.core.config import PROJECT_ROOT, Settings
-from app.core.database import create_database_engine, session_scope
+from app.core.database import (
+    create_database_engine,
+    create_session_factory,
+    session_scope,
+)
 from app.core.database_config import DatabaseSettings
+from app.core.migration_config import (
+    MigrationDatabaseSettings,
+    build_migration_database_url,
+)
 from app.main import create_app
+from app.models import Incident
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("OPSPILOT_RUN_POSTGRES_INTEGRATION") != "1",
@@ -21,11 +32,16 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(scope="module")
-def postgres_infrastructure():
+def postgres_migrator_password():
+    return secrets.token_hex(24)
+
+
+@pytest.fixture(scope="module")
+def postgres_infrastructure(postgres_migrator_password):
     project = f"opspilot-integration-{uuid4().hex[:12]}"
 
     admin_password = secrets.token_hex(24)
-    migrator_password = secrets.token_hex(24)
+    migrator_password = postgres_migrator_password
     app_password = secrets.token_hex(24)
 
     environment = {
@@ -434,3 +450,219 @@ def test_migration_schema_isolation(postgres_infrastructure):
 
     finally:
         migration_sql("DROP TABLE opspilot_migrations.permission_probe")
+
+
+def test_incident_migration_lifecycle(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    migration_settings = MigrationDatabaseSettings(
+        _env_file=None,
+    )
+
+    migration_engine = create_engine(
+        build_migration_database_url(migration_settings),
+        poolclass=pool.NullPool,
+        connect_args={"connect_timeout": 5},
+        hide_parameters=True,
+    )
+
+    app_engine = create_database_engine(settings)
+
+    try:
+        assert not inspect(migration_engine).has_table(
+            "incidents",
+            schema="opspilot",
+        )
+
+        command.upgrade(config, "head")
+
+        assert inspect(migration_engine).has_table(
+            "incidents",
+            schema="opspilot",
+        )
+
+        with migration_engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT current_user")).scalar_one()
+                == "opspilot_migrator"
+            )
+
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM opspilot_migrations.alembic_version")
+                ).scalar_one()
+                == "0001_create_incidents"
+            )
+
+        command.upgrade(config, "head")
+
+        factory = create_session_factory(app_engine)
+
+        with session_scope(factory) as session:
+            incident = Incident(
+                title="Elevated API error rate",
+                description="HTTP 500 responses exceeded threshold",
+                service_name="demo-api",
+                severity="high",
+            )
+
+            session.add(incident)
+            session.commit()
+
+            incident_id = incident.id
+
+            assert incident_id is not None
+            assert incident.status == "open"
+            assert incident.created_at is not None
+            assert incident.created_at.utcoffset() is not None
+
+        with session_scope(factory) as session:
+            stored_incident = session.get(
+                Incident,
+                incident_id,
+            )
+
+            assert stored_incident is not None
+            assert stored_incident.title == "Elevated API error rate"
+            assert stored_incident.service_name == "demo-api"
+            assert stored_incident.severity == "high"
+            assert stored_incident.status == "open"
+
+            stored_incident.status = "investigating"
+
+            session.commit()
+
+        with session_scope(factory) as session:
+            stored_incident = session.get(
+                Incident,
+                incident_id,
+            )
+
+            assert stored_incident.status == "investigating"
+
+        invalid_values = (
+            {
+                "severity": "unknown",
+                "status": "open",
+            },
+            {
+                "severity": "high",
+                "status": "invalid",
+            },
+        )
+
+        for values in invalid_values:
+            with pytest.raises(DBAPIError) as error:
+                with session_scope(factory) as session:
+                    session.add(
+                        Incident(
+                            title="Invalid incident",
+                            service_name="demo-api",
+                            **values,
+                        )
+                    )
+
+                    session.commit()
+
+            assert error.value.orig.sqlstate == "23514"
+
+        with app_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM opspilot.incidents")
+                ).scalar_one()
+                == 1
+            )
+
+        with app_engine.connect() as connection:
+            with pytest.raises(DBAPIError) as error:
+                connection.execute(
+                    text("SELECT version_num FROM opspilot_migrations.alembic_version")
+                )
+
+            assert error.value.orig.sqlstate == "42501"
+
+        with migration_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE opspilot.integration_probe "
+                    "SET SCHEMA opspilot_migrations"
+                )
+            )
+
+        try:
+            command.check(config)
+        finally:
+            with migration_engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "ALTER TABLE "
+                        "opspilot_migrations.integration_probe "
+                        "SET SCHEMA opspilot"
+                    )
+                )
+
+        command.downgrade(config, "base")
+
+        assert not inspect(migration_engine).has_table(
+            "incidents",
+            schema="opspilot",
+        )
+
+        with migration_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM opspilot_migrations.alembic_version")
+                ).scalar_one()
+                == 0
+            )
+
+        command.upgrade(config, "head")
+
+        assert inspect(migration_engine).has_table(
+            "incidents",
+            schema="opspilot",
+        )
+
+        with app_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM opspilot.incidents")
+                ).scalar_one()
+                == 0
+            )
+
+        with migration_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM opspilot_migrations.alembic_version")
+                ).scalar_one()
+                == "0001_create_incidents"
+            )
+
+    finally:
+        app_engine.dispose()
+        migration_engine.dispose()
