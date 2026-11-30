@@ -260,6 +260,57 @@ The database integration provides:
 - Independent liveness and database readiness endpoints.
 - Database outage detection and connection recovery without restarting the API.
 
+
+### Database Migrations
+
+OpsPilotAI uses Alembic 1.20.1 to manage version-controlled PostgreSQL database migrations.
+
+The migration infrastructure provides:
+
+- SQLAlchemy 2.0 declarative ORM models.
+- Shared schema configuration and deterministic constraint naming.
+- Independent application and migration credentials.
+- Protected migration history in a dedicated PostgreSQL schema.
+- Offline SQL generation without database credentials.
+- Verified database upgrade, downgrade and re-upgrade operations.
+- ORM-to-database schema comparison.
+- Dedicated non-root Docker migration service.
+
+#### Database Schema Separation
+
+| Schema | Purpose |
+|---|---|
+| `opspilot` | Application data and ORM models |
+| `opspilot_migrations` | Alembic migration version history |
+
+The runtime application connects using `opspilot_app`, while database migrations execute using `opspilot_migrator`.
+
+The runtime application cannot create, alter or drop database tables, or access the migration history schema.
+
+#### Initial Incident Model
+
+The initial migration, `0001_create_incidents`, creates the `opspilot.incidents` table.
+
+The model supports UUID identifiers, incident titles, descriptions, affected services, severity levels, lifecycle status and timezone-aware creation timestamps.
+
+Database constraints enforce supported severity levels and lifecycle statuses.
+
+#### Migration Execution
+
+Database migrations are executed explicitly through a dedicated one-shot Docker service rather than automatically during FastAPI startup.
+
+The migration service uses the same backend image but receives independent migration credentials.
+
+#### Current Limitations
+
+Database readiness currently verifies authenticated connectivity rather than migration revision compatibility.
+
+Migration execution must be serialized by the operator. Concurrent migration locking has not yet been implemented.
+
+Existing PostgreSQL volumes created before the migration schema was introduced require one-time schema provisioning.
+
+Downgrading a migration may permanently delete application data and must not be performed without appropriate review and backups.
+
 #### Health and Readiness
 
 | Endpoint | Purpose |
