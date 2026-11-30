@@ -36,4 +36,3 @@ class RedisSettings(BaseSettings):
             raise ValueError("Redis password must not be blank")
 
         return value
-

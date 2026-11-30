@@ -1,0 +1,83 @@
+services:
+  api:
+    environment:
+      OPSPILOT_REDIS_HOST: redis
+      OPSPILOT_REDIS_PORT: "6379"
+      OPSPILOT_REDIS_PASSWORD: "${OPSPILOT_REDIS_PASSWORD:?Redis password is required}"
+    networks:
+      - control
+
+  redis:
+    image: redis:8.2.11-alpine@sha256:da23c2478319ceb4903857d77a2fd7aa5137d9e9d4c8165dafbacedac6403e95
+
+    user: redis
+
+    environment:
+      OPSPILOT_REDIS_PASSWORD: "${OPSPILOT_REDIS_PASSWORD:?Redis password is required}"
+
+    entrypoint:
+      - /bin/sh
+      - -ec
+
+    command:
+      - |
+        umask 077
+
+        hash=$$(printf '%s' "$$OPSPILOT_REDIS_PASSWORD" | sha256sum)
+        hash=$${hash%% *}
+
+        printf 'user default reset on #%s ~opspilot:* +@all -@admin -@dangerous\n' "$$hash" > /data/users.acl
+
+        unset OPSPILOT_REDIS_PASSWORD
+
+        exec redis-server \
+          --bind 0.0.0.0 \
+          --port 6379 \
+          --protected-mode yes \
+          --aclfile /data/users.acl \
+          --dir /data \
+          --save "" \
+          --appendonly no \
+          --maxmemory 96mb \
+          --maxmemory-policy noeviction
+
+    networks:
+      - control
+
+    read_only: true
+
+    tmpfs:
+      - /data:rw,noexec,nosuid,nodev,size=16m,mode=1777
+
+    mem_limit: 256m
+    cpus: 0.5
+
+    restart: "no"
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    stop_grace_period: 15s
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$$OPSPILOT_REDIS_PASSWORD" redis-cli --raw ping | grep -qx PONG
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      start_interval: 2s
+      retries: 5
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  control:
+    driver: bridge
