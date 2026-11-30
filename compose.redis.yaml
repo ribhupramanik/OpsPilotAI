@@ -1,9 +1,15 @@
 services:
   api:
     environment:
+      OPSPILOT_REDIS_ENABLED: "true"
       OPSPILOT_REDIS_HOST: redis
       OPSPILOT_REDIS_PORT: "6379"
       OPSPILOT_REDIS_PASSWORD: "${OPSPILOT_REDIS_PASSWORD:?Redis password is required}"
+
+    depends_on:
+      redis:
+        condition: service_healthy
+
     networks:
       - control
 

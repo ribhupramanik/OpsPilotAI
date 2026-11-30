@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     debug: bool = False
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     database_enabled: bool = False
+    database_enabled: bool = False
+    redis_enabled: bool = False
 
 
 @lru_cache(maxsize=1)
