@@ -6,7 +6,7 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16.16-4169E1)
 ![Redis](https://img.shields.io/badge/Redis-8.2.11-DC382D)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED)
-![Tests](https://img.shields.io/badge/Tests-159-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-186-brightgreen)
 ![Coverage](https://img.shields.io/badge/Statement%20Coverage-100%25-brightgreen)
 ![Status](https://img.shields.io/badge/Status-In%20Development-orange)
 
@@ -721,6 +721,56 @@ Automated integration tests verify:
 - Combined PostgreSQL and Redis connectivity.
 - Redis outage detection and recovery.
 
+## Demo Application and Controlled Incident Simulation
+
+OpsPilotAI includes an isolated FastAPI order-processing service that provides a reproducible operational environment for incident detection, investigation, and recovery verification.
+
+The demo application runs independently of the control plane and does not receive PostgreSQL or Redis credentials.
+
+### Supported Operational Modes
+
+| Mode                 | Behaviour                                       |
+| -------------------- | ----------------------------------------------- |
+| `normal`             | Successful order processing                     |
+| `error_rate`         | Deterministic 50% HTTP 500 error rate           |
+| `high_latency`       | Artificial one-second response delay            |
+| `dependency_failure` | Simulated downstream failure returning HTTP 503 |
+
+Fault configuration is protected through a dedicated operator token and is disabled when no token is configured.
+
+Application liveness remains independent of injected operational failures.
+
+### Automated Workload Generation
+
+A dedicated workload container generates repeated HTTP requests against the demo service.
+
+The workload generator supports configurable request counts and inter-request intervals, HTTP status aggregation, transport failure handling, and machine-readable JSON summaries.
+
+The generator operates within the sandbox network and does not receive fault-control or control plane credentials.
+
+### Infrastructure Configuration
+
+| Property                       | Value         |
+| ------------------------------ | ------------- |
+| Demo Service                   | demo-api      |
+| Workload Service               | demo-workload |
+| Demo Host Port                 | 8002          |
+| Network                        | sandbox       |
+| Demo Memory Limit              | 128 MiB       |
+| Demo CPU Limit                 | 0.5 CPU       |
+| Workload Memory Limit          | 64 MiB        |
+| Workload CPU Limit             | 0.25 CPU      |
+| Default Request Count          | 60            |
+| Default Inter-request Interval | 0.25 seconds  |
+
+### Current Limitations
+
+- Demo orders contain static synthetic data.
+- Dependency failures are simulated at the HTTP layer.
+- Fault state is ephemeral and intended for a single-worker process.
+- The workload generator uses sequential requests rather than fixed-rate concurrent traffic.
+- Prometheus instrumentation and centralized log collection remain planned.
+
 ## API Endpoints
 
 | Method | Endpoint        | Description                         |
@@ -844,6 +894,11 @@ python -m pytest \
   -v
 ```
 
+### Demo Integration Tests
+
+OPSPILOT_RUN_DEMO_INTEGRATION=1 \
+python -m pytest tests/test_demo_integration.py -v
+
 ### Verify Linting and Formatting
 
 From the project root:
@@ -894,6 +949,7 @@ From the backend directory:
 ```bash
 OPSPILOT_RUN_POSTGRES_INTEGRATION=1 \
 OPSPILOT_RUN_REDIS_INTEGRATION=1 \
+OPSPILOT_RUN_DEMO_INTEGRATION=1 \
 python -m pytest \
   --cov=app \
   --cov-report=term-missing \
@@ -965,31 +1021,31 @@ Each execution generates independent temporary credentials and creates a uniquel
 
 ### Current Verification Results
 
-| Verification                                      | Result                  |
-| ------------------------------------------------- | ----------------------- |
-| Regular Backend Tests                             | 150 passing             |
-| PostgreSQL Integration Tests                      | 7 passing               |
-| Redis Integration Tests                           | 2 passing               |
-| Total Backend Tests                               | 159 passing             |
-| Application Statement Coverage                    | 100%                    |
-| Covered Application Statements                    | 379/379                 |
-| Container Smoke Checks                            | 12 passing              |
-| PostgreSQL Smoke Checks                           | 24 passing              |
-| Total Infrastructure Smoke Checks                 | 36 passing              |
-| Ruff Linting                                      | Passing                 |
-| Ruff Formatting                                   | Passing                 |
-| Python Files Verified by Ruff                     | 53                      |
-| Linux ARM64 Container Compatibility               | Verified                |
-| Linux AMD64 Foundation and Database Compatibility | Verified                |
-| Linux AMD64 Redis Integration                     | CI verification pending |
-| CI Failure Detection                              | Verified                |
-| PostgreSQL Role Separation                        | Verified                |
-| Migration History Protection                      | Verified                |
-| Database Migration Lifecycle                      | Verified                |
-| Redis Authentication and ACLs                     | Verified                |
-| PostgreSQL Outage Recovery                        | Verified                |
-| Redis Outage Recovery                             | Verified                |
-| Temporary Infrastructure Cleanup                  | Verified                |
+| Verification                                      | Result      |
+| ------------------------------------------------- | ----------- |
+| Regular Backend Tests                             | 150 passing |
+| PostgreSQL Integration Tests                      | 7 passing   |
+| Redis Integration Tests                           | 2 passing   |
+| Total Backend Tests                               | 159 passing |
+| Application Statement Coverage                    | 100%        |
+| Covered Application Statements                    | 379/379     |
+| Container Smoke Checks                            | 12 passing  |
+| PostgreSQL Smoke Checks                           | 24 passing  |
+| Total Infrastructure Smoke Checks                 | 36 passing  |
+| Ruff Linting                                      | Passing     |
+| Ruff Formatting                                   | Passing     |
+| Python Files Verified by Ruff                     | 53          |
+| Linux ARM64 Container Compatibility               | Verified    |
+| Linux AMD64 Foundation and Database Compatibility | Verified    |
+| Linux AMD64 Redis Integration                     | Verified    |
+| CI Failure Detection                              | Verified    |
+| PostgreSQL Role Separation                        | Verified    |
+| Migration History Protection                      | Verified    |
+| Database Migration Lifecycle                      | Verified    |
+| Redis Authentication and ACLs                     | Verified    |
+| PostgreSQL Outage Recovery                        | Verified    |
+| Redis Outage Recovery                             | Verified    |
+| Temporary Infrastructure Cleanup                  | Verified    |
 
 The test results reflect the latest completed local verification.
 
@@ -1078,9 +1134,9 @@ Future remediation workflows will prioritize restricted execution permissions, e
 - [x] PostgreSQL infrastructure
 - [x] SQLAlchemy integration
 - [x] Alembic database migrations
-- [ ] Redis infrastructure — local implementation verified; CI pending
-- [ ] Demo application
-- [ ] Controlled incident simulation
+- [x] Redis infrastructure
+- [x] Demo application
+- [ ] Controlled incident simulation and workload generation — locally verified; CI pending
 - [ ] Prometheus metrics collection
 - [ ] Loki log aggregation
 - [ ] Grafana dashboards
