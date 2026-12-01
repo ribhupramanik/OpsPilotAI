@@ -1,0 +1,64 @@
+services:
+  demo-api:
+    environment:
+      OPSPILOT_DEMO_LOG_FILE: /var/log/opspilot/demo-api.jsonl
+
+    volumes:
+      - demo_logs:/var/log/opspilot
+
+  alloy:
+    image: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
+
+    user: "10001:10001"
+
+    command:
+      - run
+      - --storage.path=/tmp/alloy
+      - --server.http.listen-addr=127.0.0.1:12345
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+
+    depends_on:
+      demo-api:
+        condition: service_healthy
+      loki:
+        condition: service_started
+
+    volumes:
+      - ./infrastructure/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - type: volume
+        source: demo_logs
+        target: /var/log/opspilot
+        read_only: true
+        volume:
+          nocopy: true
+
+    networks:
+      - sandbox
+
+    read_only: true
+
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,uid=10001,gid=10001,mode=0700
+
+    mem_limit: 256m
+    cpus: 0.5
+
+    restart: "no"
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    stop_grace_period: 30s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  demo_logs:
