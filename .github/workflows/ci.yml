@@ -164,3 +164,13 @@ jobs:
             tests/test_loki_integration.py \
             -v -s \
             --tb=short
+
+      - name: Run Grafana and full infrastructure integration tests
+        working-directory: backend
+        env:
+          OPSPILOT_RUN_GRAFANA_INTEGRATION: "1"
+        run: |
+          python -m pytest \
+            tests/test_grafana_integration.py \
+            -v -s \
+            --tb=short

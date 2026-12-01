@@ -8,8 +8,9 @@
 ![Prometheus](https://img.shields.io/badge/Prometheus-3.13.5-E6522C)
 ![Loki](https://img.shields.io/badge/Loki-3.6.20-F46800)
 ![Alloy](https://img.shields.io/badge/Alloy-1.22.0-F46800)
+![Grafana](https://img.shields.io/badge/Grafana-13.3.2-F46800)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED)
-![Tests](https://img.shields.io/badge/Tests-202-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-203-brightgreen)
 ![Coverage](https://img.shields.io/badge/Statement%20Coverage-100%25-brightgreen)
 ![Status](https://img.shields.io/badge/Status-In%20Development-orange)
 
@@ -24,8 +25,11 @@ The system is being developed with an emphasis on reliability, security, explain
 The current implementation establishes the backend, persistence,
 migration, coordination, container infrastructure, controlled
 incident simulation, automated workload generation, and
-Prometheus-based metrics and Loki-based log aggregation through Grafana Alloy,
-required for subsequent agentic workflows.
+Prometheus-based metrics, Loki-based log aggregation through Grafana Alloy,
+and Grafana operational visualization required for subsequent agentic workflows.
+All eight long-running infrastructure services have been verified together locally,
+with separate control plane and sandbox networks. Phase 2 implementation is
+complete; final AMD64 CI verification is pending.
 
 The operational sandbox generates reproducible application failures
 and collects measurable evidence through HTTP error rates, request
@@ -121,6 +125,17 @@ structured application logs.
 - No Docker socket access or application credentials in the collector.
 - End-to-end integration testing with real HTTP requests.
 
+### Grafana and Full Infrastructure Integration
+
+- Automatically provisioned Prometheus and Loki data sources.
+- Version-controlled, read-only operational dashboard with five panels.
+- Authenticated local Grafana access; anonymous access and public registration disabled.
+- Real metric and log retrieval through the Grafana data source proxy.
+- Browser-verified visualization of normal operation, elevated errors, high latency, simulated dependency failure and recovery.
+- Simultaneous operation of eight long-running services with explicit database migrations.
+- Verified control plane readiness before, during and after a simulated sandbox failure.
+- Verified separate Docker network memberships for the control plane and sandbox.
+
 ### Infrastructure and Engineering
 
 - Digest-pinned Docker images.
@@ -131,7 +146,7 @@ structured application logs.
 - Docker Compose orchestration.
 - Automated container health checks.
 - Automated infrastructure smoke testing.
-- Real PostgreSQL, Redis, demo workload, Prometheus, and Loki/Alloy integration tests.
+- Real PostgreSQL, Redis, demo workload, Prometheus, Loki/Alloy, and Grafana/full infrastructure integration tests.
 - Pinned production and development dependencies.
 - GitHub Actions continuous integration.
 - Incremental test-driven development.
@@ -182,6 +197,7 @@ structured application logs.
 | Log Aggregation | Loki 3.6.20 |
 | Log Collection | Grafana Alloy v1.22.0 |
 | Log Query Language | LogQL |
+| Infrastructure Visualization | Grafana OSS 13.3.2 |
 
 ### Planned Technologies
 
@@ -189,7 +205,6 @@ structured application logs.
 | ---------------------------- | ----------------------------------------- |
 | Agentic Workflow | LangGraph |
 | LLM Integration | Groq / Provider-independent LLM interface |
-| Infrastructure Visualization | Grafana |
 | Frontend | React and Vite |
 
 ## System Architecture
@@ -232,6 +247,8 @@ flowchart TD
         ALLOY[Grafana Alloy]
         LOKI[Loki]
         LOGSTORE[(Loki Log Storage)]
+        GRAFANA[Grafana Operational Dashboard]
+        GRAFSTORE[(Grafana Data)]
 
         WORKLOAD --> DEMO
         FAULTS --> DEMO
@@ -242,17 +259,21 @@ flowchart TD
         FILES -->|Read-only file collection| ALLOY
         ALLOY -->|Push logs| LOKI
         LOKI --> LOGSTORE
+        GRAFANA -->|PromQL queries| PROM
+        GRAFANA -->|LogQL queries| LOKI
+        GRAFANA --> GRAFSTORE
     end
 
     CLIENT --> API
     OPERATOR[Local Operator] --> FAULTS
     OPERATOR --> PROM
     OPERATOR --> LOKI
+    OPERATOR --> GRAFANA
 ```
 
 PostgreSQL provides durable application persistence, while Redis provides temporary state and coordination primitives.
 
-The FastAPI application and migration service use independent database credentials.
+The FastAPI application and migration service use independent database credentials. The eight long-running services were verified together with the one-shot Alembic migration service. The control plane is not yet connected to observability query APIs; Grafana queries both evidence sources from within the sandbox.
 
 ### Planned Incident Investigation Workflow
 
@@ -331,6 +352,7 @@ OpsPilotAI/
 │   │   ├── test_demo_integration.py
 │   │   ├── test_prometheus_integration.py
 │   │   ├── test_loki_integration.py
+│   │   ├── test_grafana_integration.py
 │   │   └── ...
 │   ├── alembic.ini
 │   ├── .dockerignore
@@ -346,8 +368,16 @@ OpsPilotAI/
 │   │   └── prometheus.yml
 │   ├── loki/
 │   │   └── loki.yml
-│   └── alloy/
-│       └── config.alloy
+│   ├── alloy/
+│   │   └── config.alloy
+│   └── grafana/
+│       ├── dashboards/
+│       │   └── operational-overview.json
+│       └── provisioning/
+│           ├── dashboards/
+│           │   └── dashboards.yml
+│           └── datasources/
+│               └── datasources.yml
 ├── scripts/
 │   ├── container_smoke_test.py
 │   └── database_smoke_test.py
@@ -361,6 +391,7 @@ OpsPilotAI/
 ├── compose.prometheus.yaml
 ├── compose.loki.yaml
 ├── compose.alloy.yaml
+├── compose.grafana.yaml
 └── README.md
 ```
 
@@ -460,6 +491,14 @@ Actual fault-control tokens must never be committed to version control.
 
 When the Alloy overlay is enabled, the demo writes to `/var/log/opspilot/demo-api.jsonl` in a shared volume. Without the overlay, optional file output requires an existing writable parent directory. The demo runtime uses the configured log level (INFO by default) and the `demo-api` service identity.
 
+#### Grafana Configuration
+
+| Variable | Default |
+| --- | --- |
+| `OPSPILOT_GRAFANA_ADMIN_PASSWORD` | Required when using the Grafana overlay |
+
+Grafana uses the `admin` account for initial setup. Configure a strong, unique password in the local `.env` file or shell environment. The password initializes a fresh Grafana database; changing the variable alone does not reset an existing administrator password. Retain the original credentials for persistent deployments, and never commit them.
+
 ### Start the Development Server
 
 ```bash
@@ -491,6 +530,7 @@ The standalone API remains live without configured infrastructure, but readiness
 | `compose.prometheus.yaml` | Prometheus metric collection and persistent storage |
 | `compose.loki.yaml` | Loki log ingestion, querying and storage |
 | `compose.alloy.yaml` | File-based log collection and shared demo log volume |
+| `compose.grafana.yaml` | Authenticated dashboard, data source provisioning and persistent Grafana storage |
 
 ### Standalone Application
 
@@ -613,12 +653,11 @@ Do not use `down --volumes` against a persistent deployment unless permanent dat
 
 ### Running the Observability Sandbox
 
-The demo application, Prometheus, Loki and Alloy can be started independently
-of the PostgreSQL and Redis control plane. The combined observability
-deployment below uses the same Compose overlays verified separately by
-the integration suites; simultaneous full-stack verification is a later milestone.
+The demo application, Prometheus, Loki, Alloy and Grafana can be started independently
+of the PostgreSQL and Redis control plane. Both the observability sandbox and
+simultaneous full infrastructure deployment have been verified locally.
 
-Ensure ports 8002, 9090 and 3100 are available.
+Ensure ports 8002, 9090, 3100 and 3000 are available. Configure `OPSPILOT_GRAFANA_ADMIN_PASSWORD` before starting. For a new deployment only, a password can be generated with `python -c 'import secrets; print(secrets.token_hex(32))'` and saved securely in the local `.env` file. Reuse the existing credentials for an existing Grafana volume.
 
 Fault simulation is disabled by default. To enable it, set a non-empty `OPSPILOT_DEMO_FAULT_TOKEN` in your local `.env` file or export it in your shell before starting the sandbox. For a temporary token in the current shell:
 
@@ -636,7 +675,8 @@ docker compose \
   -f compose.prometheus.yaml \
   -f compose.loki.yaml \
   -f compose.alloy.yaml \
-  up -d --build --wait demo-api prometheus loki alloy
+  -f compose.grafana.yaml \
+  up -d --build --wait demo-api prometheus loki alloy grafana
 ```
 
 Available endpoints:
@@ -648,6 +688,8 @@ Available endpoints:
 - Prometheus scrape targets: http://127.0.0.1:9090/targets
 - Loki readiness: http://127.0.0.1:3100/ready
 - Loki log query API: http://127.0.0.1:3100/loki/api/v1/query_range
+- Grafana: http://127.0.0.1:3000
+- Operational dashboard: http://127.0.0.1:3000/d/opspilot-operational-overview
 
 Loki readiness is verified through its HTTP endpoint. A running container alone is not proof that log collection is ready. Alloy has no published host port.
 
@@ -656,6 +698,14 @@ curl -fsS http://127.0.0.1:3100/ready
 ```
 
 If Loki is not yet ready, repeat the readiness check before querying. Allow time for Alloy to forward the generated logs.
+
+Check Grafana readiness:
+
+```bash
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+After the Grafana database reports `ok`, log in with `admin` and your configured password. Open the provisioned dashboard and select the last 15 minutes with a five-second refresh interval. Generate workload traffic to populate all panels. No manual data source or dashboard creation is required.
 
 ### Generate Automated Workload
 
@@ -667,12 +717,13 @@ docker compose \
   -f compose.prometheus.yaml \
   -f compose.loki.yaml \
   -f compose.alloy.yaml \
+  -f compose.grafana.yaml \
   --profile workload \
   run --rm -T --no-deps demo-workload \
-  python -m app.demo --requests 100 --interval 0.25
+  python -m app.demo --requests 400 --interval 0.25
 ```
 
-The workload generator submits controlled requests to the demo application and produces a JSON summary containing request counts, HTTP response codes, and transport failures.
+The example uses enough sequential requests to populate a one-minute rate window during normal operation. The workload generator submits controlled requests to the demo application and produces a JSON summary containing request counts, HTTP response codes, and transport failures.
 
 ### Simulate an Incident
 
@@ -708,14 +759,74 @@ docker compose \
   -f compose.prometheus.yaml \
   -f compose.loki.yaml \
   -f compose.alloy.yaml \
+  -f compose.grafana.yaml \
   down
 ```
 
-The Prometheus time-series, Loki data and shared demo log volumes are retained.
+The Prometheus time-series, Loki data, shared demo log and Grafana data volumes are retained.
 Alloy read-position state is temporary and is not retained across container restarts.
 
 Do not use `down --volumes` unless permanent deletion of historical
-metrics and logs is explicitly intended.
+metrics, logs and Grafana data is explicitly intended.
+
+### Run the Complete Infrastructure
+
+Use this alternative to the separate control plane and observability startup procedures. Stop any conflicting preview or standalone deployments first using their original project names and Compose files. Do not delete persistent volumes.
+
+Configure all four PostgreSQL/Redis credential variables listed above and `OPSPILOT_GRAFANA_ADMIN_PASSWORD` in the local `.env` file or shell. Configure `OPSPILOT_DEMO_FAULT_TOKEN` if fault simulation is required. Keep credentials consistent with existing volumes.
+
+Ensure ports 5433, 8001, 8002, 9090, 3100 and 3000 are available. From the project root in a Bash or Zsh session:
+
+```bash
+dc_full() {
+  docker compose \
+    --project-name opspilot-full \
+    -f compose.yaml \
+    -f compose.database.yaml \
+    -f compose.redis.yaml \
+    -f compose.migrations.yaml \
+    -f compose.demo.yaml \
+    -f compose.prometheus.yaml \
+    -f compose.loki.yaml \
+    -f compose.alloy.yaml \
+    -f compose.grafana.yaml \
+    "$@"
+}
+
+dc_full config --quiet
+dc_full up -d --wait postgres redis
+dc_full run --rm --build --no-deps -T --interactive=false migrate
+dc_full run --rm --no-deps -T --interactive=false migrate current
+```
+
+Confirm that the migrations succeed and the revision is `0001_create_incidents (head)` before continuing.
+
+```bash
+dc_full up -d --build --wait api demo-api prometheus loki alloy grafana
+dc_full ps
+curl -fsS http://127.0.0.1:8001/ready
+curl -fsS http://127.0.0.1:8002/health
+curl -fsS http://127.0.0.1:9090/-/ready
+curl -fsS http://127.0.0.1:3100/ready
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+Repeat any readiness checks that are not yet successful before generating traffic. The control plane readiness response should report both PostgreSQL and Redis as available.
+
+The same workload and fault-control interface can be used with this deployment. Run workload traffic through the full Compose project instead of the separate observability project:
+
+```bash
+dc_full --profile workload run --rm -T --no-deps demo-workload \
+  python -m app.demo --requests 400 --interval 0.25
+```
+
+To stop the full deployment, use the same helper (redefine it if using a new shell):
+
+```bash
+dc_full down
+```
+
+Named persistent volumes are retained. The test suite uses separate, uniquely named projects and deletes only its own temporary resources.
 
 ## Container Security
 
@@ -736,7 +847,7 @@ The infrastructure uses separate application and migration identities to restric
 
 PostgreSQL and Redis communicate with the API through the dedicated control plane network.
 
-The demo API and its observability services use the sandbox network. Alloy runs as UID/GID 10001 with a read-only root filesystem, a temporary writable filesystem and a read-only shared log mount. It does not receive the Docker socket or fault-control credentials. Loki is configured with a non-root user and restricted capabilities, but its root filesystem is not configured read-only.
+The demo API and its observability services use the sandbox network. Alloy runs as UID/GID 10001 with a read-only root filesystem, a temporary writable filesystem and a read-only shared log mount. It does not receive the Docker socket or fault-control credentials. Loki is configured with a non-root user and restricted capabilities, but its root filesystem is not configured read-only. Grafana runs as UID/GID 472, uses read-only provisioning and dashboard mounts, requires authentication and has no Docker socket mount. Grafana’s root filesystem is not configured read-only. Published ports bind to the host loopback interface. Separate Docker network membership was verified in the full infrastructure test; this is not a comprehensive network penetration test.
 
 ## PostgreSQL Infrastructure
 
@@ -1307,7 +1418,7 @@ Retrieve a request by its correlation ID (replace the example ID with an actual 
 {service="demo-api",environment="sandbox"} | json | __error__="" | request_id="c60d4764-e053-42e2-8b45-da5cf8338298"
 ```
 
-Use Loki's HTTP API before Grafana dashboards are implemented:
+Use Loki's HTTP API directly, or run these LogQL expressions in Grafana Explore with the Loki data source:
 
 ```bash
 curl -fsS -G http://127.0.0.1:3100/loki/api/v1/query_range \
@@ -1362,6 +1473,105 @@ The simulated dependency failures are identifiable through the HTTP 503 records;
 - Retention is asynchronous and does not impose a strict disk quota.
 - The integration test uses temporary volumes; Loki persistence across container recreation has not been independently verified.
 - This is not a lossless production logging pipeline. Automated agent-based retrieval remains planned.
+
+## Grafana Operational Dashboard
+
+Grafana OSS 13.3.2 combines Prometheus metrics and Loki logs in a single, version-controlled operational dashboard. It provides operator visualization and evidence exploration, not an automated incident detector.
+
+### Infrastructure Configuration
+
+| Property | Value |
+| --- | --- |
+| Image | `grafana/grafana:13.3.2-ubuntu` (multi-architecture digest-pinned) |
+| Host endpoint | http://127.0.0.1:3000 |
+| Runtime user | 472:472 |
+| Memory / CPU | 512 MiB / 0.5 CPU |
+| Persistent storage | `grafana_data` at `/var/lib/grafana` |
+| Network | Sandbox |
+| Admin username | `admin` |
+| Admin password | `OPSPILOT_GRAFANA_ADMIN_PASSWORD` (required) |
+| Anonymous access | Disabled |
+| Public registration | Disabled |
+| Dashboard and provisioning files | Read-only mounts |
+| Dashboard UID | `opspilot-operational-overview` |
+| Dashboard folder | OpsPilotAI |
+| Dashboard time zone | UTC |
+| Default time range / refresh | Last 15 minutes / 5 seconds |
+
+### Automatically Provisioned Data Sources
+
+| Name | UID | Internal URL | Default |
+| --- | --- | --- | --- |
+| Prometheus | `opspilot-prometheus` | `http://prometheus:9090` | Yes |
+| Loki | `opspilot-loki` | `http://loki:3100` | No |
+
+Both data sources are provisioned with fixed UIDs and proxy access. The dashboard is provisioned from `infrastructure/grafana/dashboards/operational-overview.json`, with UI editing disabled. Data source and dashboard configuration are maintained in Git.
+
+### Operational Overview Panels
+
+| Panel | Visualization | Evidence |
+| --- | --- | --- |
+| Demo API Availability | Stat | Prometheus scrape target status |
+| Request Throughput | Stat | Requests per second over a one-minute rate window |
+| HTTP 5xx Error Rate | Time series | Percentage of failed order requests |
+| P95 Request Latency | Time series | Estimated 95th percentile latency in seconds |
+| Application Logs | Logs | Structured order request records from Loki |
+
+The metric panels use the PromQL expressions documented above. The log panel uses the demo service and sandbox labels and filters for the normalized order route. An absent error series is handled when traffic exists; an undefined ratio with no traffic is not equivalent to zero errors. Scrape availability does not prove that order processing is healthy.
+
+### Verified Dashboard Behaviour
+
+The dashboard was manually verified in a browser on December 1, 2026, using five consecutive 90-second workload phases.
+
+| Scenario | Observed behaviour |
+| --- | --- |
+| Normal | Low latency and near-zero HTTP errors |
+| Elevated error rate | Approximately 50% HTTP errors |
+| High latency | P95 latency rose to approximately 1.5 seconds |
+| Simulated dependency failure | HTTP 5xx rate approached 100% |
+| Recovery | Error rate and latency returned toward baseline; 434 successful requests in the final phase |
+
+At capture, the dashboard showed the demo scrape target as UP and throughput of approximately 4.33 requests per second. All five panels rendered, including structured application logs. These are observations from the local sandbox, not production performance guarantees. The one-minute rate windows smooth transitions between modes.
+
+Automated testing also verified authentication, both provisioned data sources, all five panel definitions, retrieval of actual HTTP 503 metric and correlated log evidence through Grafana, and restoration of HTTP 200 responses. The browser rendering check was manual, not part of automated UI testing.
+
+### Current Limitations
+
+- Grafana is intended for authenticated local HTTP access, not public deployment.
+- The initial admin password is supplied through the environment; existing Grafana storage retains its own credentials.
+- The dashboard uses the sandbox's demo application metrics and logs only.
+- Grafana API proxy endpoints are used for integration testing; the control plane does not yet retrieve evidence programmatically.
+- Dashboard persistence across Grafana container recreation has not been independently tested.
+
+## Complete Infrastructure Integration
+
+The final Phase 2 integration test combines the eight long-running services in one uniquely named Docker Compose project.
+
+| Service | Network | Host endpoint |
+| --- | --- | --- |
+| Control plane API | control | `127.0.0.1:8001` |
+| PostgreSQL | control | `127.0.0.1:5433` |
+| Redis | control | Not published |
+| Demo API | sandbox | `127.0.0.1:8002` |
+| Prometheus | sandbox | `127.0.0.1:9090` |
+| Loki | sandbox | `127.0.0.1:3100` |
+| Alloy | sandbox | Not published |
+| Grafana | sandbox | `127.0.0.1:3000` |
+
+Alembic runs as a separate one-shot migration service. The workload generator is optional and is not counted among the eight long-running services.
+
+The expanded Grafana integration test verified:
+
+- PostgreSQL and Redis startup using temporary credentials.
+- Containerized Alembic migrations and the expected head revision.
+- Simultaneous startup of the control plane and all sandbox services.
+- Separate Docker network memberships for the two groups.
+- Control plane health and PostgreSQL/Redis readiness before, during and after an injected HTTP 503 failure.
+- Authenticated Grafana access and provisioned dashboard/data sources.
+- Real Prometheus and Loki evidence retrieved through Grafana.
+- Demo application recovery and removal of temporary containers, networks and volumes.
+
+The expanded standalone test passed in 50.42 seconds locally. The final consolidated suite also passed. This verifies coexistence, network membership separation and the tested failure scenario; it does not demonstrate exhaustive fault isolation, automated investigation or remediation.
 
 ## Testing and Code Quality
 
@@ -1481,6 +1691,17 @@ python -m pytest tests/test_loki_integration.py -v -s
 
 The suite verifies Loki readiness, configuration validation, Alloy runtime restrictions, real application log collection, original timestamp preservation, request ID correlation, error and latency filtering, fault-token exclusion, and temporary resource cleanup. The initial standalone local run passed in 44.03 seconds, including the Alloy image pull.
 
+### Grafana and Full Infrastructure Integration Tests
+
+From the backend directory:
+
+```bash
+OPSPILOT_RUN_GRAFANA_INTEGRATION=1 \
+python -m pytest tests/test_grafana_integration.py -v -s --tb=short
+```
+
+The test verifies simultaneous operation of all eight long-running services, migration execution, separate network memberships, control plane readiness during sandbox failure, dashboard provisioning, evidence retrieval through both Grafana data source proxies and recovery. Credentials and storage are temporary and isolated from persistent deployments.
+
 ### Complete Backend Test Suite
 
 From the backend directory:
@@ -1491,6 +1712,7 @@ OPSPILOT_RUN_REDIS_INTEGRATION=1 \
 OPSPILOT_RUN_DEMO_INTEGRATION=1 \
 OPSPILOT_RUN_PROMETHEUS_INTEGRATION=1 \
 OPSPILOT_RUN_LOKI_INTEGRATION=1 \
+OPSPILOT_RUN_GRAFANA_INTEGRATION=1 \
 python -m pytest \
   --cov=app \
   --cov-report=term-missing \
@@ -1498,11 +1720,11 @@ python -m pytest \
   -v
 ```
 
-Integration tests require Docker and available local ports 5433, 8001, 8002, 9090, and 3100.
+Integration tests require Docker and available local ports 5433, 8001, 8002, 9090, 3100 and 3000.
 
 They create isolated Docker Compose projects with temporary credentials and storage, which are removed after testing.
 
-Permanent database, Redis, or fault-control credentials are not required.
+Permanent database, Redis, Grafana or fault-control credentials are not required.
 
 ### Automated Container Smoke Testing
 
@@ -1570,8 +1792,10 @@ Each execution generates independent temporary credentials and creates a uniquel
 | Demo Integration Tests | 1 passing |
 | Prometheus Integration Tests | 1 passing |
 | Loki and Alloy Integration Tests | 1 passing |
-| Total Backend Tests | 202 passing in a single run |
-| Complete Suite Duration | 215.66 seconds |
+| Grafana and Full Infrastructure Integration Tests | 1 passing |
+| Total Docker Integration Tests | 13 passing |
+| Total Backend Tests | 203 passing in a single run |
+| Complete Suite Duration | 262.96 seconds |
 | Application Statement Coverage | 100% |
 | Covered Application Statements | 550/550 |
 | Container Smoke Checks | 12 passing |
@@ -1579,13 +1803,14 @@ Each execution generates independent temporary credentials and creates a uniquel
 | Total Infrastructure Smoke Checks | 36 passing |
 | Ruff Linting | Passing |
 | Ruff Formatting | Passing |
-| Python Files Verified by Ruff | 69 |
+| Python Files Verified by Ruff | 70 |
 | Linux ARM64 Container Compatibility | Verified |
 | Linux AMD64 Foundation and Database Compatibility | Verified |
 | Linux AMD64 Redis Integration | Verified |
 | Linux AMD64 Demo Integration | Verified (CI run #9) |
 | Linux AMD64 Prometheus Integration | CI run #10 passed (previous milestone) |
-| Linux AMD64 Loki and Alloy Integration | CI verification pending |
+| Linux AMD64 Loki and Alloy Integration | CI run #11 passed (previous milestone) |
+| Linux AMD64 Grafana and Full Infrastructure Integration | Final CI verification pending |
 | CI Failure Detection | Verified |
 | PostgreSQL Role Separation | Verified |
 | Migration History Protection | Verified |
@@ -1606,9 +1831,16 @@ Each execution generates independent temporary credentials and creates a uniquel
 | Application-to-Loki Log Collection | Verified |
 | Original Log Timestamp Preservation | Verified |
 | LogQL Incident Evidence Retrieval | Verified |
+| Grafana Data Source and Dashboard Provisioning | Verified (2 data sources, 5 panels) |
+| Grafana Browser Visualization | Manually verified |
+| Grafana Anonymous Access Rejection | Verified |
+| Full Infrastructure Operation | Verified (8 long-running services) |
+| Control Plane and Sandbox Network Membership Separation | Verified |
+| Control Plane Readiness During Simulated Sandbox Failure | Verified |
+| Dependency Consistency (`pip check`) | Passed |
 | Temporary Infrastructure Cleanup | Verified |
 
-On December 1, 2026, the complete local backend suite passed with all integration flags enabled: 202 passed in 215.66 seconds, no failures or skips, and 550/550 covered application statements. The regular suite separately passed 190 tests with 12 opt-in integration tests skipped. Prometheus CI run #10 passed at the previous milestone; the updated Loki/Alloy milestone awaits AMD64 CI verification. Smoke-check totals reflect earlier verified runs.
+On December 1, 2026, the complete local backend suite passed with all six integration flags enabled: 203 passed in 262.96 seconds, no failures or skips, and 550/550 covered application statements. The regular suite separately passed 190 tests with 13 opt-in integration tests skipped. Prometheus CI run #10 and Loki/Alloy CI run #11 passed at earlier milestones. The final Grafana and full infrastructure AMD64 CI run remains pending. Smoke-check totals reflect earlier verified runs.
 
 The coverage gate measures application statements under `backend/app`. It does not imply complete branch coverage or coverage of all infrastructure and migration scripts.
 
@@ -1654,9 +1886,10 @@ The workflow consists of two independent jobs.
 - Demo application and automated workload integration testing.
 - Controlled operational failure and workload credential isolation verification.
 - Prometheus integration testing and operational metric verification (CI run #10 passed).
-- Loki and Alloy integration testing is ready for CI; add the dedicated `OPSPILOT_RUN_LOKI_INTEGRATION=1` step after Prometheus if not already present. AMD64 verification remains pending.
+- Loki and Alloy integration testing (CI run #11 passed).
+- Grafana and full infrastructure integration testing (`OPSPILOT_RUN_GRAFANA_INTEGRATION=1`); final AMD64 CI verification pending.
 
-PostgreSQL, Redis, demo, Prometheus and Loki integration suites must run sequentially to avoid conflicts over shared host ports.
+PostgreSQL, Redis, demo, Prometheus, Loki and Grafana integration suites must run sequentially to avoid conflicts over shared host ports.
 
 The CI pipeline has also been tested against an intentionally failing test on a temporary branch to verify regression detection.
 
@@ -1686,7 +1919,9 @@ Current limitations include:
 - Alloy read positions are ephemeral, and log replay is possible after restart.
 - End-to-end delivery during file rotation or prolonged Loki outages has not been verified.
 - Loki is unauthenticated in the trusted sandbox; retention is not a strict disk quota.
-- Agent-based evidence retrieval remains planned.
+- Grafana uses local HTTP and environment-based initial administrator credentials; public deployment and production authentication are not configured.
+- Separate Docker network memberships have been verified, but comprehensive network penetration testing has not been performed.
+- Programmatic evidence retrieval by the control plane remains planned.
 - Agentic investigation and remediation workflows have not yet been implemented.
 
 Future remediation workflows will prioritize restricted execution permissions, explicit human approval, operational evidence, and auditable actions.
@@ -1696,8 +1931,8 @@ Future remediation workflows will prioritize restricted execution permissions, e
 | Phase | Description | Status |
 | ------- | ------------------------------------------------ | ----------- |
 | Phase 1 | Project foundation, logging, Docker and CI | Complete |
-| Phase 2 | DevOps infrastructure sandbox | In Progress |
-| Phase 3 | Incident detection and evidence collection | Planned |
+| Phase 2 | DevOps infrastructure sandbox | Implemented and locally verified; final CI pending |
+| Phase 3 | Incident detection and evidence collection | Next |
 | Phase 4 | Agentic investigation and root cause analysis | Planned |
 | Phase 5 | Remediation planning and human approval | Planned |
 | Phase 6 | Controlled execution and recovery verification | Planned |
@@ -1714,9 +1949,11 @@ Future remediation workflows will prioritize restricted execution permissions, e
 - [x] Demo application
 - [x] Controlled incident simulation and workload generation
 - [x] Prometheus metrics collection
-- [ ] Loki log aggregation with Alloy — locally verified; CI pending
-- [ ] Grafana dashboards
-- [ ] Complete infrastructure integration
+- [x] Loki log aggregation with Alloy
+- [x] Grafana dashboards — locally verified
+- [x] Complete infrastructure integration — locally verified
+
+All 11 implementation milestones are complete. Final GitHub Actions verification remains pending.
 
 ## Project Status
 
@@ -1730,8 +1967,10 @@ The isolated operational sandbox provides authenticated fault simulation, reprod
 
 Prometheus provides automated time-series metric collection, HTTP error-rate measurement, request latency analysis, throughput measurement, and persistent historical evidence. Normal operation, elevated error rates, high latency, simulated dependency failures, and recovery have been verified locally.
 
-Loki and Grafana Alloy provide automatic collection of genuine demo application logs, with original timestamps, normalized paths, severity, request durations and correlation IDs. The complete local backend regression suite passed all 202 tests with 100% application statement coverage. Loki/Alloy AMD64 CI verification remains pending.
+Loki and Grafana Alloy provide automatic collection of genuine demo application logs, with original timestamps, normalized paths, severity, request durations and correlation IDs. Grafana visualizes both metrics and logs through a version-controlled, five-panel dashboard with two provisioned data sources.
 
-The next milestone introduces Grafana visualization and a focused operational dashboard, followed by complete infrastructure integration.
+All eight long-running infrastructure services have been verified together with database migrations, control plane readiness during simulated sandbox failure, and separate network memberships. The complete local backend regression suite passed all 203 tests with 100% application statement coverage (550/550). Phase 2 implementation and local verification are complete; final AMD64 CI verification is pending.
+
+The next milestone is Phase 3: typed Prometheus and Loki evidence retrieval, automated incident detection, classification, persistence and deduplication. No automated incident detection or LLM-powered investigation is implemented yet.
 
 Subsequent development phases will focus on automated incident detection, evidence collection, LangGraph-powered investigation, root cause analysis, remediation planning, human approval, and controlled recovery verification.
