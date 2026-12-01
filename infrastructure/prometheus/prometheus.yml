@@ -1,0 +1,25 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 3s
+  evaluation_interval: 5s
+
+storage:
+  tsdb:
+    retention:
+      time: 7d
+      size: 512MB
+
+scrape_configs:
+  - job_name: demo-api
+    metrics_path: /metrics
+
+    static_configs:
+      - targets:
+          - demo-api:8000
+
+  - job_name: prometheus
+    metrics_path: /metrics
+
+    static_configs:
+      - targets:
+          - localhost:9090
