@@ -3,10 +3,18 @@ from secrets import compare_digest
 from time import sleep
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Path
+from fastapi import (
+    APIRouter,
+    FastAPI,
+    Header,
+    HTTPException,
+    Path,
+    Response,
+)
 from pydantic import BaseModel
 
 from app.demo.faults import FaultController, FaultMode
+from app.demo.metrics import DemoMetrics, MeasuredOrderRoute
 
 
 class OrderResponse(BaseModel):
@@ -46,6 +54,16 @@ def create_demo_app(
 
     faults = FaultController()
 
+    application.state.demo_metrics = DemoMetrics()
+
+    orders_router = APIRouter(
+        route_class=MeasuredOrderRoute,
+    )
+
+    @application.get("/metrics", include_in_schema=False)
+    def metrics() -> Response:
+        return application.state.demo_metrics.response()
+
     @application.get("/health")
     def health() -> dict[str, str]:
         return {
@@ -84,7 +102,7 @@ def create_demo_app(
 
         return configuration
 
-    @application.get(
+    @orders_router.get(
         "/orders/{order_id}",
         response_model=OrderResponse,
     )
@@ -117,6 +135,8 @@ def create_demo_app(
             )
 
         return order
+
+    application.include_router(orders_router)
 
     return application
 
