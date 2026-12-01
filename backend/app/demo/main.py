@@ -15,6 +15,8 @@ from pydantic import BaseModel
 
 from app.demo.faults import FaultController, FaultMode
 from app.demo.metrics import DemoMetrics, MeasuredOrderRoute
+from app.middleware.http_logging import HTTPLoggingMiddleware
+from app.middleware.request_id import RequestIDMiddleware
 
 
 class OrderResponse(BaseModel):
@@ -51,6 +53,9 @@ def create_demo_app(
         description="Controlled operational workload for OpsPilotAI",
         version="0.1.0",
     )
+
+    application.add_middleware(HTTPLoggingMiddleware)
+    application.add_middleware(RequestIDMiddleware)
 
     faults = FaultController()
 
