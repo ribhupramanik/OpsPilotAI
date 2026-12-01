@@ -1,3 +1,4 @@
+import json
 import os
 import secrets
 import subprocess
@@ -24,8 +25,12 @@ def test_grafana_operational_dashboard():
     environment = os.environ.copy()
     environment["OPSPILOT_GRAFANA_ADMIN_PASSWORD"] = password
     environment["OPSPILOT_DEMO_FAULT_TOKEN"] = fault_token
+    environment["OPSPILOT_POSTGRES_PASSWORD"] = secrets.token_hex(32)
+    environment["OPSPILOT_POSTGRES_APP_PASSWORD"] = secrets.token_hex(32)
+    environment["OPSPILOT_POSTGRES_MIGRATOR_PASSWORD"] = secrets.token_hex(32)
+    environment["OPSPILOT_REDIS_PASSWORD"] = secrets.token_hex(32)
 
-    def compose(*arguments, check=True):
+    def compose(*arguments, check=True, capture_output=False):
         return subprocess.run(
             [
                 "docker",
@@ -34,6 +39,12 @@ def test_grafana_operational_dashboard():
                 project,
                 "-f",
                 "compose.yaml",
+                "-f",
+                "compose.database.yaml",
+                "-f",
+                "compose.redis.yaml",
+                "-f",
+                "compose.migrations.yaml",
                 "-f",
                 "compose.demo.yaml",
                 "-f",
@@ -50,6 +61,7 @@ def test_grafana_operational_dashboard():
             env=environment,
             stdin=subprocess.DEVNULL,
             check=check,
+            capture_output=capture_output,
             text=True,
             timeout=300,
         )
@@ -60,16 +72,125 @@ def test_grafana_operational_dashboard():
         compose(
             "up",
             "-d",
+            "--wait",
+            "--wait-timeout",
+            "90",
+            "postgres",
+            "redis",
+        )
+
+        compose(
+            "run",
+            "--rm",
+            "--build",
+            "--no-deps",
+            "-T",
+            "--interactive=false",
+            "migrate",
+        )
+
+        revision = compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "--interactive=false",
+            "migrate",
+            "current",
+            capture_output=True,
+        )
+
+        assert "0001_create_incidents (head)" in revision.stdout
+
+        print("PASS: Database migrations applied")
+
+        compose(
+            "up",
+            "-d",
             "--build",
             "--wait",
             "--wait-timeout",
             "90",
+            "api",
             "demo-api",
             "prometheus",
             "loki",
             "alloy",
             "grafana",
         )
+
+        def get_networks(service):
+            container_id = compose(
+                "ps",
+                "-q",
+                service,
+                capture_output=True,
+            ).stdout.strip()
+
+            assert container_id
+
+            result = subprocess.run(
+                [
+                    "docker",
+                    "inspect",
+                    "--format",
+                    "{{json .NetworkSettings.Networks}}",
+                    container_id,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=30,
+            )
+
+            return set(json.loads(result.stdout))
+
+        control_networks = get_networks("api")
+        sandbox_networks = get_networks("demo-api")
+
+        assert len(control_networks) == 1
+        assert len(sandbox_networks) == 1
+
+        assert control_networks.isdisjoint(sandbox_networks)
+
+        for service in ("postgres", "redis"):
+            assert get_networks(service) == control_networks
+
+        for service in ("prometheus", "loki", "alloy", "grafana"):
+            assert get_networks(service) == sandbox_networks
+
+        print("PASS: Control plane and sandbox network isolation")
+
+        def verify_control_plane():
+            with httpx.Client(
+                base_url="http://127.0.0.1:8001",
+                timeout=10,
+                trust_env=False,
+            ) as client:
+                health = client.get("/health")
+
+                assert health.status_code == 200
+
+                assert health.json() == {
+                    "service": "opspilot-api",
+                    "status": "healthy",
+                }
+
+                readiness = client.get("/ready")
+
+                assert readiness.status_code == 200
+
+                assert readiness.json() == {
+                    "service": "opspilot-api",
+                    "status": "ready",
+                    "database": "available",
+                    "redis": "available",
+                }
+
+        verify_control_plane()
+
+        print("PASS: Control plane health and dependency readiness")
 
         with (
             httpx.Client(
@@ -181,6 +302,10 @@ def test_grafana_operational_dashboard():
 
             assert failure.status_code == 503
 
+            verify_control_plane()
+
+            print("PASS: Control plane remains ready during sandbox failure")
+
             request_id = failure.headers["X-Request-ID"]
 
             deadline = monotonic() + 60
@@ -273,6 +398,10 @@ def test_grafana_operational_dashboard():
 
             print("PASS: Demo application recovery")
 
+            verify_control_plane()
+
+            print("PASS: Complete infrastructure remains operational")
+
             print("All Grafana integration checks passed.")
 
     except Exception:
@@ -284,6 +413,9 @@ def test_grafana_operational_dashboard():
             "loki",
             "alloy",
             "demo-api",
+            "api",
+            "postgres",
+            "redis",
             check=False,
         )
 
