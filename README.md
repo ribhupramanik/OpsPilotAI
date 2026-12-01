@@ -5,8 +5,9 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.165.0-009688)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16.16-4169E1)
 ![Redis](https://img.shields.io/badge/Redis-8.2.11-DC382D)
+![Prometheus](https://img.shields.io/badge/Prometheus-3.13.5-E6522C)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED)
-![Tests](https://img.shields.io/badge/Tests-186-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-194-brightgreen)
 ![Coverage](https://img.shields.io/badge/Statement%20Coverage-100%25-brightgreen)
 ![Status](https://img.shields.io/badge/Status-In%20Development-orange)
 
@@ -18,7 +19,15 @@ The project aims to combine large language models, agentic workflows, infrastruc
 
 The system is being developed with an emphasis on reliability, security, explainability, human oversight, and test-driven development.
 
-The current implementation establishes the backend, persistence, migration, coordination, and container infrastructure required for subsequent agentic workflows.
+The current implementation establishes the backend, persistence,
+migration, coordination, container infrastructure, controlled
+incident simulation, automated workload generation, and
+Prometheus-based observability required for subsequent agentic
+workflows.
+
+The operational sandbox generates reproducible application failures
+and collects measurable evidence through HTTP error rates, request
+latency histograms, service availability, and request throughput.
 
 ## Current Features
 
@@ -63,6 +72,84 @@ The current implementation establishes the backend, persistence, migration, coor
 - Redis outage detection and recovery.
 - Internal Docker network communication without published Redis ports.
 
+### Demo Application and Incident Simulation
+
+- Independent FastAPI order-processing service.
+- Isolated sandbox network.
+- Authenticated fault-control interface.
+- Deterministic HTTP 500 error-rate simulation.
+- Controlled high-latency simulation.
+- Simulated downstream dependency failures.
+- Independent application liveness during incidents.
+- Controlled application recovery.
+- Automated containerized workload generation.
+- Configurable request counts and inter-request intervals.
+- HTTP response aggregation and transport failure handling.
+- Machine-readable workload summaries.
+- Workload credential isolation.
+
+#### Supported Operational Modes
+
+| Mode | Behaviour |
+| -------------------- | ----------------------------------------------- |
+| `normal` | Successful order processing |
+| `error_rate` | Deterministic 50% HTTP 500 error rate |
+| `high_latency` | Artificial one-second response delay |
+| `dependency_failure` | Simulated downstream failure returning HTTP 503 |
+
+Fault configuration is protected through a dedicated operator token and is disabled when no token is configured.
+
+Application liveness remains independent of injected operational failures.
+
+### Automated Workload Generation
+
+A dedicated workload container generates repeated HTTP requests against the demo service.
+
+The workload generator supports configurable request counts and inter-request intervals, HTTP status aggregation, transport failure handling, and machine-readable JSON summaries.
+
+The generator operates within the sandbox network and does not receive fault-control or control plane credentials.
+
+### Infrastructure Configuration
+
+| Property | Value |
+| ------------------------------ | ------------- |
+| Demo Service | demo-api |
+| Workload Service | demo-workload |
+| Demo Host Port | 8002 |
+| Network | sandbox |
+| Demo Memory Limit | 128 MiB |
+| Demo CPU Limit | 0.5 CPU |
+| Workload Memory Limit | 64 MiB |
+| Workload CPU Limit | 0.25 CPU |
+| Default Request Count | 60 |
+| Default Inter-request Interval | 0.25 seconds |
+
+### Current Limitations
+
+- Demo orders contain static synthetic data.
+- Dependency failures are simulated at the HTTP layer.
+- Fault state is ephemeral and intended for a single-worker process.
+- The workload generator uses sequential requests rather than fixed-rate concurrent traffic.
+- Centralized log aggregation remains planned.
+
+## Prometheus Observability
+
+- Application-specific Prometheus metrics registry.
+- HTTP request counters with normalized route labels.
+- Request latency histograms.
+- HTTP 5xx error-rate measurement.
+- Request throughput measurement.
+- P95 latency estimation through PromQL.
+- Automated metric scraping every five seconds.
+- Demo application and Prometheus self-monitoring.
+- Persistent time-series storage.
+- Configurable metric retention.
+- Historical metric persistence across container recreation.
+- Verified operational incident and recovery measurements.
+- Disabled administrative and HTTP lifecycle APIs.
+- Automated Prometheus integration testing.
+
+
 ### Infrastructure and Engineering
 
 - Digest-pinned Docker images.
@@ -73,7 +160,7 @@ The current implementation establishes the backend, persistence, migration, coor
 - Docker Compose orchestration.
 - Automated container health checks.
 - Automated infrastructure smoke testing.
-- Real PostgreSQL and Redis integration tests.
+- Real PostgreSQL, Redis, demo workload, and Prometheus integration tests.
 - Pinned production and development dependencies.
 - GitHub Actions continuous integration.
 - Incremental test-driven development.
@@ -82,7 +169,9 @@ The current implementation establishes the backend, persistence, migration, coor
 ## Planned Agentic Capabilities
 
 - Automated infrastructure incident detection.
-- Operational metrics and log collection.
+- Centralized operational log collection.
+- Automated metrics and log evidence retrieval.
+- Time-correlated operational evidence analysis.
 - Multi-step AI-powered incident investigation.
 - Evidence-based root cause analysis.
 - Automated remediation planning.
@@ -96,36 +185,39 @@ The current implementation establishes the backend, persistence, migration, coor
 
 ### Currently Implemented
 
-| Component                        | Technology        |
+| Component | Technology |
 | -------------------------------- | ----------------- |
-| Programming Language             | Python 3.12.16    |
-| Backend Framework                | FastAPI 0.165.0   |
-| ASGI Server                      | Uvicorn 0.54.0    |
-| Database                         | PostgreSQL 16.16  |
-| ORM                              | SQLAlchemy 2.0.58 |
-| Database Driver                  | Psycopg 3.3.9     |
-| Database Migrations              | Alembic 1.20.1    |
-| Temporary State and Coordination | Redis 8.2.11      |
-| Redis Client                     | redis-py 8.2.0    |
-| Configuration                    | Pydantic Settings |
-| Validation                       | Pydantic          |
-| Testing                          | Pytest            |
-| Test Coverage                    | Pytest-cov        |
-| Linting and Formatting           | Ruff              |
-| Containerization                 | Docker            |
-| Container Orchestration          | Docker Compose    |
-| Continuous Integration           | GitHub Actions    |
+| Programming Language | Python 3.12.16 |
+| Backend Framework | FastAPI 0.165.0 |
+| ASGI Server | Uvicorn 0.54.0 |
+| Database | PostgreSQL 16.16 |
+| ORM | SQLAlchemy 2.0.58 |
+| Database Driver | Psycopg 3.3.9 |
+| Database Migrations | Alembic 1.20.1 |
+| Temporary State and Coordination | Redis 8.2.11 |
+| Redis Client | redis-py 8.2.0 |
+| Configuration | Pydantic Settings |
+| Validation | Pydantic |
+| Testing | Pytest |
+| Test Coverage | Pytest-cov |
+| Linting and Formatting | Ruff |
+| Containerization | Docker |
+| Container Orchestration | Docker Compose |
+| Continuous Integration | GitHub Actions |
+| Metrics Collection | Prometheus 3.13.5 |
+| Metrics Instrumentation | prometheus-client 0.26.0 |
+| Time-Series Query Language | PromQL |
+| Workload Generation | Python Standard Library |
 
 ### Planned Technologies
 
-| Component                    | Technology                                |
+| Component | Technology |
 | ---------------------------- | ----------------------------------------- |
-| Agentic Workflow             | LangGraph                                 |
-| LLM Integration              | Groq / Provider-independent LLM interface |
-| Metrics Collection           | Prometheus                                |
-| Log Aggregation              | Loki                                      |
-| Infrastructure Visualization | Grafana                                   |
-| Frontend                     | React and Vite                            |
+| Agentic Workflow | LangGraph |
+| LLM Integration | Groq / Provider-independent LLM interface |
+| Log Aggregation | Loki |
+| Infrastructure Visualization | Grafana |
+| Frontend | React and Vite |
 
 ## System Architecture
 
@@ -133,20 +225,47 @@ The current implementation establishes the backend, persistence, migration, coor
 
 ```mermaid
 flowchart TD
-    CLIENT[API Client] --> API[FastAPI Backend]
+    CLIENT[API Client]
 
-    API --> LOG[Structured JSON Logging]
-    API --> PG[(PostgreSQL)]
-    API --> REDIS[(Redis)]
+    subgraph CONTROL[Control Plane Network]
+        API[FastAPI Backend]
+        LOG[Structured JSON Logging]
+        PG[(PostgreSQL)]
+        REDIS[(Redis)]
+        MIGRATE[Alembic Migration Service]
+        DATA[Application Schema]
+        HISTORY[Protected Migration History]
+        INCIDENT[Incident Records]
+        STATE[Temporary State and Coordination]
 
-    MIGRATE[Alembic Migration Service] --> PG
+        API --> LOG
+        API --> PG
+        API --> REDIS
+        MIGRATE --> PG
+        PG --> DATA
+        PG --> HISTORY
+        DATA --> INCIDENT
+        REDIS --> STATE
+    end
 
-    PG --> DATA[Application Schema]
-    PG --> HISTORY[Protected Migration History]
+    subgraph SANDBOX[Sandbox Network]
+        WORKLOAD[Automated Workload Generator]
+        DEMO[Demo Order API]
+        FAULTS[Authenticated Fault Controller]
+        METRICS[Request Counters and Latency Histograms]
+        PROM[Prometheus]
+        TSDB[(Time-Series Storage)]
 
-    DATA --> INCIDENT[Incident Records]
+        WORKLOAD --> DEMO
+        FAULTS --> DEMO
+        DEMO --> METRICS
+        PROM -->|Scrape every 5 seconds| METRICS
+        PROM --> TSDB
+    end
 
-    REDIS --> STATE[Temporary State and Coordination Primitives]
+    CLIENT --> API
+    OPERATOR[Local Operator] --> FAULTS
+    OPERATOR --> PROM
 ```
 
 PostgreSQL provides durable application persistence, while Redis provides temporary state and coordination primitives.
@@ -197,6 +316,13 @@ OpsPilotAI/
 │   │   │   ├── logging.py
 │   │   │   ├── log_sanitization.py
 │   │   │   └── request_context.py
+│   │   ├── demo/
+│   │   │   ├── __init__.py
+│   │   │   ├── __main__.py
+│   │   │   ├── faults.py
+│   │   │   ├── main.py
+│   │   │   ├── metrics.py
+│   │   │   └── workload.py
 │   │   ├── middleware/
 │   │   │   ├── http_logging.py
 │   │   │   └── request_id.py
@@ -213,6 +339,13 @@ OpsPilotAI/
 │   │   ├── env.py
 │   │   └── script.py.mako
 │   ├── tests/
+│   │   ├── test_demo_application.py
+│   │   ├── test_demo_faults.py
+│   │   ├── test_demo_workload.py
+│   │   ├── test_demo_metrics.py
+│   │   ├── test_demo_integration.py
+│   │   ├── test_prometheus_integration.py
+│   │   └── ...
 │   ├── alembic.ini
 │   ├── .dockerignore
 │   ├── Dockerfile
@@ -220,9 +353,11 @@ OpsPilotAI/
 │   ├── requirements.txt
 │   └── requirements-dev.txt
 ├── infrastructure/
-│   └── postgres/
-│       └── init/
-│           └── 01-create-roles.sh
+│   ├── postgres/
+│   │   └── init/
+│   │       └── 01-create-roles.sh
+│   └── prometheus/
+│       └── prometheus.yml
 ├── scripts/
 │   ├── container_smoke_test.py
 │   └── database_smoke_test.py
@@ -232,6 +367,8 @@ OpsPilotAI/
 ├── compose.database.yaml
 ├── compose.migrations.yaml
 ├── compose.redis.yaml
+├── compose.demo.yaml
+├── compose.prometheus.yaml
 └── README.md
 ```
 
@@ -277,34 +414,34 @@ test -f .env || cp .env.example .env
 
 #### Application Configuration
 
-| Variable                    | Default     |
+| Variable | Default |
 | --------------------------- | ----------- |
-| `OPSPILOT_APP_NAME`         | OpsPilot AI |
-| `OPSPILOT_APP_VERSION`      | 0.1.0       |
-| `OPSPILOT_ENVIRONMENT`      | development |
-| `OPSPILOT_DEBUG`            | false       |
-| `OPSPILOT_LOG_LEVEL`        | INFO        |
-| `OPSPILOT_DATABASE_ENABLED` | false       |
-| `OPSPILOT_REDIS_ENABLED`    | false       |
+| `OPSPILOT_APP_NAME` | OpsPilot AI |
+| `OPSPILOT_APP_VERSION` | 0.1.0 |
+| `OPSPILOT_ENVIRONMENT` | development |
+| `OPSPILOT_DEBUG` | false |
+| `OPSPILOT_LOG_LEVEL` | INFO |
+| `OPSPILOT_DATABASE_ENABLED` | false |
+| `OPSPILOT_REDIS_ENABLED` | false |
 
 #### PostgreSQL Configuration
 
-| Variable                              | Default                             |
+| Variable | Default |
 | ------------------------------------- | ----------------------------------- |
-| `OPSPILOT_POSTGRES_HOST`              | 127.0.0.1                           |
-| `OPSPILOT_POSTGRES_PORT`              | 5433                                |
-| `OPSPILOT_POSTGRES_DATABASE`          | opspilot                            |
-| `OPSPILOT_POSTGRES_USERNAME`          | opspilot_app                        |
-| `OPSPILOT_POSTGRES_PASSWORD`          | Required for infrastructure startup |
-| `OPSPILOT_POSTGRES_MIGRATOR_PASSWORD` | Required for migrations             |
-| `OPSPILOT_POSTGRES_APP_PASSWORD`      | Required for database connectivity  |
+| `OPSPILOT_POSTGRES_HOST` | 127.0.0.1 |
+| `OPSPILOT_POSTGRES_PORT` | 5433 |
+| `OPSPILOT_POSTGRES_DATABASE` | opspilot |
+| `OPSPILOT_POSTGRES_USERNAME` | opspilot_app |
+| `OPSPILOT_POSTGRES_PASSWORD` | Required for infrastructure startup |
+| `OPSPILOT_POSTGRES_MIGRATOR_PASSWORD` | Required for migrations |
+| `OPSPILOT_POSTGRES_APP_PASSWORD` | Required for database connectivity |
 
 #### Redis Configuration
 
-| Variable                  | Default                        |
+| Variable | Default |
 | ------------------------- | ------------------------------ |
-| `OPSPILOT_REDIS_HOST`     | 127.0.0.1                      |
-| `OPSPILOT_REDIS_PORT`     | 6379                           |
+| `OPSPILOT_REDIS_HOST` | 127.0.0.1 |
+| `OPSPILOT_REDIS_PORT` | 6379 |
 | `OPSPILOT_REDIS_PASSWORD` | Required when Redis is enabled |
 
 The default standalone API does not require PostgreSQL or Redis credentials.
@@ -312,6 +449,21 @@ The default standalone API does not require PostgreSQL or Redis credentials.
 Actual credentials must never be committed to version control.
 
 The Redis Docker service does not publish a host port. Its Compose configuration automatically supplies the internal hostname and port to the API container.
+
+#### Demo Application Configuration
+
+| Variable | Default |
+| --- | --- |
+| `OPSPILOT_DEMO_FAULT_TOKEN` | Empty (fault control disabled) |
+
+The fault-control token enables authenticated configuration of
+controlled operational failures.
+
+The demo application and workload generator do not require
+PostgreSQL or Redis credentials.
+
+The workload generator does not receive the fault-control token.
+Actual fault-control tokens must never be committed to version control.
 
 ### Start the Development Server
 
@@ -334,12 +486,14 @@ The standalone API remains live without configured infrastructure, but readiness
 
 ### Compose Configuration
 
-| File                      | Responsibility                                    |
-| ------------------------- | ------------------------------------------------- |
-| `compose.yaml`            | Base FastAPI application                          |
-| `compose.database.yaml`   | PostgreSQL infrastructure                         |
-| `compose.migrations.yaml` | One-shot database migration service               |
-| `compose.redis.yaml`      | Redis infrastructure and application connectivity |
+| File | Responsibility |
+| ------------------------- | --------------------------------------------------- |
+| `compose.yaml` | Base FastAPI application |
+| `compose.database.yaml` | PostgreSQL infrastructure |
+| `compose.migrations.yaml` | One-shot database migration service |
+| `compose.redis.yaml` | Redis infrastructure and application connectivity |
+| `compose.demo.yaml` | Isolated demo API and automated workload generation |
+| `compose.prometheus.yaml` | Prometheus metric collection and persistent storage |
 
 ### Standalone Application
 
@@ -367,7 +521,7 @@ docker compose logs -f api
 docker compose down
 ```
 
-### Full Infrastructure Startup
+### Control Plane Infrastructure Startup
 
 The following deployment procedure requires valid, non-empty credentials configured in the environment or local `.env` file.
 
@@ -445,7 +599,7 @@ Expected response:
 }
 ```
 
-#### Stop the Full Infrastructure
+#### Stop the Control Plane Infrastructure
 
 ```bash
 docker compose \
@@ -459,6 +613,93 @@ docker compose \
 The PostgreSQL data volume is retained.
 
 Do not use `down --volumes` against a persistent deployment unless permanent data deletion is explicitly intended.
+
+### Running the Observability Sandbox
+
+The demo application and Prometheus can be started independently
+of the PostgreSQL and Redis infrastructure.
+
+Ensure ports 8002 and 9090 are available.
+
+Fault simulation is disabled by default. To enable it, set a non-empty `OPSPILOT_DEMO_FAULT_TOKEN` in your local `.env` file or export it in your shell before starting the sandbox. For a temporary token in the current shell:
+
+```bash
+export OPSPILOT_DEMO_FAULT_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+```
+
+From the project root:
+
+```bash
+docker compose \
+  --project-name opspilot-observability \
+  -f compose.yaml \
+  -f compose.demo.yaml \
+  -f compose.prometheus.yaml \
+  up -d --build --wait demo-api prometheus
+```
+
+Available endpoints:
+
+- Demo API health: http://127.0.0.1:8002/health
+- Sample order: http://127.0.0.1:8002/orders/1001
+- Application metrics: http://127.0.0.1:8002/metrics
+- Prometheus UI: http://127.0.0.1:9090
+- Prometheus scrape targets: http://127.0.0.1:9090/targets
+
+### Generate Automated Workload
+
+```bash
+docker compose \
+  --project-name opspilot-observability \
+  -f compose.yaml \
+  -f compose.demo.yaml \
+  -f compose.prometheus.yaml \
+  --profile workload \
+  run --rm -T --no-deps demo-workload \
+  python -m app.demo --requests 100 --interval 0.25
+```
+
+The workload generator submits controlled requests to the demo application and produces a JSON summary containing request counts, HTTP response codes, and transport failures.
+
+### Simulate an Incident
+
+With a fault-control token exported in the current shell and configured in the running demo API, enable the controlled HTTP 500 error-rate mode:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8002/internal/faults \
+  -H "X-Demo-Fault-Token: $OPSPILOT_DEMO_FAULT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"error_rate"}'
+```
+
+Run the workload command again to generate incident traffic. To simulate latency or dependency failure, use `high_latency` or `dependency_failure` instead.
+
+Restore normal operation:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8002/internal/faults \
+  -H "X-Demo-Fault-Token: $OPSPILOT_DEMO_FAULT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"normal"}'
+```
+
+The fault token is for the local demo sandbox only. Do not share it or commit it to version control.
+
+### Stop the Observability Sandbox
+
+```bash
+docker compose \
+  --project-name opspilot-observability \
+  -f compose.yaml \
+  -f compose.demo.yaml \
+  -f compose.prometheus.yaml \
+  down
+```
+
+The Prometheus time-series storage volume is retained.
+
+Do not use `down --volumes` unless permanent deletion of historical
+metrics is explicitly intended.
 
 ## Container Security
 
@@ -485,27 +726,27 @@ OpsPilotAI uses PostgreSQL 16.16 for durable control plane persistence.
 
 ### Database Configuration
 
-| Property           | Value               |
+| Property | Value |
 | ------------------ | ------------------- |
-| Database           | opspilot            |
-| Application Schema | opspilot            |
-| Migration Schema   | opspilot_migrations |
-| Docker Hostname    | postgres            |
-| Internal Port      | 5432                |
-| Local Host Port    | 5433                |
-| Host Binding       | 127.0.0.1           |
-| Authentication     | SCRAM-SHA-256       |
-| Memory Limit       | 512 MiB             |
-| CPU Limit          | 1 CPU               |
-| Shared Memory      | 128 MiB             |
+| Database | opspilot |
+| Application Schema | opspilot |
+| Migration Schema | opspilot_migrations |
+| Docker Hostname | postgres |
+| Internal Port | 5432 |
+| Local Host Port | 5433 |
+| Host Binding | 127.0.0.1 |
+| Authentication | SCRAM-SHA-256 |
+| Memory Limit | 512 MiB |
+| CPU Limit | 1 CPU |
+| Shared Memory | 128 MiB |
 
 ### Database Roles
 
-| Role                | Responsibility                             |
+| Role | Responsibility |
 | ------------------- | ------------------------------------------ |
-| `opspilot_admin`    | Database initialization and administration |
-| `opspilot_migrator` | Schema ownership and database migrations   |
-| `opspilot_app`      | Restricted application data access         |
+| `opspilot_admin` | Database initialization and administration |
+| `opspilot_migrator` | Schema ownership and database migrations |
+| `opspilot_app` | Restricted application data access |
 
 The application role can read, insert, update, and delete application records but cannot perform administrative operations or modify the application schema.
 
@@ -546,9 +787,9 @@ The migration infrastructure provides:
 
 ### Database Schema Separation
 
-| Schema                | Purpose                             |
+| Schema | Purpose |
 | --------------------- | ----------------------------------- |
-| `opspilot`            | Application data and ORM models     |
+| `opspilot` | Application data and ORM models |
 | `opspilot_migrations` | Protected Alembic migration history |
 
 The runtime application cannot access or modify the migration history schema.
@@ -559,15 +800,15 @@ Database migrations are executed explicitly using `opspilot_migrator` rather tha
 
 The initial migration, `0001_create_incidents`, creates the `opspilot.incidents` table.
 
-| Field        | Database Type | Description               |
+| Field | Database Type | Description |
 | ------------ | ------------- | ------------------------- |
-| id           | UUID          | Primary key               |
-| title        | VARCHAR(255)  | Incident title            |
-| description  | TEXT          | Optional incident details |
-| service_name | VARCHAR(100)  | Affected service          |
-| severity     | VARCHAR(20)   | Incident severity         |
-| status       | VARCHAR(20)   | Incident lifecycle status |
-| created_at   | TIMESTAMPTZ   | Creation timestamp        |
+| id | UUID | Primary key |
+| title | VARCHAR(255) | Incident title |
+| description | TEXT | Optional incident details |
+| service_name | VARCHAR(100) | Affected service |
+| severity | VARCHAR(20) | Incident severity |
+| status | VARCHAR(20) | Incident lifecycle status |
+| created_at | TIMESTAMPTZ | Creation timestamp |
 
 Supported severity levels:
 
@@ -656,23 +897,23 @@ PostgreSQL remains the durable source of truth.
 
 ### Redis Configuration
 
-| Property               | Value                  |
+| Property | Value |
 | ---------------------- | ---------------------- |
-| Redis Version          | 8.2.11 Alpine          |
-| Docker Hostname        | redis                  |
-| Internal Port          | 6379                   |
-| Published Host Port    | None                   |
-| Authentication         | Password-protected ACL |
-| Key Namespace          | `opspilot:*`           |
-| Container Memory Limit | 256 MiB                |
-| Redis Maximum Memory   | 96 MiB                 |
-| CPU Limit              | 0.5 CPU                |
-| Eviction Policy        | noeviction             |
-| RDB Persistence        | Disabled               |
-| AOF Persistence        | Disabled               |
-| Connection Pool Limit  | 10                     |
-| Socket Connect Timeout | 2 seconds              |
-| Socket Timeout         | 2 seconds              |
+| Redis Version | 8.2.11 Alpine |
+| Docker Hostname | redis |
+| Internal Port | 6379 |
+| Published Host Port | None |
+| Authentication | Password-protected ACL |
+| Key Namespace | `opspilot:*` |
+| Container Memory Limit | 256 MiB |
+| Redis Maximum Memory | 96 MiB |
+| CPU Limit | 0.5 CPU |
+| Eviction Policy | noeviction |
+| RDB Persistence | Disabled |
+| AOF Persistence | Disabled |
+| Connection Pool Limit | 10 |
+| Socket Connect Timeout | 2 seconds |
+| Socket Timeout | 2 seconds |
 
 ### Redis Security
 
@@ -727,60 +968,126 @@ OpsPilotAI includes an isolated FastAPI order-processing service that provides a
 
 The demo application runs independently of the control plane and does not receive PostgreSQL or Redis credentials.
 
-### Supported Operational Modes
+## Prometheus Observability
 
-| Mode                 | Behaviour                                       |
-| -------------------- | ----------------------------------------------- |
-| `normal`             | Successful order processing                     |
-| `error_rate`         | Deterministic 50% HTTP 500 error rate           |
-| `high_latency`       | Artificial one-second response delay            |
-| `dependency_failure` | Simulated downstream failure returning HTTP 503 |
+OpsPilotAI integrates Prometheus for time-series metric collection, operational anomaly investigation, and recovery verification.
 
-Fault configuration is protected through a dedicated operator token and is disabled when no token is configured.
+### Application Metrics
 
-Application liveness remains independent of injected operational failures.
+| Metric | Type | Purpose |
+| --- | --- | --- |
+| `opspilot_demo_http_requests_total` | Counter | HTTP request volume and error rates |
+| `opspilot_demo_http_request_duration_seconds` | Histogram | Request latency and percentile estimation |
 
-### Automated Workload Generation
+Metrics use normalized route templates to prevent excessive label cardinality. Health checks, documentation requests, fault-control requests, and metrics scrapes are excluded from order-processing statistics.
 
-A dedicated workload container generates repeated HTTP requests against the demo service.
+### Prometheus Infrastructure
 
-The workload generator supports configurable request counts and inter-request intervals, HTTP status aggregation, transport failure handling, and machine-readable JSON summaries.
+| Property | Configuration |
+| --- | --- |
+| Version | Prometheus 3.13.5 LTS |
+| Image | Multi-architecture digest-pinned image |
+| Host Endpoint | http://127.0.0.1:9090 |
+| Scrape Interval | 5 seconds |
+| Scrape Timeout | 3 seconds |
+| Data Retention | 7 days |
+| Storage Retention Size | 512 MiB |
+| Memory Limit | 512 MiB |
+| CPU Limit | 0.5 CPU |
+| Storage | Persistent Docker volume |
+| Network | Sandbox |
 
-The generator operates within the sandbox network and does not receive fault-control or control plane credentials.
+Prometheus runs as a non-root process with a read-only root filesystem, restricted Linux capabilities, and disabled administrative and HTTP lifecycle APIs.
 
-### Infrastructure Configuration
+### Example PromQL Queries
 
-| Property                       | Value         |
-| ------------------------------ | ------------- |
-| Demo Service                   | demo-api      |
-| Workload Service               | demo-workload |
-| Demo Host Port                 | 8002          |
-| Network                        | sandbox       |
-| Demo Memory Limit              | 128 MiB       |
-| Demo CPU Limit                 | 0.5 CPU       |
-| Workload Memory Limit          | 64 MiB        |
-| Workload CPU Limit             | 0.25 CPU      |
-| Default Request Count          | 60            |
-| Default Inter-request Interval | 0.25 seconds  |
+Run these queries in the Prometheus UI while generating workload traffic. The examples use a one-minute observation window.
+
+HTTP 5xx error percentage:
+
+```promql
+100 *
+(
+  sum(rate(opspilot_demo_http_requests_total{job="demo-api",status=~"5.."}[1m]))
+  or
+  0 * sum(rate(opspilot_demo_http_requests_total{job="demo-api"}[1m]))
+)
+/
+sum(rate(opspilot_demo_http_requests_total{job="demo-api"}[1m]))
+```
+
+P95 latency (seconds):
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le) (
+    rate(opspilot_demo_http_request_duration_seconds_bucket{job="demo-api"}[1m])
+  )
+)
+```
+
+Request throughput (requests per second):
+
+```promql
+sum(rate(opspilot_demo_http_requests_total{job="demo-api"}[1m]))
+```
+
+Target availability:
+
+```promql
+up{job="demo-api"}
+```
+
+Rate and percentile queries require sufficient scrape samples and traffic. An empty result or undefined ratio is not evidence of healthy operation.
+
+### Verified Operational Measurements
+
+The following measurements were collected during the successful local Prometheus integration test on December 1, 2026, using 20-second observation windows. They are sandbox measurements, not production performance benchmarks.
+
+| Scenario | HTTP 5xx Rate | P95 Latency | Throughput |
+| --- | ---: | ---: | ---: |
+| Normal | 0.00% | 4.7 ms | 4.80 req/s |
+| Elevated Error Rate | 49.32% | 4.7 ms | 4.87 req/s |
+| High Latency | 0.00% | 1,475 ms | 0.80 req/s |
+| Dependency Failure | 100.00% | 4.7 ms | 4.80 req/s |
+| Recovery | 0.00% | 4.7 ms | 4.80 req/s |
+
+Historical metrics persist across Prometheus container recreation, and automated metric collection resumes following startup.
 
 ### Current Limitations
 
-- Demo orders contain static synthetic data.
-- Dependency failures are simulated at the HTTP layer.
-- Fault state is ephemeral and intended for a single-worker process.
-- The workload generator uses sequential requests rather than fixed-rate concurrent traffic.
-- Prometheus instrumentation and centralized log collection remain planned.
+- Histogram-derived latency percentiles are estimates.
+- The workload generator executes sequential requests.
+- Prometheus is unauthenticated within the trusted local sandbox.
+- Storage retention size is not a strict filesystem quota.
+- Automated incident detection and agent-based evidence collection remain planned.
 
 ## API Endpoints
 
-| Method | Endpoint        | Description                         |
-| ------ | --------------- | ----------------------------------- |
-| GET    | `/health`       | Independent application liveness    |
-| GET    | `/ready`        | Infrastructure dependency readiness |
-| GET    | `/docs`         | Interactive Swagger documentation   |
-| GET    | `/openapi.json` | OpenAPI specification               |
+### Control Plane Endpoints
 
-### Example Health Response
+| Method | Endpoint | Description |
+| ------ | --------------- | ----------------------------------- |
+| GET | `/health` | Independent application liveness |
+| GET | `/ready` | Infrastructure dependency readiness |
+| GET | `/docs` | Interactive Swagger documentation |
+| GET | `/openapi.json` | OpenAPI specification |
+
+### Demo Application Endpoints
+
+The demo API is available on host port 8002.
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| GET | `/health` | Independent demo application liveness |
+| GET | `/orders/{order_id}` | Retrieve a synthetic order |
+| GET | `/metrics` | Prometheus metric exposition |
+| POST | `/internal/faults` | Authenticated operational fault configuration |
+
+The fault configuration endpoint requires a valid `X-Demo-Fault-Token` header and is disabled when no token is configured. Supported sample order IDs are `1001` and `1002`.
+
+### Example Control Plane Health Response
 
 ```json
 {
@@ -789,7 +1096,7 @@ The generator operates within the sandbox network and does not receive fault-con
 }
 ```
 
-### Example Readiness Response
+### Example Control Plane Readiness Response
 
 With PostgreSQL and Redis enabled and available:
 
@@ -813,16 +1120,16 @@ When Redis is unavailable:
 }
 ```
 
-### Readiness Behaviour
+### Control Plane Readiness Behaviour
 
-| PostgreSQL     | Redis       | HTTP Status |
+| PostgreSQL | Redis | HTTP Status |
 | -------------- | ----------- | ----------- |
-| Available      | Disabled    | 200         |
-| Available      | Available   | 200         |
-| Available      | Unavailable | 503         |
-| Unavailable    | Available   | 503         |
-| Unavailable    | Unavailable | 503         |
-| Not Configured | Disabled    | 503         |
+| Available | Disabled | 200 |
+| Available | Available | 200 |
+| Available | Unavailable | 503 |
+| Unavailable | Available | 503 |
+| Unavailable | Unavailable | 503 |
+| Not Configured | Disabled | 503 |
 
 When Redis is disabled, the `redis` field is omitted from the readiness response.
 
@@ -896,8 +1203,14 @@ python -m pytest \
 
 ### Demo Integration Tests
 
+From the backend directory:
+
+```bash
 OPSPILOT_RUN_DEMO_INTEGRATION=1 \
 python -m pytest tests/test_demo_integration.py -v
+```
+
+The demo integration suite verifies normal workload execution, controlled failures, latency simulation, application recovery, and workload credential isolation.
 
 ### Verify Linting and Formatting
 
@@ -942,6 +1255,28 @@ python -m pytest tests/test_redis_integration.py -v
 
 The Redis integration suite verifies security restrictions, authenticated operations, combined-service connectivity, and outage recovery.
 
+### Prometheus Integration Tests
+
+From the backend directory:
+
+```bash
+OPSPILOT_RUN_PROMETHEUS_INTEGRATION=1 \
+python -m pytest tests/test_prometheus_integration.py -v -s
+```
+
+The Prometheus integration suite verifies:
+
+- Prometheus configuration validation and container readiness.
+- Automated metric scraping and normal operational baseline.
+- Elevated HTTP 5xx error-rate and P95 latency measurements.
+- Request throughput and simulated dependency failure measurements.
+- Operational recovery.
+- Historical metric persistence across container recreation.
+- Resumed metric collection following container recreation.
+- Temporary infrastructure cleanup.
+
+The test uses actual HTTP requests and PromQL queries against an isolated Docker deployment. It includes timed observation windows and takes approximately two and a half minutes in the verified local run.
+
 ### Complete Backend Test Suite
 
 From the backend directory:
@@ -950,6 +1285,7 @@ From the backend directory:
 OPSPILOT_RUN_POSTGRES_INTEGRATION=1 \
 OPSPILOT_RUN_REDIS_INTEGRATION=1 \
 OPSPILOT_RUN_DEMO_INTEGRATION=1 \
+OPSPILOT_RUN_PROMETHEUS_INTEGRATION=1 \
 python -m pytest \
   --cov=app \
   --cov-report=term-missing \
@@ -957,11 +1293,11 @@ python -m pytest \
   -v
 ```
 
-Integration tests require Docker and available local ports 5433 and 8001.
+Integration tests require Docker and available local ports 5433, 8001, 8002, and 9090.
 
 They create isolated Docker Compose projects with temporary credentials and storage, which are removed after testing.
 
-Permanent database or Redis credentials are not required.
+Permanent database, Redis, or fault-control credentials are not required.
 
 ### Automated Container Smoke Testing
 
@@ -1021,33 +1357,44 @@ Each execution generates independent temporary credentials and creates a uniquel
 
 ### Current Verification Results
 
-| Verification                                      | Result      |
-| ------------------------------------------------- | ----------- |
-| Regular Backend Tests                             | 150 passing |
-| PostgreSQL Integration Tests                      | 7 passing   |
-| Redis Integration Tests                           | 2 passing   |
-| Total Backend Tests                               | 159 passing |
-| Application Statement Coverage                    | 100%        |
-| Covered Application Statements                    | 379/379     |
-| Container Smoke Checks                            | 12 passing  |
-| PostgreSQL Smoke Checks                           | 24 passing  |
-| Total Infrastructure Smoke Checks                 | 36 passing  |
-| Ruff Linting                                      | Passing     |
-| Ruff Formatting                                   | Passing     |
-| Python Files Verified by Ruff                     | 53          |
-| Linux ARM64 Container Compatibility               | Verified    |
-| Linux AMD64 Foundation and Database Compatibility | Verified    |
-| Linux AMD64 Redis Integration                     | Verified    |
-| CI Failure Detection                              | Verified    |
-| PostgreSQL Role Separation                        | Verified    |
-| Migration History Protection                      | Verified    |
-| Database Migration Lifecycle                      | Verified    |
-| Redis Authentication and ACLs                     | Verified    |
-| PostgreSQL Outage Recovery                        | Verified    |
-| Redis Outage Recovery                             | Verified    |
-| Temporary Infrastructure Cleanup                  | Verified    |
+| Verification | Result |
+| --- | --- |
+| Regular Backend Tests | 183 passing |
+| PostgreSQL Integration Tests | 7 passing |
+| Redis Integration Tests | 2 passing |
+| Demo Integration Tests | 1 passing |
+| Prometheus Integration Tests | 1 passing |
+| Total Backend Tests | 194 passing across verification runs |
+| Application Statement Coverage | 100% |
+| Covered Application Statements | 529/529 |
+| Container Smoke Checks | 12 passing |
+| PostgreSQL Smoke Checks | 24 passing |
+| Total Infrastructure Smoke Checks | 36 passing |
+| Ruff Linting | Passing |
+| Ruff Formatting | Passing |
+| Python Files Verified by Ruff | 65 |
+| Linux ARM64 Container Compatibility | Verified |
+| Linux AMD64 Foundation and Database Compatibility | Verified |
+| Linux AMD64 Redis Integration | Verified |
+| Linux AMD64 Demo Integration | Verified (CI run #9) |
+| Linux AMD64 Prometheus Integration | CI verification pending |
+| CI Failure Detection | Verified |
+| PostgreSQL Role Separation | Verified |
+| Migration History Protection | Verified |
+| Database Migration Lifecycle | Verified |
+| Redis Authentication and ACLs | Verified |
+| PostgreSQL Outage Recovery | Verified |
+| Redis Outage Recovery | Verified |
+| Controlled Incident Simulation | Verified |
+| Automated Workload Generation | Verified |
+| Workload Credential Isolation | Verified |
+| Prometheus Metric Collection | Verified |
+| PromQL Incident Measurements | Verified |
+| Operational Recovery Verification | Verified |
+| Historical Metric Persistence | Verified |
+| Temporary Infrastructure Cleanup | Verified |
 
-The test results reflect the latest completed local verification.
+The 194 tests have passed across local verification runs. The full combined suite has not yet been rerun after the Prometheus scalar timestamp parsing correction. Prometheus integration passed independently on Linux ARM64; Linux AMD64 CI verification remains pending.
 
 The coverage gate measures application statements under `backend/app`. It does not imply complete branch coverage or coverage of all infrastructure and migration scripts.
 
@@ -1091,7 +1438,12 @@ The workflow consists of two independent jobs.
 - Redis integration testing.
 - Redis security and outage recovery verification.
 
-PostgreSQL and Redis integration suites run sequentially to avoid conflicts over shared host ports.
+- Demo application and automated workload integration testing.
+- Controlled operational failure and workload credential isolation verification.
+
+The Prometheus integration test is ready for CI integration. Its Linux AMD64 verification is pending.
+
+PostgreSQL, Redis, and demo integration suites run sequentially to avoid conflicts over shared host ports. The Prometheus integration step must also run sequentially because it shares the demo application's host port.
 
 The CI pipeline has also been tested against an intentionally failing test on a temporary branch to verify regression detection.
 
@@ -1111,22 +1463,29 @@ Current limitations include:
 - Redis authentication traffic is not encrypted within the local Docker network.
 - Docker administrators can access environment-based credentials.
 - Production secret management and high availability remain outside the current implementation.
+- Demo operational failures are controlled simulations rather than real external infrastructure outages.
+- Demo fault state and metrics are process-local and assume single-worker execution.
+- The automated workload generator uses sequential requests rather than fixed-rate concurrent traffic.
+- Prometheus latency percentiles are histogram-based estimates.
+- Prometheus is unauthenticated within the trusted local sandbox.
+- Prometheus storage retention limits do not constitute strict filesystem quotas.
+- Centralized log aggregation and agent-based evidence retrieval remain planned.
 - Agentic investigation and remediation workflows have not yet been implemented.
 
 Future remediation workflows will prioritize restricted execution permissions, explicit human approval, operational evidence, and auditable actions.
 
 ## Development Roadmap
 
-| Phase   | Description                                      | Status      |
+| Phase | Description | Status |
 | ------- | ------------------------------------------------ | ----------- |
-| Phase 1 | Project foundation, logging, Docker and CI       | Complete    |
-| Phase 2 | DevOps infrastructure sandbox                    | In Progress |
-| Phase 3 | Incident detection and evidence collection       | Planned     |
-| Phase 4 | Agentic investigation and root cause analysis    | Planned     |
-| Phase 5 | Remediation planning and human approval          | Planned     |
-| Phase 6 | Controlled execution and recovery verification   | Planned     |
-| Phase 7 | Agent evaluation and benchmarking                | Planned     |
-| Phase 8 | Dashboard, deployment and portfolio presentation | Planned     |
+| Phase 1 | Project foundation, logging, Docker and CI | Complete |
+| Phase 2 | DevOps infrastructure sandbox | In Progress |
+| Phase 3 | Incident detection and evidence collection | Planned |
+| Phase 4 | Agentic investigation and root cause analysis | Planned |
+| Phase 5 | Remediation planning and human approval | Planned |
+| Phase 6 | Controlled execution and recovery verification | Planned |
+| Phase 7 | Agent evaluation and benchmarking | Planned |
+| Phase 8 | Dashboard, deployment and portfolio presentation | Planned |
 
 ### Phase 2 — Infrastructure Sandbox
 
@@ -1136,8 +1495,8 @@ Future remediation workflows will prioritize restricted execution permissions, e
 - [x] Alembic database migrations
 - [x] Redis infrastructure
 - [x] Demo application
-- [ ] Controlled incident simulation and workload generation — locally verified; CI pending
-- [ ] Prometheus metrics collection
+- [x] Controlled incident simulation and workload generation
+- [ ] Prometheus metrics collection — locally verified; CI pending
 - [ ] Loki log aggregation
 - [ ] Grafana dashboards
 - [ ] Complete infrastructure integration
@@ -1150,4 +1509,10 @@ The application foundation, structured logging system, container infrastructure,
 
 The persistent Incident model provides the initial domain foundation for subsequent incident detection, evidence collection, and investigation workflows.
 
-The next milestone introduces a dedicated demo application and controlled operational failures, followed by infrastructure observability and AI-powered incident investigation.
+The isolated operational sandbox provides authenticated fault simulation, reproducible application failures, automated workload generation, and controlled recovery verification.
+
+Prometheus provides automated time-series metric collection, HTTP error-rate measurement, request latency analysis, throughput measurement, and persistent historical evidence. Normal operation, elevated error rates, high latency, simulated dependency failures, and recovery have been verified locally.
+
+The next milestone introduces Loki-based centralized log aggregation, followed by Grafana visualization and infrastructure integration.
+
+Subsequent development phases will focus on automated incident detection, evidence collection, LangGraph-powered investigation, root cause analysis, remediation planning, human approval, and controlled recovery verification.
