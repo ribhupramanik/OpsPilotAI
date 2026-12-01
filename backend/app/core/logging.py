@@ -2,6 +2,7 @@ import json
 import logging
 import sys
 from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
 
 from app.core.log_sanitization import (
     sanitize_context_value,
@@ -21,6 +22,14 @@ ALLOWED_CONTEXT_FIELDS = (
 
 
 class JsonFormatter(logging.Formatter):
+    def __init__(
+        self,
+        *,
+        service_name: str = "opspilot-api",
+    ) -> None:
+        super().__init__()
+        self.service_name = service_name
+
     def format(self, record: logging.LogRecord) -> str:
         timestamp = (
             datetime.fromtimestamp(record.created, tz=UTC)
@@ -31,7 +40,7 @@ class JsonFormatter(logging.Formatter):
         payload = {
             "timestamp": timestamp,
             "level": record.levelname,
-            "service": "opspilot-api",
+            "service": sanitize_text(self.service_name),
             "logger": sanitize_text(record.name),
             "message": sanitize_text(record.getMessage()),
         }
@@ -55,7 +64,12 @@ class JsonFormatter(logging.Formatter):
         )
 
 
-def configure_logging(log_level: str = "INFO") -> None:
+def configure_logging(
+    log_level: str = "INFO",
+    *,
+    service_name: str = "opspilot-api",
+    log_file: str | None = None,
+) -> None:
     logger = logging.getLogger("opspilot")
     logger.setLevel(log_level)
     logger.propagate = False
@@ -64,8 +78,25 @@ def configure_logging(log_level: str = "INFO") -> None:
         logger.removeHandler(handler)
         handler.close()
 
+    formatter = JsonFormatter(
+        service_name=service_name,
+    )
+
     handler = logging.StreamHandler(sys.stdout)
     handler.setLevel(log_level)
-    handler.setFormatter(JsonFormatter())
+    handler.setFormatter(formatter)
 
     logger.addHandler(handler)
+
+    if log_file is not None:
+        file_handler = RotatingFileHandler(
+            log_file,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+
+        file_handler.setLevel(log_level)
+        file_handler.setFormatter(formatter)
+
+        logger.addHandler(file_handler)

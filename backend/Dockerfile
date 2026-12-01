@@ -38,6 +38,10 @@ COPY app ./app
 COPY alembic.ini ./alembic.ini
 COPY migrations ./migrations
 
+RUN mkdir -p /var/log/opspilot \
+    && chown 10001:10001 /var/log/opspilot \
+    && chmod 0750 /var/log/opspilot
+
 USER opspilot
 
 EXPOSE 8000
