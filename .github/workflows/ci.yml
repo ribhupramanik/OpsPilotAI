@@ -154,3 +154,13 @@ jobs:
             tests/test_prometheus_integration.py \
             -v -s \
             --tb=short
+
+      - name: Run Loki integration tests
+        working-directory: backend
+        env:
+          OPSPILOT_RUN_LOKI_INTEGRATION: "1"
+        run: |
+          python -m pytest \
+            tests/test_loki_integration.py \
+            -v -s \
+            --tb=short

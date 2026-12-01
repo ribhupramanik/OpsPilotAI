@@ -6,8 +6,10 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16.16-4169E1)
 ![Redis](https://img.shields.io/badge/Redis-8.2.11-DC382D)
 ![Prometheus](https://img.shields.io/badge/Prometheus-3.13.5-E6522C)
+![Loki](https://img.shields.io/badge/Loki-3.6.20-F46800)
+![Alloy](https://img.shields.io/badge/Alloy-1.22.0-F46800)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED)
-![Tests](https://img.shields.io/badge/Tests-194-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-202-brightgreen)
 ![Coverage](https://img.shields.io/badge/Statement%20Coverage-100%25-brightgreen)
 ![Status](https://img.shields.io/badge/Status-In%20Development-orange)
 
@@ -22,12 +24,13 @@ The system is being developed with an emphasis on reliability, security, explain
 The current implementation establishes the backend, persistence,
 migration, coordination, container infrastructure, controlled
 incident simulation, automated workload generation, and
-Prometheus-based observability required for subsequent agentic
-workflows.
+Prometheus-based metrics and Loki-based log aggregation through Grafana Alloy,
+required for subsequent agentic workflows.
 
 The operational sandbox generates reproducible application failures
 and collects measurable evidence through HTTP error rates, request
-latency histograms, service availability, and request throughput.
+latency histograms, service availability, request throughput, and correlated
+structured application logs.
 
 ## Current Features
 
@@ -88,51 +91,7 @@ latency histograms, service availability, and request throughput.
 - Machine-readable workload summaries.
 - Workload credential isolation.
 
-#### Supported Operational Modes
-
-| Mode | Behaviour |
-| -------------------- | ----------------------------------------------- |
-| `normal` | Successful order processing |
-| `error_rate` | Deterministic 50% HTTP 500 error rate |
-| `high_latency` | Artificial one-second response delay |
-| `dependency_failure` | Simulated downstream failure returning HTTP 503 |
-
-Fault configuration is protected through a dedicated operator token and is disabled when no token is configured.
-
-Application liveness remains independent of injected operational failures.
-
-### Automated Workload Generation
-
-A dedicated workload container generates repeated HTTP requests against the demo service.
-
-The workload generator supports configurable request counts and inter-request intervals, HTTP status aggregation, transport failure handling, and machine-readable JSON summaries.
-
-The generator operates within the sandbox network and does not receive fault-control or control plane credentials.
-
-### Infrastructure Configuration
-
-| Property | Value |
-| ------------------------------ | ------------- |
-| Demo Service | demo-api |
-| Workload Service | demo-workload |
-| Demo Host Port | 8002 |
-| Network | sandbox |
-| Demo Memory Limit | 128 MiB |
-| Demo CPU Limit | 0.5 CPU |
-| Workload Memory Limit | 64 MiB |
-| Workload CPU Limit | 0.25 CPU |
-| Default Request Count | 60 |
-| Default Inter-request Interval | 0.25 seconds |
-
-### Current Limitations
-
-- Demo orders contain static synthetic data.
-- Dependency failures are simulated at the HTTP layer.
-- Fault state is ephemeral and intended for a single-worker process.
-- The workload generator uses sequential requests rather than fixed-rate concurrent traffic.
-- Centralized log aggregation remains planned.
-
-## Prometheus Observability
+### Prometheus Observability
 
 - Application-specific Prometheus metrics registry.
 - HTTP request counters with normalized route labels.
@@ -150,6 +109,18 @@ The generator operates within the sandbox network and does not receive fault-con
 - Automated Prometheus integration testing.
 
 
+### Loki and Alloy Log Aggregation
+
+- Shared structured JSON formatter with service-specific identity.
+- Correlated request logs with normalized paths, status, severity and duration.
+- Optional rotating JSON Lines file output alongside stdout.
+- Automatic file-based collection through Grafana Alloy.
+- Original application timestamps preserved in Loki.
+- LogQL filtering by HTTP status, severity, duration and request ID.
+- Shared Docker log volume mounted read-only by the non-root collector.
+- No Docker socket access or application credentials in the collector.
+- End-to-end integration testing with real HTTP requests.
+
 ### Infrastructure and Engineering
 
 - Digest-pinned Docker images.
@@ -160,7 +131,7 @@ The generator operates within the sandbox network and does not receive fault-con
 - Docker Compose orchestration.
 - Automated container health checks.
 - Automated infrastructure smoke testing.
-- Real PostgreSQL, Redis, demo workload, and Prometheus integration tests.
+- Real PostgreSQL, Redis, demo workload, Prometheus, and Loki/Alloy integration tests.
 - Pinned production and development dependencies.
 - GitHub Actions continuous integration.
 - Incremental test-driven development.
@@ -169,7 +140,7 @@ The generator operates within the sandbox network and does not receive fault-con
 ## Planned Agentic Capabilities
 
 - Automated infrastructure incident detection.
-- Centralized operational log collection.
+- Extend centralized log collection to the control plane where needed.
 - Automated metrics and log evidence retrieval.
 - Time-correlated operational evidence analysis.
 - Multi-step AI-powered incident investigation.
@@ -208,6 +179,9 @@ The generator operates within the sandbox network and does not receive fault-con
 | Metrics Instrumentation | prometheus-client 0.26.0 |
 | Time-Series Query Language | PromQL |
 | Workload Generation | Python Standard Library |
+| Log Aggregation | Loki 3.6.20 |
+| Log Collection | Grafana Alloy v1.22.0 |
+| Log Query Language | LogQL |
 
 ### Planned Technologies
 
@@ -215,7 +189,6 @@ The generator operates within the sandbox network and does not receive fault-con
 | ---------------------------- | ----------------------------------------- |
 | Agentic Workflow | LangGraph |
 | LLM Integration | Groq / Provider-independent LLM interface |
-| Log Aggregation | Loki |
 | Infrastructure Visualization | Grafana |
 | Frontend | React and Vite |
 
@@ -255,17 +228,26 @@ flowchart TD
         METRICS[Request Counters and Latency Histograms]
         PROM[Prometheus]
         TSDB[(Time-Series Storage)]
+        FILES[(Rotating JSON Log Volume)]
+        ALLOY[Grafana Alloy]
+        LOKI[Loki]
+        LOGSTORE[(Loki Log Storage)]
 
         WORKLOAD --> DEMO
         FAULTS --> DEMO
         DEMO --> METRICS
         PROM -->|Scrape every 5 seconds| METRICS
         PROM --> TSDB
+        DEMO --> FILES
+        FILES -->|Read-only file collection| ALLOY
+        ALLOY -->|Push logs| LOKI
+        LOKI --> LOGSTORE
     end
 
     CLIENT --> API
     OPERATOR[Local Operator] --> FAULTS
     OPERATOR --> PROM
+    OPERATOR --> LOKI
 ```
 
 PostgreSQL provides durable application persistence, while Redis provides temporary state and coordination primitives.
@@ -322,6 +304,7 @@ OpsPilotAI/
 │   │   │   ├── faults.py
 │   │   │   ├── main.py
 │   │   │   ├── metrics.py
+│   │   │   ├── runtime.py
 │   │   │   └── workload.py
 │   │   ├── middleware/
 │   │   │   ├── http_logging.py
@@ -343,8 +326,11 @@ OpsPilotAI/
 │   │   ├── test_demo_faults.py
 │   │   ├── test_demo_workload.py
 │   │   ├── test_demo_metrics.py
+│   │   ├── test_demo_logging.py
+│   │   ├── test_demo_runtime.py
 │   │   ├── test_demo_integration.py
 │   │   ├── test_prometheus_integration.py
+│   │   ├── test_loki_integration.py
 │   │   └── ...
 │   ├── alembic.ini
 │   ├── .dockerignore
@@ -356,8 +342,12 @@ OpsPilotAI/
 │   ├── postgres/
 │   │   └── init/
 │   │       └── 01-create-roles.sh
-│   └── prometheus/
-│       └── prometheus.yml
+│   ├── prometheus/
+│   │   └── prometheus.yml
+│   ├── loki/
+│   │   └── loki.yml
+│   └── alloy/
+│       └── config.alloy
 ├── scripts/
 │   ├── container_smoke_test.py
 │   └── database_smoke_test.py
@@ -369,6 +359,8 @@ OpsPilotAI/
 ├── compose.redis.yaml
 ├── compose.demo.yaml
 ├── compose.prometheus.yaml
+├── compose.loki.yaml
+├── compose.alloy.yaml
 └── README.md
 ```
 
@@ -455,6 +447,7 @@ The Redis Docker service does not publish a host port. Its Compose configuration
 | Variable | Default |
 | --- | --- |
 | `OPSPILOT_DEMO_FAULT_TOKEN` | Empty (fault control disabled) |
+| `OPSPILOT_DEMO_LOG_FILE` | Empty (stdout only); set automatically by `compose.alloy.yaml` |
 
 The fault-control token enables authenticated configuration of
 controlled operational failures.
@@ -464,6 +457,8 @@ PostgreSQL or Redis credentials.
 
 The workload generator does not receive the fault-control token.
 Actual fault-control tokens must never be committed to version control.
+
+When the Alloy overlay is enabled, the demo writes to `/var/log/opspilot/demo-api.jsonl` in a shared volume. Without the overlay, optional file output requires an existing writable parent directory. The demo runtime uses the configured log level (INFO by default) and the `demo-api` service identity.
 
 ### Start the Development Server
 
@@ -494,6 +489,8 @@ The standalone API remains live without configured infrastructure, but readiness
 | `compose.redis.yaml` | Redis infrastructure and application connectivity |
 | `compose.demo.yaml` | Isolated demo API and automated workload generation |
 | `compose.prometheus.yaml` | Prometheus metric collection and persistent storage |
+| `compose.loki.yaml` | Loki log ingestion, querying and storage |
+| `compose.alloy.yaml` | File-based log collection and shared demo log volume |
 
 ### Standalone Application
 
@@ -616,10 +613,12 @@ Do not use `down --volumes` against a persistent deployment unless permanent dat
 
 ### Running the Observability Sandbox
 
-The demo application and Prometheus can be started independently
-of the PostgreSQL and Redis infrastructure.
+The demo application, Prometheus, Loki and Alloy can be started independently
+of the PostgreSQL and Redis control plane. The combined observability
+deployment below uses the same Compose overlays verified separately by
+the integration suites; simultaneous full-stack verification is a later milestone.
 
-Ensure ports 8002 and 9090 are available.
+Ensure ports 8002, 9090 and 3100 are available.
 
 Fault simulation is disabled by default. To enable it, set a non-empty `OPSPILOT_DEMO_FAULT_TOKEN` in your local `.env` file or export it in your shell before starting the sandbox. For a temporary token in the current shell:
 
@@ -635,7 +634,9 @@ docker compose \
   -f compose.yaml \
   -f compose.demo.yaml \
   -f compose.prometheus.yaml \
-  up -d --build --wait demo-api prometheus
+  -f compose.loki.yaml \
+  -f compose.alloy.yaml \
+  up -d --build --wait demo-api prometheus loki alloy
 ```
 
 Available endpoints:
@@ -645,6 +646,16 @@ Available endpoints:
 - Application metrics: http://127.0.0.1:8002/metrics
 - Prometheus UI: http://127.0.0.1:9090
 - Prometheus scrape targets: http://127.0.0.1:9090/targets
+- Loki readiness: http://127.0.0.1:3100/ready
+- Loki log query API: http://127.0.0.1:3100/loki/api/v1/query_range
+
+Loki readiness is verified through its HTTP endpoint. A running container alone is not proof that log collection is ready. Alloy has no published host port.
+
+```bash
+curl -fsS http://127.0.0.1:3100/ready
+```
+
+If Loki is not yet ready, repeat the readiness check before querying. Allow time for Alloy to forward the generated logs.
 
 ### Generate Automated Workload
 
@@ -654,6 +665,8 @@ docker compose \
   -f compose.yaml \
   -f compose.demo.yaml \
   -f compose.prometheus.yaml \
+  -f compose.loki.yaml \
+  -f compose.alloy.yaml \
   --profile workload \
   run --rm -T --no-deps demo-workload \
   python -m app.demo --requests 100 --interval 0.25
@@ -693,13 +706,16 @@ docker compose \
   -f compose.yaml \
   -f compose.demo.yaml \
   -f compose.prometheus.yaml \
+  -f compose.loki.yaml \
+  -f compose.alloy.yaml \
   down
 ```
 
-The Prometheus time-series storage volume is retained.
+The Prometheus time-series, Loki data and shared demo log volumes are retained.
+Alloy read-position state is temporary and is not retained across container restarts.
 
 Do not use `down --volumes` unless permanent deletion of historical
-metrics is explicitly intended.
+metrics and logs is explicitly intended.
 
 ## Container Security
 
@@ -719,6 +735,8 @@ The backend container uses:
 The infrastructure uses separate application and migration identities to restrict database privileges.
 
 PostgreSQL and Redis communicate with the API through the dedicated control plane network.
+
+The demo API and its observability services use the sandbox network. Alloy runs as UID/GID 10001 with a read-only root filesystem, a temporary writable filesystem and a read-only shared log mount. It does not receive the Docker socket or fault-control credentials. Loki is configured with a non-root user and restricted capabilities, but its root filesystem is not configured read-only.
 
 ## PostgreSQL Infrastructure
 
@@ -968,6 +986,50 @@ OpsPilotAI includes an isolated FastAPI order-processing service that provides a
 
 The demo application runs independently of the control plane and does not receive PostgreSQL or Redis credentials.
 
+### Supported Operational Modes
+
+| Mode | Behaviour |
+| -------------------- | ----------------------------------------------- |
+| `normal` | Successful order processing |
+| `error_rate` | Deterministic 50% HTTP 500 error rate |
+| `high_latency` | Artificial one-second response delay |
+| `dependency_failure` | Simulated downstream failure returning HTTP 503 |
+
+Fault configuration is protected through a dedicated operator token and is disabled when no token is configured.
+
+Application liveness remains independent of injected operational failures.
+
+### Automated Workload Generation
+
+A dedicated workload container generates repeated HTTP requests against the demo service.
+
+The workload generator supports configurable request counts and inter-request intervals, HTTP status aggregation, transport failure handling, and machine-readable JSON summaries.
+
+The generator operates within the sandbox network and does not receive fault-control or control plane credentials.
+
+### Infrastructure Configuration
+
+| Property | Value |
+| ------------------------------ | ------------- |
+| Demo Service | demo-api |
+| Workload Service | demo-workload |
+| Demo Host Port | 8002 |
+| Network | sandbox |
+| Demo Memory Limit | 128 MiB |
+| Demo CPU Limit | 0.5 CPU |
+| Workload Memory Limit | 64 MiB |
+| Workload CPU Limit | 0.25 CPU |
+| Default Request Count | 60 |
+| Default Inter-request Interval | 0.25 seconds |
+
+### Current Limitations
+
+- Demo orders contain static synthetic data.
+- Dependency failures are simulated at the HTTP layer.
+- Fault state is ephemeral and intended for a single-worker process.
+- The workload generator uses sequential requests rather than fixed-rate concurrent traffic.
+- Centralized collection currently covers the demo API only.
+
 ## Prometheus Observability
 
 OpsPilotAI integrates Prometheus for time-series metric collection, operational anomaly investigation, and recovery verification.
@@ -1137,7 +1199,7 @@ HTTP responses generated through the application middleware include an `X-Reques
 
 ## Structured Logging
 
-OpsPilotAI generates structured JSON application logs designed to support future automated incident investigation and operational evidence collection.
+OpsPilotAI generates structured JSON application logs designed to support future automated incident investigation and operational evidence collection. The control plane retains its existing stdout logging, while the demo runtime configures the same formatter with service identity `demo-api` and optional rotating file output.
 
 Example HTTP request log:
 
@@ -1169,6 +1231,137 @@ The logging system supports:
 - Sensitive query parameter exclusion.
 
 Log sanitization is implemented as a defence-in-depth mechanism and is not a substitute for avoiding sensitive data exposure at its source.
+
+### Demo Runtime Logging
+
+The demo runtime is launched using `app.demo.runtime:create_runtime_app` with Uvicorn factory mode. It reuses the request ID and HTTP logging middleware without changing control plane startup. Uvicorn access logging is disabled for the containerized demo to avoid redundant plain-text request logs.
+
+| Property | Value |
+| --- | --- |
+| Service identity | `demo-api` |
+| Log output | stdout and optional JSON Lines file |
+| Collector-enabled file | `/var/log/opspilot/demo-api.jsonl` |
+| Rotation threshold | 5 MiB |
+| Rotated backups | 3 |
+| Approximate total file storage | 20 MiB |
+| Log directory owner | UID/GID 10001 |
+| Log directory permissions | 0750 |
+
+File rotation has been unit-tested. The storage estimate is not a strict quota, and synchronous local file writes can introduce latency or encounter storage failures.
+
+## Loki and Grafana Alloy Log Aggregation
+
+Loki stores and queries application logs, while Grafana Alloy automatically reads the demo API's shared JSON log file and forwards records to Loki. The pipeline preserves original UTC event timestamps and request IDs for future correlation with Prometheus evidence.
+
+### Infrastructure Configuration
+
+| Property | Value |
+| --- | --- |
+| Loki version | 3.6.20 |
+| Alloy version | v1.22.0 |
+| Images | Digest-pinned multi-architecture images |
+| Loki deployment | Single binary |
+| Loki host endpoint | http://127.0.0.1:3100 |
+| Loki index and schema | TSDB / v13 |
+| Loki storage | Filesystem, `loki_data` named volume |
+| Loki retention | 168 hours (7 days) |
+| Loki memory / CPU | 512 MiB / 0.5 CPU |
+| Alloy memory / CPU | 256 MiB / 0.5 CPU |
+| Alloy runtime user | 10001:10001 |
+| Alloy HTTP binding | Container loopback only, port 12345 |
+| Shared log volume | `demo_logs` (read/write by demo, read-only by Alloy) |
+| Alloy read-position storage | `/tmp/alloy` (temporary filesystem) |
+| Network | Sandbox |
+
+The collector uses `loki.source.file`, `loki.process` and `loki.write`. JSON timestamps are parsed using RFC3339Nano and forwarded to `http://loki:3100/loki/api/v1/push`. The application does not directly call Loki. Service and environment identify the log stream; high-cardinality request IDs and durations remain JSON fields, not configured index labels.
+
+### Example LogQL Queries
+
+After generating workload traffic, query all demo logs:
+
+```logql
+{service="demo-api",environment="sandbox"}
+```
+
+Retrieve order-processing errors:
+
+```logql
+{service="demo-api",environment="sandbox"} | json | path="/orders/{order_id}" | __error__="" | level="ERROR"
+```
+
+Retrieve HTTP 503 responses in the simulated dependency-failure scenario:
+
+```logql
+{service="demo-api",environment="sandbox"} | json | path="/orders/{order_id}" | __error__="" | status_code=503
+```
+
+Retrieve high-latency requests:
+
+```logql
+{service="demo-api",environment="sandbox"} | json | path="/orders/{order_id}" | __error__="" | duration_ms>=900
+```
+
+Retrieve a request by its correlation ID (replace the example ID with an actual response header):
+
+```logql
+{service="demo-api",environment="sandbox"} | json | __error__="" | request_id="c60d4764-e053-42e2-8b45-da5cf8338298"
+```
+
+Use Loki's HTTP API before Grafana dashboards are implemented:
+
+```bash
+curl -fsS -G http://127.0.0.1:3100/loki/api/v1/query_range \
+  --data-urlencode 'query={service="demo-api",environment="sandbox"} | json | level="ERROR"' \
+  --data-urlencode 'since=15m' \
+  --data-urlencode 'limit=100'
+```
+
+Query a time range containing the workload. Missing logs are not proof of healthy operation.
+
+### Verified Application-to-Loki Evidence
+
+The local integration test generated real HTTP requests and automatically retrieved all nine corresponding order logs through Alloy and Loki.
+
+| Scenario | HTTP statuses | Retrieved logs |
+| --- | --- | ---: |
+| Normal | 200, 200 | 2 |
+| Elevated error rate | 200, 500 | 2 |
+| High latency | 200 | 1 |
+| Simulated dependency failure | 503, 503 | 2 |
+| Recovery | 200, 200 | 2 |
+| Total | 6 successful, 3 errors | 9 |
+
+All nine original timestamps and request IDs were verified against the application records and HTTP response headers. LogQL retrieved three error records, two HTTP 503 records and one high-latency record with an observed duration of 1,003.23 ms.
+
+Example actual high-latency record retrieved on December 1, 2026:
+
+```json
+{
+  "timestamp": "2026-12-01T07:39:38.390764Z",
+  "level": "INFO",
+  "service": "demo-api",
+  "logger": "opspilot.http",
+  "message": "HTTP request completed",
+  "event": "http_request_completed",
+  "method": "GET",
+  "path": "/orders/{order_id}",
+  "status_code": 200,
+  "duration_ms": 1003.23,
+  "request_id": "c60d4764-e053-42e2-8b45-da5cf8338298"
+}
+```
+
+The simulated dependency failures are identifiable through the HTTP 503 records; a 503 alone does not establish a root cause in a real system. The high-latency record shows why successful HTTP status codes alone are insufficient for incident detection.
+
+### Current Limitations
+
+- Centralized log collection covers the demo API, not the control plane.
+- Alloy read offsets are ephemeral; restarts can cause replay or duplicate delivery.
+- File rotation is tested locally, but end-to-end delivery during rotation and prolonged Loki outages is not verified.
+- Loki is unauthenticated within the trusted local sandbox and does not have a read-only root filesystem configured.
+- Retention is asynchronous and does not impose a strict disk quota.
+- The integration test uses temporary volumes; Loki persistence across container recreation has not been independently verified.
+- This is not a lossless production logging pipeline. Automated agent-based retrieval remains planned.
 
 ## Testing and Code Quality
 
@@ -1277,6 +1470,17 @@ The Prometheus integration suite verifies:
 
 The test uses actual HTTP requests and PromQL queries against an isolated Docker deployment. It includes timed observation windows and takes approximately two and a half minutes in the verified local run.
 
+### Loki and Alloy Integration Tests
+
+From the backend directory:
+
+```bash
+OPSPILOT_RUN_LOKI_INTEGRATION=1 \
+python -m pytest tests/test_loki_integration.py -v -s
+```
+
+The suite verifies Loki readiness, configuration validation, Alloy runtime restrictions, real application log collection, original timestamp preservation, request ID correlation, error and latency filtering, fault-token exclusion, and temporary resource cleanup. The initial standalone local run passed in 44.03 seconds, including the Alloy image pull.
+
 ### Complete Backend Test Suite
 
 From the backend directory:
@@ -1286,6 +1490,7 @@ OPSPILOT_RUN_POSTGRES_INTEGRATION=1 \
 OPSPILOT_RUN_REDIS_INTEGRATION=1 \
 OPSPILOT_RUN_DEMO_INTEGRATION=1 \
 OPSPILOT_RUN_PROMETHEUS_INTEGRATION=1 \
+OPSPILOT_RUN_LOKI_INTEGRATION=1 \
 python -m pytest \
   --cov=app \
   --cov-report=term-missing \
@@ -1293,7 +1498,7 @@ python -m pytest \
   -v
 ```
 
-Integration tests require Docker and available local ports 5433, 8001, 8002, and 9090.
+Integration tests require Docker and available local ports 5433, 8001, 8002, 9090, and 3100.
 
 They create isolated Docker Compose projects with temporary credentials and storage, which are removed after testing.
 
@@ -1359,25 +1564,28 @@ Each execution generates independent temporary credentials and creates a uniquel
 
 | Verification | Result |
 | --- | --- |
-| Regular Backend Tests | 183 passing |
+| Regular Backend Tests | 190 passing |
 | PostgreSQL Integration Tests | 7 passing |
 | Redis Integration Tests | 2 passing |
 | Demo Integration Tests | 1 passing |
 | Prometheus Integration Tests | 1 passing |
-| Total Backend Tests | 194 passing across verification runs |
+| Loki and Alloy Integration Tests | 1 passing |
+| Total Backend Tests | 202 passing in a single run |
+| Complete Suite Duration | 215.66 seconds |
 | Application Statement Coverage | 100% |
-| Covered Application Statements | 529/529 |
+| Covered Application Statements | 550/550 |
 | Container Smoke Checks | 12 passing |
 | PostgreSQL Smoke Checks | 24 passing |
 | Total Infrastructure Smoke Checks | 36 passing |
 | Ruff Linting | Passing |
 | Ruff Formatting | Passing |
-| Python Files Verified by Ruff | 65 |
+| Python Files Verified by Ruff | 69 |
 | Linux ARM64 Container Compatibility | Verified |
 | Linux AMD64 Foundation and Database Compatibility | Verified |
 | Linux AMD64 Redis Integration | Verified |
 | Linux AMD64 Demo Integration | Verified (CI run #9) |
-| Linux AMD64 Prometheus Integration | CI verification pending |
+| Linux AMD64 Prometheus Integration | CI run #10 passed (previous milestone) |
+| Linux AMD64 Loki and Alloy Integration | CI verification pending |
 | CI Failure Detection | Verified |
 | PostgreSQL Role Separation | Verified |
 | Migration History Protection | Verified |
@@ -1392,9 +1600,15 @@ Each execution generates independent temporary credentials and creates a uniquel
 | PromQL Incident Measurements | Verified |
 | Operational Recovery Verification | Verified |
 | Historical Metric Persistence | Verified |
+| Service-specific JSON Logging and Request Correlation | Verified |
+| Rotating File Output | Verified in unit tests |
+| Alloy Non-root and Read-only Mount Configuration | Verified |
+| Application-to-Loki Log Collection | Verified |
+| Original Log Timestamp Preservation | Verified |
+| LogQL Incident Evidence Retrieval | Verified |
 | Temporary Infrastructure Cleanup | Verified |
 
-The 194 tests have passed across local verification runs. The full combined suite has not yet been rerun after the Prometheus scalar timestamp parsing correction. Prometheus integration passed independently on Linux ARM64; Linux AMD64 CI verification remains pending.
+On December 1, 2026, the complete local backend suite passed with all integration flags enabled: 202 passed in 215.66 seconds, no failures or skips, and 550/550 covered application statements. The regular suite separately passed 190 tests with 12 opt-in integration tests skipped. Prometheus CI run #10 passed at the previous milestone; the updated Loki/Alloy milestone awaits AMD64 CI verification. Smoke-check totals reflect earlier verified runs.
 
 The coverage gate measures application statements under `backend/app`. It does not imply complete branch coverage or coverage of all infrastructure and migration scripts.
 
@@ -1437,13 +1651,12 @@ The workflow consists of two independent jobs.
 - Docker migration execution verification.
 - Redis integration testing.
 - Redis security and outage recovery verification.
-
 - Demo application and automated workload integration testing.
 - Controlled operational failure and workload credential isolation verification.
+- Prometheus integration testing and operational metric verification (CI run #10 passed).
+- Loki and Alloy integration testing is ready for CI; add the dedicated `OPSPILOT_RUN_LOKI_INTEGRATION=1` step after Prometheus if not already present. AMD64 verification remains pending.
 
-The Prometheus integration test is ready for CI integration. Its Linux AMD64 verification is pending.
-
-PostgreSQL, Redis, and demo integration suites run sequentially to avoid conflicts over shared host ports. The Prometheus integration step must also run sequentially because it shares the demo application's host port.
+PostgreSQL, Redis, demo, Prometheus and Loki integration suites must run sequentially to avoid conflicts over shared host ports.
 
 The CI pipeline has also been tested against an intentionally failing test on a temporary branch to verify regression detection.
 
@@ -1469,7 +1682,11 @@ Current limitations include:
 - Prometheus latency percentiles are histogram-based estimates.
 - Prometheus is unauthenticated within the trusted local sandbox.
 - Prometheus storage retention limits do not constitute strict filesystem quotas.
-- Centralized log aggregation and agent-based evidence retrieval remain planned.
+- Centralized log aggregation is implemented for the demo API only.
+- Alloy read positions are ephemeral, and log replay is possible after restart.
+- End-to-end delivery during file rotation or prolonged Loki outages has not been verified.
+- Loki is unauthenticated in the trusted sandbox; retention is not a strict disk quota.
+- Agent-based evidence retrieval remains planned.
 - Agentic investigation and remediation workflows have not yet been implemented.
 
 Future remediation workflows will prioritize restricted execution permissions, explicit human approval, operational evidence, and auditable actions.
@@ -1496,8 +1713,8 @@ Future remediation workflows will prioritize restricted execution permissions, e
 - [x] Redis infrastructure
 - [x] Demo application
 - [x] Controlled incident simulation and workload generation
-- [ ] Prometheus metrics collection — locally verified; CI pending
-- [ ] Loki log aggregation
+- [x] Prometheus metrics collection
+- [ ] Loki log aggregation with Alloy — locally verified; CI pending
 - [ ] Grafana dashboards
 - [ ] Complete infrastructure integration
 
@@ -1513,6 +1730,8 @@ The isolated operational sandbox provides authenticated fault simulation, reprod
 
 Prometheus provides automated time-series metric collection, HTTP error-rate measurement, request latency analysis, throughput measurement, and persistent historical evidence. Normal operation, elevated error rates, high latency, simulated dependency failures, and recovery have been verified locally.
 
-The next milestone introduces Loki-based centralized log aggregation, followed by Grafana visualization and infrastructure integration.
+Loki and Grafana Alloy provide automatic collection of genuine demo application logs, with original timestamps, normalized paths, severity, request durations and correlation IDs. The complete local backend regression suite passed all 202 tests with 100% application statement coverage. Loki/Alloy AMD64 CI verification remains pending.
+
+The next milestone introduces Grafana visualization and a focused operational dashboard, followed by complete infrastructure integration.
 
 Subsequent development phases will focus on automated incident detection, evidence collection, LangGraph-powered investigation, root cause analysis, remediation planning, human approval, and controlled recovery verification.
