@@ -100,7 +100,7 @@ def test_grafana_operational_dashboard():
             capture_output=True,
         )
 
-        assert "0001_create_incidents (head)" in revision.stdout
+        assert "0002_incident_observations (head)" in revision.stdout
 
         print("PASS: Database migrations applied")
 

@@ -1,4 +1,4 @@
-from sqlalchemy import CheckConstraint, Uuid
+from sqlalchemy import CheckConstraint, DateTime, String, Uuid
 
 from app.models import Incident
 from app.models.base import Base
@@ -27,6 +27,9 @@ def test_incident_columns_and_nullability():
         "severity",
         "status",
         "created_at",
+        "incident_kind",
+        "first_observed_at",
+        "last_observed_at",
     }
 
     assert isinstance(table.c.id.type, Uuid)
@@ -34,7 +37,16 @@ def test_incident_columns_and_nullability():
     assert table.c.title.type.length == 255
     assert table.c.service_name.type.length == 100
 
-    assert table.c.description.nullable is True
+    assert isinstance(table.c.incident_kind.type, String)
+    assert table.c.incident_kind.type.length == 50
+
+    for column in (
+        table.c.description,
+        table.c.incident_kind,
+        table.c.first_observed_at,
+        table.c.last_observed_at,
+    ):
+        assert column.nullable is True
 
     for column in (
         table.c.id,
@@ -46,7 +58,13 @@ def test_incident_columns_and_nullability():
     ):
         assert column.nullable is False
 
-    assert table.c.created_at.type.timezone is True
+    for column in (
+        table.c.created_at,
+        table.c.first_observed_at,
+        table.c.last_observed_at,
+    ):
+        assert isinstance(column.type, DateTime)
+        assert column.type.timezone is True
 
 
 def test_incident_defaults():
@@ -77,9 +95,52 @@ def test_incident_constraints_and_indexes():
         "ck_incidents_valid_status": (
             "status IN ('open', 'investigating', 'resolved')"
         ),
+        "ck_incidents_valid_observations": (
+            "(incident_kind IS NULL "
+            "AND first_observed_at IS NULL "
+            "AND last_observed_at IS NULL) "
+            "OR "
+            "(incident_kind IS NOT NULL "
+            "AND first_observed_at IS NOT NULL "
+            "AND last_observed_at IS NOT NULL "
+            "AND first_observed_at <= last_observed_at)"
+        ),
     }
 
-    assert {index.name for index in table.indexes} == {
+    indexes = {index.name: index for index in table.indexes}
+
+    assert set(indexes) == {
         "ix_incidents_service_name_status",
         "ix_incidents_created_at",
+        "uq_incidents_active_service_kind",
     }
+
+    service_status_index = indexes["ix_incidents_service_name_status"]
+
+    assert service_status_index.unique is False
+
+    assert list(service_status_index.columns.keys()) == [
+        "service_name",
+        "status",
+    ]
+
+    created_at_index = indexes["ix_incidents_created_at"]
+
+    assert created_at_index.unique is False
+
+    assert list(created_at_index.columns.keys()) == [
+        "created_at",
+    ]
+
+    active_index = indexes["uq_incidents_active_service_kind"]
+
+    assert active_index.unique is True
+
+    assert list(active_index.columns.keys()) == [
+        "service_name",
+        "incident_kind",
+    ]
+
+    assert str(active_index.dialect_options["postgresql"]["where"]) == (
+        "incident_kind IS NOT NULL AND status IN ('open', 'investigating')"
+    )
