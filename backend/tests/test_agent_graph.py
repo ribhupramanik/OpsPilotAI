@@ -2,11 +2,18 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import UUID
 
+import httpx
 import pytest
+from groq import APIConnectionError
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_groq import ChatGroq
+from langsmith.utils import tracing_is_enabled
 
-from app.agents.graph import InvestigationAgent
+from app.agents.graph import (
+    InvestigationAgent,
+    InvestigationExecutionError,
+)
 from app.agents.schemas import (
     Hypothesis,
     IncidentContext,
@@ -579,3 +586,334 @@ def test_agent_preserves_tool_evidence_limitations(
     assert "p95_latency_seconds: no_data" in result["report"].limitations
 
     assert "Exact failing dependency is unknown" in result["report"].limitations
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["reason", "finalize"],
+)
+def test_provider_failures_are_sanitized(
+    incident_context,
+    dependencies,
+    stage,
+):
+    sensitive_value = "sensitive-provider-error-details"
+
+    error = APIConnectionError(
+        message=sensitive_value,
+        request=httpx.Request(
+            "POST",
+            "https://api.groq.com/openai/v1/chat/completions",
+        ),
+    )
+
+    if stage == "reason":
+        dependencies.reasoning_model.invoke.side_effect = error
+
+    else:
+        dependencies.reasoning_model.invoke.side_effect = [
+            request_tool("get_metrics", "call-1"),
+            AIMessage(content="Investigation complete"),
+        ]
+
+        dependencies.report_model.invoke.side_effect = error
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        dependencies.agent.investigate(incident_context)
+
+    assert exc.value.code == "provider_error"
+    assert exc.value.stage == stage
+
+    assert sensitive_value not in str(exc.value)
+
+    assert exc.value.__suppress_context__ is True
+
+    dependencies.tools.get_logs.assert_not_called()
+
+    if stage == "reason":
+        dependencies.tools.get_metrics.assert_not_called()
+        dependencies.report_model.invoke.assert_not_called()
+
+
+def test_structured_output_parsing_failure_is_sanitized(
+    incident_context,
+    dependencies,
+):
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+    ]
+
+    sensitive_value = "invalid-sensitive-model-output"
+
+    dependencies.report_model.invoke.side_effect = OutputParserException(
+        sensitive_value
+    )
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        dependencies.agent.investigate(incident_context)
+
+    assert exc.value.code == "invalid_report"
+    assert exc.value.stage == "finalize"
+
+    assert sensitive_value not in str(exc.value)
+    assert exc.value.__suppress_context__ is True
+
+
+def test_unexpected_programming_errors_are_not_hidden(
+    incident_context,
+    dependencies,
+):
+    dependencies.tools.get_metrics.side_effect = RuntimeError(
+        "Unexpected internal failure"
+    )
+
+    dependencies.reasoning_model.invoke.return_value = request_tool(
+        "get_metrics", "call-1"
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Unexpected internal failure",
+    ):
+        dependencies.agent.investigate(incident_context)
+
+    dependencies.report_model.invoke.assert_not_called()
+
+
+def test_expired_reasoning_budget_prevents_tool_execution(
+    incident_context,
+    dependencies,
+):
+    clock = Mock(return_value=100.0)
+
+    agent = InvestigationAgent(
+        model=dependencies.model,
+        tools=dependencies.tools,
+        deadline_seconds=10.0,
+        clock=clock,
+    )
+
+    def slow_reasoning(messages):
+        clock.return_value = 111.0
+
+        return request_tool(
+            "get_metrics",
+            "call-1",
+        )
+
+    dependencies.reasoning_model.invoke.side_effect = slow_reasoning
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        agent.investigate(incident_context)
+
+    assert exc.value.code == "deadline_exceeded"
+    assert exc.value.stage == "reason"
+
+    dependencies.tools.get_metrics.assert_not_called()
+    dependencies.tools.get_logs.assert_not_called()
+    dependencies.report_model.invoke.assert_not_called()
+
+
+def test_expired_tool_budget_prevents_remaining_operations(
+    incident_context,
+    dependencies,
+):
+    clock = Mock(return_value=100.0)
+
+    agent = InvestigationAgent(
+        model=dependencies.model,
+        tools=dependencies.tools,
+        deadline_seconds=10.0,
+        clock=clock,
+    )
+
+    dependencies.reasoning_model.invoke.return_value = AIMessage(
+        content="",
+        tool_calls=[
+            make_tool_call(
+                "get_metrics",
+                "call-1",
+            ),
+            make_tool_call(
+                "get_logs",
+                "call-2",
+            ),
+        ],
+    )
+
+    metrics_result = dependencies.tools.get_metrics.return_value
+
+    def slow_metrics(context):
+        clock.return_value = 111.0
+
+        return metrics_result
+
+    dependencies.tools.get_metrics.side_effect = slow_metrics
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        agent.investigate(incident_context)
+
+    assert exc.value.code == "deadline_exceeded"
+    assert exc.value.stage == "execute_tools"
+
+    dependencies.tools.get_metrics.assert_called_once_with(incident_context)
+
+    dependencies.tools.get_logs.assert_not_called()
+    dependencies.report_model.invoke.assert_not_called()
+
+
+def test_expired_report_budget_rejects_late_report(
+    incident_context,
+    dependencies,
+):
+    clock = Mock(return_value=100.0)
+
+    agent = InvestigationAgent(
+        model=dependencies.model,
+        tools=dependencies.tools,
+        deadline_seconds=10.0,
+        clock=clock,
+    )
+
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+    ]
+
+    report = dependencies.report_model.invoke.return_value
+
+    def slow_report(messages):
+        clock.return_value = 111.0
+
+        return report
+
+    dependencies.report_model.invoke.side_effect = slow_report
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        agent.investigate(incident_context)
+
+    assert exc.value.code == "deadline_exceeded"
+    assert exc.value.stage == "finalize"
+
+    dependencies.report_model.invoke.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "deadline",
+    [
+        0.0,
+        -1.0,
+        float("nan"),
+        float("inf"),
+        True,
+        301.0,
+    ],
+)
+def test_invalid_investigation_deadline_is_rejected(
+    dependencies,
+    deadline,
+):
+    with pytest.raises(ValueError):
+        InvestigationAgent(
+            model=dependencies.model,
+            tools=dependencies.tools,
+            deadline_seconds=deadline,
+        )
+
+    dependencies.reasoning_model.invoke.assert_not_called()
+
+
+def test_each_investigation_has_independent_execution_budget(
+    incident_context,
+    dependencies,
+):
+    clock = Mock(return_value=100.0)
+
+    agent = InvestigationAgent(
+        model=dependencies.model,
+        tools=dependencies.tools,
+        deadline_seconds=10.0,
+        clock=clock,
+    )
+
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+    ]
+
+    first = agent.investigate(incident_context)
+
+    clock.return_value = 1000.0
+
+    second = agent.investigate(incident_context)
+
+    assert first["status"] == "completed"
+    assert second["status"] == "completed"
+
+    assert first["tool_calls_used"] == 1
+    assert second["tool_calls_used"] == 1
+
+    assert first["evidence"] == second["evidence"]
+
+    assert first["evidence"] is not second["evidence"]
+
+    assert dependencies.tools.get_metrics.call_count == 2
+
+
+def test_agent_disables_tracing_during_execution(
+    incident_context,
+    dependencies,
+    monkeypatch,
+):
+    trace_states = []
+
+    reasoning_responses = iter(
+        [
+            request_tool("get_metrics", "call-1"),
+            AIMessage(content="Investigation complete"),
+        ]
+    )
+
+    metrics_result = dependencies.tools.get_metrics.return_value
+
+    report = dependencies.report_model.invoke.return_value
+
+    def reason(messages):
+        monkeypatch.setenv(
+            "LANGSMITH_TRACING",
+            "true",
+        )
+
+        trace_states.append(tracing_is_enabled())
+
+        return next(reasoning_responses)
+
+    def get_metrics(context):
+        trace_states.append(tracing_is_enabled())
+
+        return metrics_result
+
+    def finalize(messages):
+        trace_states.append(tracing_is_enabled())
+
+        return report
+
+    dependencies.reasoning_model.invoke.side_effect = reason
+
+    dependencies.tools.get_metrics.side_effect = get_metrics
+
+    dependencies.report_model.invoke.side_effect = finalize
+
+    result = dependencies.agent.investigate(incident_context)
+
+    assert result["status"] == "completed"
+
+    assert trace_states == [
+        False,
+        False,
+        False,
+        False,
+    ]

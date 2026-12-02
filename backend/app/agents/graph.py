@@ -1,16 +1,23 @@
 import json
+import math
+from collections.abc import Callable
+from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
+from groq import APIError
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import (
     AIMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.runnables import RunnableConfig
 from langchain_groq import ChatGroq
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
+from pydantic import ValidationError
 
 from app.agents.schemas import (
     EvidenceRecord,
@@ -26,6 +33,36 @@ from app.agents.tools import InvestigationTools
 
 MAX_TOOL_CALLS = 2
 GRAPH_RECURSION_LIMIT = 10
+
+DEFAULT_DEADLINE_SECONDS = 120.0
+MIN_DEADLINE_SECONDS = 1.0
+MAX_DEADLINE_SECONDS = 300.0
+
+ExecutionErrorCode = Literal[
+    "provider_error",
+    "invalid_report",
+    "deadline_exceeded",
+]
+
+ExecutionStage = Literal[
+    "reason",
+    "execute_tools",
+    "finalize",
+]
+
+
+class InvestigationExecutionError(RuntimeError):
+    def __init__(
+        self,
+        *,
+        code: ExecutionErrorCode,
+        stage: ExecutionStage,
+    ) -> None:
+        self.code = code
+        self.stage = stage
+
+        super().__init__(f"Investigation failed at {stage}: {code}")
+
 
 TOOL_DESCRIPTIONS = {
     "get_metrics": (
@@ -68,7 +105,19 @@ class InvestigationAgent:
         *,
         model: ChatGroq,
         tools: InvestigationTools,
+        deadline_seconds: float = DEFAULT_DEADLINE_SECONDS,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
+        if (
+            isinstance(deadline_seconds, bool)
+            or not isinstance(deadline_seconds, (int, float))
+            or not math.isfinite(deadline_seconds)
+            or not (MIN_DEADLINE_SECONDS <= deadline_seconds <= MAX_DEADLINE_SECONDS)
+        ):
+            raise ValueError("Invalid investigation deadline")
+
+        self._deadline_seconds = float(deadline_seconds)
+        self._clock = clock
         self._tools = {
             "get_metrics": tools.get_metrics,
             "get_logs": tools.get_logs,
@@ -137,6 +186,8 @@ class InvestigationAgent:
         self,
         context: IncidentContext,
     ) -> InvestigationState:
+        deadline = self._clock() + self._deadline_seconds
+
         state = initialize_investigation(context)
 
         state["messages"] = [
@@ -149,7 +200,24 @@ class InvestigationAgent:
                 state,
                 config={
                     "recursion_limit": GRAPH_RECURSION_LIMIT,
+                    "configurable": {
+                        "opspilot_deadline": deadline,
+                    },
                 },
+            )
+
+    def _check_deadline(
+        self,
+        config: RunnableConfig,
+        *,
+        stage: ExecutionStage,
+    ) -> None:
+        deadline = config["configurable"]["opspilot_deadline"]
+
+        if self._clock() >= deadline:
+            raise InvestigationExecutionError(
+                code="deadline_exceeded",
+                stage=stage,
             )
 
     @staticmethod
@@ -164,8 +232,26 @@ class InvestigationAgent:
     def _reason(
         self,
         state: InvestigationState,
+        config: RunnableConfig,
     ) -> dict:
-        response = self._reasoning_model.invoke(state["messages"])
+        self._check_deadline(
+            config,
+            stage="reason",
+        )
+
+        try:
+            response = self._reasoning_model.invoke(state["messages"])
+
+        except APIError:
+            raise InvestigationExecutionError(
+                code="provider_error",
+                stage="reason",
+            ) from None
+
+        self._check_deadline(
+            config,
+            stage="reason",
+        )
 
         if not isinstance(response, AIMessage):
             raise ValueError("Invalid investigation model response")
@@ -233,6 +319,7 @@ class InvestigationAgent:
     def _execute_tools(
         self,
         state: InvestigationState,
+        config: RunnableConfig,
     ) -> dict:
         context = state["incident_context"]
 
@@ -245,9 +332,19 @@ class InvestigationAgent:
         tool_calls_used = state["tool_calls_used"]
 
         for request in response.tool_calls:
+            self._check_deadline(
+                config,
+                stage="execute_tools",
+            )
+
             name = request["name"]
 
             result = self._tools[name](context)
+
+            self._check_deadline(
+                config,
+                stage="execute_tools",
+            )
 
             new_evidence = []
 
@@ -313,7 +410,13 @@ class InvestigationAgent:
     def _finalize(
         self,
         state: InvestigationState,
+        config: RunnableConfig,
     ) -> dict:
+        self._check_deadline(
+            config,
+            stage="finalize",
+        )
+
         evidence = state["evidence"]
 
         limitations = self._collect_limitations(state)
@@ -337,11 +440,34 @@ class InvestigationAgent:
                 "limitations": limitations,
             }
 
-            report = self._report_model.invoke(
-                [
-                    SystemMessage(content=REPORT_PROMPT),
-                    HumanMessage(content=json.dumps(payload)),
-                ]
+            self._check_deadline(
+                config,
+                stage="finalize",
+            )
+
+            try:
+                report = self._report_model.invoke(
+                    [
+                        SystemMessage(content=REPORT_PROMPT),
+                        HumanMessage(content=json.dumps(payload)),
+                    ]
+                )
+
+            except APIError:
+                raise InvestigationExecutionError(
+                    code="provider_error",
+                    stage="finalize",
+                ) from None
+
+            except (OutputParserException, ValidationError):
+                raise InvestigationExecutionError(
+                    code="invalid_report",
+                    stage="finalize",
+                ) from None
+
+            self._check_deadline(
+                config,
+                stage="finalize",
             )
 
             if not isinstance(
@@ -366,6 +492,11 @@ class InvestigationAgent:
         validate_report_evidence(
             report,
             evidence,
+        )
+
+        self._check_deadline(
+            config,
+            stage="finalize",
         )
 
         return {
