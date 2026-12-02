@@ -153,3 +153,65 @@ def test_incident_observation_migration_downgrade_sql():
     assert "DROP COLUMN incident_kind" in generated_sql
 
     assert "DROP TABLE opspilot.incidents" not in generated_sql
+
+
+def test_investigation_migration_upgrade_sql():
+    output = StringIO()
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+        output_buffer=output,
+    )
+
+    command.upgrade(
+        config,
+        "0002_incident_observations:0003_create_investigations",
+        sql=True,
+    )
+
+    generated_sql = output.getvalue()
+
+    assert "CREATE TABLE opspilot.investigations" in generated_sql
+
+    assert "JSONB" in generated_sql
+
+    assert "fk_investigations_incident_id_incidents" in generated_sql
+
+    assert "REFERENCES opspilot.incidents" in generated_sql
+
+    assert "ON DELETE RESTRICT" in generated_sql
+
+    assert "ck_investigations_valid_outcome" in generated_sql
+
+    assert "ck_investigations_valid_tool_count" in generated_sql
+
+    assert "ck_investigations_valid_json_structure" in generated_sql
+
+    assert "ck_investigations_completed_requires_evidence" in generated_sql
+
+    assert "CREATE INDEX ix_investigations_incident_id_created_at" in generated_sql
+
+    assert "DROP TABLE opspilot.incidents" not in generated_sql
+
+
+def test_investigation_migration_downgrade_sql():
+    output = StringIO()
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+        output_buffer=output,
+    )
+
+    command.downgrade(
+        config,
+        "0003_create_investigations:0002_incident_observations",
+        sql=True,
+    )
+
+    generated_sql = output.getvalue()
+
+    assert "DROP TABLE opspilot.investigations" in generated_sql
+
+    assert "ix_investigations_incident_id_created_at" in generated_sql
+
+    assert "DROP TABLE opspilot.incidents" not in generated_sql

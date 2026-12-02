@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from threading import Barrier
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -15,6 +16,19 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, pool, select, text
 from sqlalchemy.exc import DBAPIError
 
+from app.agents.graph import (
+    InvestigationAgent,
+    InvestigationExecutionError,
+)
+from app.agents.repository import InvestigationRepository
+from app.agents.schemas import (
+    EvidenceRecord,
+    Hypothesis,
+    InvestigationReport,
+    validate_report_evidence,
+)
+from app.agents.service import InvestigationService
+from app.agents.state import initialize_investigation
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.database import (
     create_database_engine,
@@ -30,6 +44,7 @@ from app.incidents.detector import IncidentDetector
 from app.incidents.repository import IncidentRepository
 from app.main import create_app
 from app.models import Incident
+from app.models.investigation import Investigation
 from app.observability.metrics import OperationalMetricsSnapshot
 
 pytestmark = pytest.mark.skipif(
@@ -808,6 +823,357 @@ def _verify_incident_persistence(factory):
     print("PASS: Concurrent transactions deduplicated atomically")
 
 
+def _verify_investigation_persistence(
+    config,
+    migration_engine,
+    factory,
+):
+    command.downgrade(
+        config,
+        "0002_incident_observations",
+    )
+
+    assert not inspect(migration_engine).has_table(
+        "investigations",
+        schema="opspilot",
+    )
+
+    observed_at = datetime.now(UTC)
+
+    incident_id = uuid4()
+
+    with session_scope(factory) as session:
+        session.add(
+            Incident(
+                id=incident_id,
+                title="Investigation integration incident",
+                service_name="demo-api",
+                incident_kind="elevated_error_rate",
+                severity="critical",
+                status="resolved",
+                first_observed_at=observed_at,
+                last_observed_at=observed_at,
+            )
+        )
+
+        session.commit()
+
+    command.upgrade(config, "head")
+
+    assert inspect(migration_engine).has_table(
+        "investigations",
+        schema="opspilot",
+    )
+
+    with session_scope(factory) as session:
+        repository = InvestigationRepository(session)
+
+        context = repository.load_context(incident_id)
+
+        assert context.incident_id == incident_id
+        assert context.severity == "critical"
+        assert context.last_observed_at == observed_at
+
+    print("PASS: Migration 0003 preserves existing incidents")
+
+    evidence = EvidenceRecord(
+        evidence_id="E1",
+        source="prometheus",
+        observed_at=observed_at,
+        summary="error_rate_percent=100%",
+    )
+
+    report = InvestigationReport(
+        status="completed",
+        summary="The service is experiencing request failures",
+        hypotheses=[
+            Hypothesis(
+                statement="Widespread HTTP request failures",
+                confidence="high",
+                evidence_ids=["E1"],
+            )
+        ],
+        recommended_actions=["Inspect upstream dependency health"],
+        limitations=["Exact failing dependency is unknown"],
+    )
+
+    completed_state = initialize_investigation(context)
+
+    completed_state["status"] = "completed"
+    completed_state["evidence"] = [evidence]
+    completed_state["report"] = report
+    completed_state["tool_calls_used"] = 1
+
+    agent = Mock(spec=InvestigationAgent)
+
+    agent.investigate.return_value = completed_state
+
+    service = InvestigationService(
+        agent=agent,
+        session_factory=factory,
+        model_name="openai/gpt-oss-20b",
+    )
+
+    completed_id = service.run(incident_id)
+
+    with session_scope(factory) as session:
+        stored = session.get(
+            Investigation,
+            completed_id,
+        )
+
+        assert stored is not None
+        assert stored.incident_id == incident_id
+        assert stored.status == "completed"
+        assert stored.model_name == "openai/gpt-oss-20b"
+        assert stored.tool_calls_used == 1
+        assert stored.error_code is None
+        assert stored.error_stage is None
+        assert stored.created_at.utcoffset() is not None
+
+        assert stored.incident_context == (context.model_dump(mode="json"))
+
+        restored_report = InvestigationReport.model_validate(stored.report)
+
+        restored_evidence = [
+            EvidenceRecord.model_validate(record) for record in stored.evidence
+        ]
+
+        assert restored_report == report
+        assert restored_evidence == [evidence]
+
+        validate_report_evidence(
+            restored_report,
+            restored_evidence,
+        )
+
+    print("PASS: Completed investigation persisted and reconstructed from JSONB")
+
+    inconclusive_state = initialize_investigation(context)
+
+    inconclusive_state["status"] = "insufficient_evidence"
+
+    inconclusive_state["report"] = InvestigationReport(
+        status="insufficient_evidence",
+        summary="Unable to establish a supported hypothesis",
+        hypotheses=[],
+        recommended_actions=["Retrieve additional operational evidence"],
+        limitations=["Operational evidence unavailable"],
+    )
+
+    agent.investigate.return_value = inconclusive_state
+
+    inconclusive_id = service.run(incident_id)
+
+    with session_scope(factory) as session:
+        stored = session.get(
+            Investigation,
+            inconclusive_id,
+        )
+
+        assert stored is not None
+        assert stored.status == "insufficient_evidence"
+        assert stored.evidence == []
+        assert stored.tool_calls_used == 0
+        assert stored.report["hypotheses"] == []
+        assert stored.error_code is None
+
+    print("PASS: Inconclusive investigation persisted")
+
+    agent.investigate.side_effect = InvestigationExecutionError(
+        code="provider_error",
+        stage="reason",
+    )
+
+    failed_id = service.run(incident_id)
+
+    with session_scope(factory) as session:
+        stored = session.get(
+            Investigation,
+            failed_id,
+        )
+
+        assert stored is not None
+        assert stored.status == "failed"
+        assert stored.report is None
+        assert stored.evidence == []
+        assert stored.tool_calls_used is None
+        assert stored.error_code == "provider_error"
+        assert stored.error_stage == "reason"
+
+        assert (
+            session.execute(
+                text(
+                    "SELECT report IS NULL FROM opspilot.investigations WHERE id = :id"
+                ),
+                {"id": failed_id},
+            ).scalar_one()
+            is True
+        )
+
+    print("PASS: Sanitized failure persisted with SQL NULL report")
+
+    with session_scope(factory) as session:
+        investigations = session.scalars(
+            select(Investigation).where(Investigation.incident_id == incident_id)
+        ).all()
+
+        assert len(investigations) == 3
+
+        assert {investigation.id for investigation in investigations} == {
+            completed_id,
+            inconclusive_id,
+            failed_id,
+        }
+
+        assert {investigation.status for investigation in investigations} == {
+            "completed",
+            "insufficient_evidence",
+            "failed",
+        }
+
+    print("PASS: Multiple investigation outcomes preserved independently")
+
+    valid_values = {
+        "incident_id": incident_id,
+        "model_name": "openai/gpt-oss-20b",
+        "incident_context": context.model_dump(mode="json"),
+        "status": "completed",
+        "report": report.model_dump(mode="json"),
+        "evidence": [
+            evidence.model_dump(mode="json"),
+        ],
+        "tool_calls_used": 1,
+        "error_code": None,
+        "error_stage": None,
+    }
+
+    invalid_cases = (
+        ({"status": "running"}, "23514"),
+        ({"tool_calls_used": 3}, "23514"),
+        ({"tool_calls_used": -1}, "23514"),
+        ({"report": None}, "23514"),
+        ({"evidence": []}, "23514"),
+        ({"incident_context": []}, "23514"),
+        ({"report": []}, "23514"),
+        ({"status": "failed"}, "23514"),
+        ({"error_code": "provider_error"}, "23514"),
+        ({"incident_id": uuid4()}, "23503"),
+    )
+
+    for overrides, expected_sqlstate in invalid_cases:
+        with pytest.raises(DBAPIError) as error:
+            with session_scope(factory) as session:
+                session.add(
+                    Investigation(
+                        id=uuid4(),
+                        **{
+                            **valid_values,
+                            **overrides,
+                        },
+                    )
+                )
+
+                session.commit()
+
+        assert error.value.orig.sqlstate == expected_sqlstate
+
+    print("PASS: Database rejects invalid investigation records")
+
+    with pytest.raises(DBAPIError) as error:
+        with session_scope(factory) as session:
+            incident = session.get(Incident, incident_id)
+
+            session.delete(incident)
+
+            session.commit()
+
+    assert error.value.orig.sqlstate == "23503"
+
+    print("PASS: Foreign key prevents deletion of associated incident")
+
+    with session_scope(factory) as session:
+        incident = session.get(Incident, incident_id)
+
+        assert incident.status == "resolved"
+
+        incident.title = "Updated incident title"
+
+        session.commit()
+
+    with session_scope(factory) as session:
+        stored = session.get(
+            Investigation,
+            completed_id,
+        )
+
+        assert stored.incident_context["title"] == (context.title)
+
+        incident = session.get(Incident, incident_id)
+
+        assert incident.title == "Updated incident title"
+
+    print("PASS: Historical investigation context remains unchanged")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Simulated investigation rollback",
+    ):
+        with session_scope(factory) as session:
+            repository = InvestigationRepository(session)
+
+            repository.save_result(
+                context=context,
+                state=completed_state,
+                model_name="openai/gpt-oss-20b",
+            )
+
+            session.flush()
+
+            raise RuntimeError("Simulated investigation rollback")
+
+    with session_scope(factory) as session:
+        investigations = session.scalars(
+            select(Investigation).where(Investigation.incident_id == incident_id)
+        ).all()
+
+        assert len(investigations) == 3
+
+    print("PASS: Investigation transaction rollback verified")
+
+    command.downgrade(
+        config,
+        "0002_incident_observations",
+    )
+
+    assert not inspect(migration_engine).has_table(
+        "investigations",
+        schema="opspilot",
+    )
+
+    with session_scope(factory) as session:
+        incident = session.get(Incident, incident_id)
+
+        assert incident is not None
+        assert incident.title == "Updated incident title"
+        assert incident.status == "resolved"
+
+    command.upgrade(config, "head")
+
+    with session_scope(factory) as session:
+        assert session.scalars(select(Investigation)).all() == []
+
+        assert (
+            session.get(
+                Incident,
+                incident_id,
+            )
+            is not None
+        )
+
+    print("PASS: Migration downgrade and re-upgrade preserve incidents")
+
+
 def test_incident_migration_lifecycle(
     postgres_infrastructure,
     postgres_migrator_password,
@@ -899,7 +1265,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0002_incident_observations"
+                == "0003_create_investigations"
             )
 
         factory = create_session_factory(app_engine)
@@ -1096,10 +1462,21 @@ def test_incident_migration_lifecycle(
 
         print("PASS: Migration re-upgrade preserves original incident fields")
 
+        _verify_investigation_persistence(
+            config,
+            migration_engine,
+            factory,
+        )
+
         command.downgrade(config, "base")
 
         assert not inspect(migration_engine).has_table(
             "incidents",
+            schema="opspilot",
+        )
+
+        assert not inspect(migration_engine).has_table(
+            "investigations",
             schema="opspilot",
         )
 
@@ -1118,6 +1495,11 @@ def test_incident_migration_lifecycle(
             schema="opspilot",
         )
 
+        assert inspect(migration_engine).has_table(
+            "investigations",
+            schema="opspilot",
+        )
+
         with app_engine.connect() as connection:
             assert (
                 connection.execute(
@@ -1131,7 +1513,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0002_incident_observations"
+                == "0003_create_investigations"
             )
 
     finally:
@@ -1234,7 +1616,7 @@ try:
                 "SELECT version_num "
                 "FROM opspilot_migrations.alembic_version"
             )
-         ).scalar_one() == "0002_incident_observations"
+         ).scalar_one() == "0003_create_investigations"
 finally:
     engine.dispose()
 
