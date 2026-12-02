@@ -44,8 +44,11 @@ class PrometheusClient:
         try:
             payload = response.json()
 
-            if payload["status"] != "success":
+            if not isinstance(payload, dict) or payload.get("status") != "success":
                 raise ValueError("Unsuccessful query")
+
+            if payload.get("warnings") or payload.get("infos"):
+                raise ValueError("Query returned annotations")
 
             data = payload["data"]
 

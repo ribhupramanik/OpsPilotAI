@@ -211,3 +211,97 @@ def test_transport_failure_raises_query_error():
 
         with pytest.raises(PrometheusQueryError):
             client.query_instant(QUERY)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        {},
+        vector_response([{"metric": [], "value": [TIMESTAMP, "1"]}]),
+        vector_response([{"metric": {"job": 123}, "value": [TIMESTAMP, "1"]}]),
+        vector_response([{"metric": {}, "value": [True, "1"]}]),
+        vector_response([{"metric": {}, "value": [TIMESTAMP, 1]}]),
+        vector_response([{"metric": {}, "value": {"timestamp": TIMESTAMP}}]),
+        vector_response([{"metric": {}, "histogram": [TIMESTAMP, {}]}]),
+        {
+            **vector_response([]),
+            "warnings": ["Incomplete query result"],
+        },
+        {
+            **vector_response([]),
+            "infos": ["Potential query issue"],
+        },
+    ],
+)
+def test_additional_invalid_responses_are_rejected(payload):
+    def handler(request):
+        return httpx.Response(200, json=payload)
+
+    with httpx.Client(
+        base_url="http://prometheus:9090",
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = PrometheusClient(http_client)
+
+        with pytest.raises(PrometheusQueryError):
+            client.query_instant(QUERY)
+
+
+def test_invalid_json_response_is_rejected():
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=b"invalid JSON",
+        )
+
+    with httpx.Client(
+        base_url="http://prometheus:9090",
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = PrometheusClient(http_client)
+
+        with pytest.raises(PrometheusQueryError):
+            client.query_instant(QUERY)
+
+
+def test_non_finite_timestamp_is_rejected():
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=(
+                b'{"status":"success","data":'
+                b'{"resultType":"vector","result":'
+                b'[{"metric":{},"value":[1e999,"1"]}]}}'
+            ),
+        )
+
+    with httpx.Client(
+        base_url="http://prometheus:9090",
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = PrometheusClient(http_client)
+
+        with pytest.raises(PrometheusQueryError):
+            client.query_instant(QUERY)
+
+
+def test_empty_annotations_are_accepted():
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={
+                **vector_response([]),
+                "warnings": [],
+                "infos": [],
+            },
+        )
+
+    with httpx.Client(
+        base_url="http://prometheus:9090",
+        transport=httpx.MockTransport(handler),
+    ) as http_client:
+        client = PrometheusClient(http_client)
+
+        assert client.query_instant(QUERY) == []
