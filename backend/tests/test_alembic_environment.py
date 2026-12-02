@@ -52,7 +52,11 @@ def test_initial_incident_migration_upgrade_sql():
         output_buffer=output,
     )
 
-    command.upgrade(config, "head", sql=True)
+    command.upgrade(
+        config,
+        "0001_create_incidents",
+        sql=True,
+    )
 
     generated_sql = output.getvalue()
 
@@ -84,3 +88,68 @@ def test_initial_incident_migration_downgrade_sql():
     assert "DROP INDEX" in generated_sql
     assert "ix_incidents_service_name_status" in generated_sql
     assert "ix_incidents_created_at" in generated_sql
+
+
+def test_incident_observation_migration_upgrade_sql():
+    output = StringIO()
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+        output_buffer=output,
+    )
+
+    command.upgrade(
+        config,
+        "0001_create_incidents:0002_incident_observations",
+        sql=True,
+    )
+
+    generated_sql = output.getvalue()
+
+    assert "ALTER TABLE opspilot.incidents ADD COLUMN incident_kind" in generated_sql
+
+    assert (
+        "ALTER TABLE opspilot.incidents ADD COLUMN first_observed_at" in generated_sql
+    )
+
+    assert "ALTER TABLE opspilot.incidents ADD COLUMN last_observed_at" in generated_sql
+
+    assert "ck_incidents_valid_observations" in generated_sql
+
+    assert "CREATE UNIQUE INDEX uq_incidents_active_service_kind" in generated_sql
+
+    assert (
+        "incident_kind IS NOT NULL "
+        "AND status IN ('open', 'investigating')" in generated_sql
+    )
+
+    assert "CREATE TABLE opspilot.incidents" not in generated_sql
+
+
+def test_incident_observation_migration_downgrade_sql():
+    output = StringIO()
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+        output_buffer=output,
+    )
+
+    command.downgrade(
+        config,
+        "0002_incident_observations:0001_create_incidents",
+        sql=True,
+    )
+
+    generated_sql = output.getvalue()
+
+    assert "DROP INDEX" in generated_sql
+
+    assert "uq_incidents_active_service_kind" in generated_sql
+
+    assert "DROP CONSTRAINT ck_incidents_valid_observations" in generated_sql
+
+    assert "DROP COLUMN last_observed_at" in generated_sql
+    assert "DROP COLUMN first_observed_at" in generated_sql
+    assert "DROP COLUMN incident_kind" in generated_sql
+
+    assert "DROP TABLE opspilot.incidents" not in generated_sql

@@ -1,6 +1,10 @@
 import os
 import secrets
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime
+from threading import Barrier
 from uuid import uuid4
 
 import httpx
@@ -8,7 +12,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect, pool, text
+from sqlalchemy import create_engine, inspect, pool, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.core.config import PROJECT_ROOT, Settings
@@ -22,8 +26,11 @@ from app.core.migration_config import (
     MigrationDatabaseSettings,
     build_migration_database_url,
 )
+from app.incidents.detector import IncidentDetector
+from app.incidents.repository import IncidentRepository
 from app.main import create_app
 from app.models import Incident
+from app.observability.metrics import OperationalMetricsSnapshot
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("OPSPILOT_RUN_POSTGRES_INTEGRATION") != "1",
@@ -452,6 +459,355 @@ def test_migration_schema_isolation(postgres_infrastructure):
         migration_sql("DROP TABLE opspilot_migrations.permission_probe")
 
 
+def _verify_incident_persistence(factory):
+    timestamp = 1796190895.0
+
+    baseline = OperationalMetricsSnapshot(
+        service_name="demo-api",
+        evaluation_time=timestamp,
+        availability=1.0,
+        request_rate=4.8,
+        error_rate_percent=0.0,
+        p95_latency_seconds=0.0047,
+        unavailable={},
+    )
+
+    detector = IncidentDetector()
+
+    def observed_at(offset):
+        return datetime.fromtimestamp(
+            timestamp + offset,
+            tz=UTC,
+        )
+
+    def make_detection(offset=0, **overrides):
+        snapshot = replace(
+            baseline,
+            evaluation_time=timestamp + offset,
+            **overrides,
+        )
+
+        return detector.detect(snapshot)
+
+    def persist(offset=0, **overrides):
+        detection = make_detection(
+            offset,
+            **overrides,
+        )
+
+        with session_scope(factory) as session:
+            repository = IncidentRepository(session)
+
+            incident_ids = repository.persist_detection(detection)
+
+            session.commit()
+
+            return incident_ids
+
+    def load_incident(incident_id):
+        with session_scope(factory) as session:
+            incident = session.get(Incident, incident_id)
+
+            assert incident is not None
+
+            return incident
+
+    assert persist() == ()
+
+    assert (
+        persist(
+            availability=None,
+            request_rate=None,
+            error_rate_percent=None,
+            p95_latency_seconds=None,
+        )
+        == ()
+    )
+
+    with session_scope(factory) as session:
+        assert len(session.scalars(select(Incident)).all()) == 1
+
+    print("PASS: Healthy and insufficient evidence produce no incidents")
+
+    (incident_id,) = persist(
+        error_rate_percent=25.0,
+    )
+
+    incident = load_incident(incident_id)
+
+    assert incident.service_name == "demo-api"
+    assert incident.incident_kind == "elevated_error_rate"
+    assert incident.status == "open"
+    assert incident.severity == "high"
+    assert incident.first_observed_at == observed_at(0)
+    assert incident.last_observed_at == observed_at(0)
+
+    print("PASS: Detected incident persisted")
+
+    repeated_ids = persist(
+        15,
+        error_rate_percent=30.0,
+    )
+
+    assert repeated_ids == (incident_id,)
+
+    incident = load_incident(incident_id)
+
+    assert incident.first_observed_at == observed_at(0)
+    assert incident.last_observed_at == observed_at(15)
+
+    print("PASS: Repeated detection deduplicated")
+
+    with session_scope(factory) as session:
+        incident = session.get(Incident, incident_id)
+
+        incident.status = "investigating"
+
+        session.commit()
+
+    assert persist(
+        30,
+        error_rate_percent=100.0,
+    ) == (incident_id,)
+
+    incident = load_incident(incident_id)
+
+    assert incident.severity == "critical"
+    assert incident.status == "investigating"
+    assert incident.last_observed_at == observed_at(30)
+
+    print("PASS: Severity escalated and investigation status preserved")
+
+    assert persist(
+        45,
+        error_rate_percent=25.0,
+    ) == (incident_id,)
+
+    incident = load_incident(incident_id)
+
+    assert incident.severity == "critical"
+    assert incident.status == "investigating"
+    assert incident.last_observed_at == observed_at(45)
+
+    latest_description = incident.description
+
+    print("PASS: Critical severity preserved")
+
+    assert persist(
+        20,
+        error_rate_percent=35.0,
+    ) == (incident_id,)
+
+    incident = load_incident(incident_id)
+
+    assert incident.first_observed_at == observed_at(0)
+    assert incident.last_observed_at == observed_at(45)
+    assert incident.description == latest_description
+
+    print("PASS: Out-of-order observation protected")
+
+    with pytest.raises(DBAPIError) as error:
+        with session_scope(factory) as session:
+            session.add(
+                Incident(
+                    title="Duplicate active incident",
+                    service_name="demo-api",
+                    incident_kind="elevated_error_rate",
+                    severity="high",
+                    status="open",
+                    first_observed_at=observed_at(45),
+                    last_observed_at=observed_at(45),
+                )
+            )
+
+            session.commit()
+
+    assert error.value.orig.sqlstate == "23505"
+
+    print("PASS: Database rejects duplicate active incidents")
+
+    simultaneous_ids = persist(
+        60,
+        error_rate_percent=100.0,
+        p95_latency_seconds=1.475,
+    )
+
+    assert len(simultaneous_ids) == 2
+    assert simultaneous_ids[0] == incident_id
+    assert simultaneous_ids[1] != incident_id
+
+    latency_incident = load_incident(simultaneous_ids[1])
+
+    assert latency_incident.incident_kind == "high_latency"
+    assert latency_incident.severity == "critical"
+
+    print("PASS: Separate incident kinds can coexist")
+
+    (other_service_id,) = persist(
+        60,
+        service_name="other-demo-api",
+        error_rate_percent=100.0,
+    )
+
+    assert other_service_id != incident_id
+
+    assert load_incident(other_service_id).service_name == "other-demo-api"
+
+    print("PASS: Incident identity is scoped to the service")
+
+    with session_scope(factory) as session:
+        incident = session.get(Incident, incident_id)
+
+        incident.status = "resolved"
+
+        session.commit()
+
+    (new_incident_id,) = persist(
+        90,
+        error_rate_percent=25.0,
+    )
+
+    assert new_incident_id != incident_id
+
+    previous = load_incident(incident_id)
+    current = load_incident(new_incident_id)
+
+    assert previous.status == "resolved"
+    assert previous.severity == "critical"
+    assert current.status == "open"
+    assert current.severity == "high"
+    assert current.first_observed_at == observed_at(90)
+
+    print("PASS: Recurrence creates a new incident after resolution")
+
+    invalid_observations = (
+        {
+            "incident_kind": "high_latency",
+            "first_observed_at": None,
+            "last_observed_at": observed_at(0),
+        },
+        {
+            "incident_kind": "high_latency",
+            "first_observed_at": observed_at(15),
+            "last_observed_at": observed_at(0),
+        },
+        {
+            "incident_kind": None,
+            "first_observed_at": observed_at(0),
+            "last_observed_at": observed_at(0),
+        },
+    )
+
+    for values in invalid_observations:
+        with pytest.raises(DBAPIError) as error:
+            with session_scope(factory) as session:
+                session.add(
+                    Incident(
+                        title="Invalid observation",
+                        service_name="invalid-service",
+                        severity="high",
+                        **values,
+                    )
+                )
+
+                session.commit()
+
+        assert error.value.orig.sqlstate == "23514"
+
+    print("PASS: Database rejects inconsistent observation metadata")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Simulated persistence failure",
+    ):
+        with session_scope(factory) as session:
+            repository = IncidentRepository(session)
+
+            detection = make_detection(
+                100,
+                service_name="rollback-service",
+                error_rate_percent=100.0,
+                p95_latency_seconds=2.0,
+            )
+
+            assert len(repository.persist_detection(detection)) == 2
+
+            raise RuntimeError("Simulated persistence failure")
+
+    with session_scope(factory) as session:
+        records = session.scalars(
+            select(Incident).where(Incident.service_name == "rollback-service")
+        ).all()
+
+        assert records == []
+
+    print("PASS: Multiple incident writes rolled back atomically")
+
+    barrier = Barrier(2)
+
+    def concurrent_persist(offset, error_rate):
+        with session_scope(factory) as session:
+            session.execute(text("SET LOCAL statement_timeout = '15s'"))
+
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
+
+            detection = make_detection(
+                offset,
+                service_name="concurrent-service",
+                error_rate_percent=error_rate,
+            )
+
+            repository = IncidentRepository(session)
+
+            barrier.wait(timeout=10)
+
+            persisted_ids = repository.persist_detection(detection)
+
+            session.commit()
+
+            return persisted_ids
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(
+            concurrent_persist,
+            120,
+            25.0,
+        )
+
+        second = executor.submit(
+            concurrent_persist,
+            135,
+            100.0,
+        )
+
+        first_ids = first.result(timeout=30)
+        second_ids = second.result(timeout=30)
+
+    assert len(first_ids) == 1
+    assert first_ids == second_ids
+
+    with session_scope(factory) as session:
+        records = session.scalars(
+            select(Incident).where(Incident.service_name == "concurrent-service")
+        ).all()
+
+        assert len(records) == 1
+
+        incident = records[0]
+
+        assert incident.id == first_ids[0]
+        assert incident.incident_kind == "elevated_error_rate"
+        assert incident.severity == "critical"
+        assert incident.status == "open"
+        assert incident.last_observed_at == observed_at(135)
+        assert incident.first_observed_at in (
+            observed_at(120),
+            observed_at(135),
+        )
+
+    print("PASS: Concurrent transactions deduplicated atomically")
+
+
 def test_incident_migration_lifecycle(
     postgres_infrastructure,
     postgres_migrator_password,
@@ -497,7 +853,7 @@ def test_incident_migration_lifecycle(
             schema="opspilot",
         )
 
-        command.upgrade(config, "head")
+        command.upgrade(config, "0001_create_incidents")
 
         assert inspect(migration_engine).has_table(
             "incidents",
@@ -517,27 +873,54 @@ def test_incident_migration_lifecycle(
                 == "0001_create_incidents"
             )
 
+        incident_id = uuid4()
+
+        with app_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO opspilot.incidents "
+                    "(id, title, description, service_name, severity) "
+                    "VALUES (:id, :title, :description, :service, :severity)"
+                ),
+                {
+                    "id": incident_id,
+                    "title": "Elevated API error rate",
+                    "description": "HTTP 500 responses exceeded threshold",
+                    "service": "demo-api",
+                    "severity": "high",
+                },
+            )
+
         command.upgrade(config, "head")
+        command.upgrade(config, "head")
+
+        with migration_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM opspilot_migrations.alembic_version")
+                ).scalar_one()
+                == "0002_incident_observations"
+            )
 
         factory = create_session_factory(app_engine)
 
         with session_scope(factory) as session:
-            incident = Incident(
-                title="Elevated API error rate",
-                description="HTTP 500 responses exceeded threshold",
-                service_name="demo-api",
-                severity="high",
-            )
+            incident = session.get(Incident, incident_id)
 
-            session.add(incident)
-            session.commit()
-
-            incident_id = incident.id
-
-            assert incident_id is not None
+            assert incident is not None
+            assert incident.id == incident_id
+            assert incident.title == "Elevated API error rate"
+            assert incident.description == ("HTTP 500 responses exceeded threshold")
+            assert incident.service_name == "demo-api"
+            assert incident.severity == "high"
             assert incident.status == "open"
             assert incident.created_at is not None
             assert incident.created_at.utcoffset() is not None
+            assert incident.incident_kind is None
+            assert incident.first_observed_at is None
+            assert incident.last_observed_at is None
+
+        print("PASS: Legacy incident preserved during migration upgrade")
 
         with session_scope(factory) as session:
             stored_incident = session.get(
@@ -625,6 +1008,94 @@ def test_incident_migration_lifecycle(
                     )
                 )
 
+        _verify_incident_persistence(factory)
+
+        with app_engine.connect() as connection:
+            records_before_downgrade = connection.execute(
+                text(
+                    "SELECT id, title, description, "
+                    "service_name, severity, status, created_at "
+                    "FROM opspilot.incidents ORDER BY id"
+                )
+            ).all()
+
+        assert records_before_downgrade
+
+        command.downgrade(
+            config,
+            "0001_create_incidents",
+        )
+
+        columns = {
+            column["name"]
+            for column in inspect(migration_engine).get_columns(
+                "incidents",
+                schema="opspilot",
+            )
+        }
+
+        assert columns == {
+            "id",
+            "title",
+            "description",
+            "service_name",
+            "severity",
+            "status",
+            "created_at",
+        }
+
+        indexes = {
+            index["name"]
+            for index in inspect(migration_engine).get_indexes(
+                "incidents",
+                schema="opspilot",
+            )
+        }
+
+        assert "uq_incidents_active_service_kind" not in indexes
+
+        with app_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text(
+                        "SELECT id, title, description, "
+                        "service_name, severity, status, created_at "
+                        "FROM opspilot.incidents ORDER BY id"
+                    )
+                ).all()
+                == records_before_downgrade
+            )
+
+        print("PASS: Migration downgrade preserves original incident fields")
+
+        command.upgrade(config, "head")
+
+        with app_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text(
+                        "SELECT id, title, description, "
+                        "service_name, severity, status, created_at "
+                        "FROM opspilot.incidents ORDER BY id"
+                    )
+                ).all()
+                == records_before_downgrade
+            )
+
+            assert (
+                connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM opspilot.incidents "
+                        "WHERE incident_kind IS NOT NULL "
+                        "OR first_observed_at IS NOT NULL "
+                        "OR last_observed_at IS NOT NULL"
+                    )
+                ).scalar_one()
+                == 0
+            )
+
+        print("PASS: Migration re-upgrade preserves original incident fields")
+
         command.downgrade(config, "base")
 
         assert not inspect(migration_engine).has_table(
@@ -660,7 +1131,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0001_create_incidents"
+                == "0002_incident_observations"
             )
 
     finally:
@@ -763,7 +1234,7 @@ try:
                 "SELECT version_num "
                 "FROM opspilot_migrations.alembic_version"
             )
-        ).scalar_one() == "0001_create_incidents"
+         ).scalar_one() == "0002_incident_observations"
 finally:
     engine.dispose()
 
