@@ -174,3 +174,12 @@ jobs:
             tests/test_grafana_integration.py \
             -v -s \
             --tb=short
+
+      - name: Verify autonomous monitoring integration
+        working-directory: backend
+        env:
+          OPSPILOT_RUN_MONITORING_INTEGRATION: "1"
+        run: |
+          python -m pytest \
+            tests/test_monitoring_integration.py \
+            -v -s --tb=short --durations=10
