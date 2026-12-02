@@ -1,0 +1,377 @@
+from dataclasses import replace
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.orm import Session
+
+from app.incidents.detector import IncidentDetector
+from app.monitoring.cycle import (
+    MonitoringCycle,
+    MonitoringResult,
+)
+from app.observability.loki import (
+    LokiClient,
+    LokiLogEntry,
+    LokiQueryError,
+)
+from app.observability.metrics import (
+    MetricsCollector,
+    OperationalMetricsSnapshot,
+)
+
+TIMESTAMP = 1796190895.0
+
+END_NS = 1796190895000000000
+START_NS = END_NS - 60_000_000_000
+
+LOG_QUERY = (
+    '{service="demo-api",environment="sandbox"}'
+    ' | json | path="/orders/{order_id}"'
+    ' | __error__=""'
+)
+
+
+@pytest.fixture
+def monitoring():
+    snapshot = OperationalMetricsSnapshot(
+        service_name="demo-api",
+        evaluation_time=TIMESTAMP,
+        availability=1.0,
+        request_rate=4.8,
+        error_rate_percent=0.0,
+        p95_latency_seconds=0.0047,
+        unavailable={},
+    )
+
+    collector = Mock(spec=MetricsCollector)
+    collector.collect.return_value = snapshot
+
+    loki = Mock(spec=LokiClient)
+    loki.query_range.return_value = []
+
+    session = Mock(spec=Session)
+
+    incident_id = uuid4()
+
+    session.execute.return_value.scalar_one.return_value = incident_id
+
+    factory = Mock(return_value=session)
+
+    cycle = MonitoringCycle(
+        metrics_collector=collector,
+        incident_detector=IncidentDetector(),
+        loki_client=loki,
+        session_factory=factory,
+    )
+
+    return Mock(
+        cycle=cycle,
+        collector=collector,
+        loki=loki,
+        session=session,
+        factory=factory,
+        snapshot=snapshot,
+        incident_id=incident_id,
+    )
+
+
+def set_snapshot(monitoring, **overrides):
+    snapshot = replace(
+        monitoring.snapshot,
+        **overrides,
+    )
+
+    monitoring.collector.collect.return_value = snapshot
+
+    return snapshot
+
+
+def make_log(timestamp_ns=END_NS - 1000):
+    return LokiLogEntry(
+        labels={
+            "service": "demo-api",
+            "environment": "sandbox",
+        },
+        timestamp_ns=timestamp_ns,
+        line='{"level":"ERROR","status_code":503}',
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, expected_status",
+    [
+        ({}, "healthy"),
+        (
+            {
+                "availability": None,
+                "request_rate": None,
+                "error_rate_percent": None,
+                "p95_latency_seconds": None,
+            },
+            "insufficient_evidence",
+        ),
+    ],
+)
+def test_no_incident_skips_logs_and_database(
+    monitoring,
+    overrides,
+    expected_status,
+):
+    snapshot = set_snapshot(
+        monitoring,
+        **overrides,
+    )
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=TIMESTAMP,
+    )
+
+    assert isinstance(result, MonitoringResult)
+    assert result.snapshot == snapshot
+    assert result.detection.status == expected_status
+    assert result.incident_ids == ()
+    assert result.logs == ()
+    assert result.log_evidence_status == "not_requested"
+
+    monitoring.collector.collect.assert_called_once_with(
+        evaluation_time=TIMESTAMP,
+    )
+
+    monitoring.loki.query_range.assert_not_called()
+    monitoring.factory.assert_not_called()
+
+
+def test_detected_incident_collects_logs_and_persists(
+    monitoring,
+):
+    snapshot = set_snapshot(
+        monitoring,
+        error_rate_percent=100.0,
+    )
+
+    log = make_log()
+
+    monitoring.loki.query_range.return_value = [log]
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=TIMESTAMP,
+    )
+
+    assert result.snapshot == snapshot
+    assert result.detection.status == "incident"
+    assert result.incident_ids == (monitoring.incident_id,)
+    assert result.logs == (log,)
+    assert result.log_evidence_status == "available"
+
+    monitoring.collector.collect.assert_called_once_with(
+        evaluation_time=TIMESTAMP,
+    )
+
+    monitoring.loki.query_range.assert_called_once_with(
+        LOG_QUERY,
+        start_ns=START_NS,
+        end_ns=END_NS,
+        limit=100,
+        direction="backward",
+    )
+
+    monitoring.factory.assert_called_once_with()
+    monitoring.session.execute.assert_called_once()
+    monitoring.session.commit.assert_called_once_with()
+    monitoring.session.rollback.assert_not_called()
+    monitoring.session.close.assert_called_once_with()
+
+
+def test_incident_persists_when_no_logs_exist(monitoring):
+    set_snapshot(
+        monitoring,
+        error_rate_percent=100.0,
+    )
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=TIMESTAMP,
+    )
+
+    assert result.detection.status == "incident"
+    assert result.incident_ids == (monitoring.incident_id,)
+    assert result.logs == ()
+    assert result.log_evidence_status == "no_data"
+
+    monitoring.session.commit.assert_called_once_with()
+
+
+def test_incident_persists_when_loki_query_fails(
+    monitoring,
+):
+    set_snapshot(
+        monitoring,
+        error_rate_percent=100.0,
+    )
+
+    monitoring.loki.query_range.side_effect = LokiQueryError("Loki unavailable")
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=TIMESTAMP,
+    )
+
+    assert result.detection.status == "incident"
+    assert result.incident_ids == (monitoring.incident_id,)
+    assert result.logs == ()
+    assert result.log_evidence_status == "query_failed"
+
+    monitoring.session.commit.assert_called_once_with()
+
+
+def test_log_limit_indicates_possible_truncation(
+    monitoring,
+):
+    set_snapshot(
+        monitoring,
+        error_rate_percent=100.0,
+    )
+
+    logs = [make_log(END_NS - (index + 1) * 1000) for index in range(100)]
+
+    monitoring.loki.query_range.return_value = logs
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=TIMESTAMP,
+    )
+
+    assert len(result.logs) == 100
+    assert result.logs == tuple(logs)
+    assert result.log_evidence_status == ("possibly_truncated")
+
+    monitoring.session.commit.assert_called_once_with()
+
+
+def test_simultaneous_incidents_share_one_transaction(
+    monitoring,
+):
+    set_snapshot(
+        monitoring,
+        error_rate_percent=100.0,
+        p95_latency_seconds=1.475,
+    )
+
+    first_id = uuid4()
+    second_id = uuid4()
+
+    first_result = Mock()
+    first_result.scalar_one.return_value = first_id
+
+    second_result = Mock()
+    second_result.scalar_one.return_value = second_id
+
+    monitoring.session.execute.side_effect = [
+        first_result,
+        second_result,
+    ]
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=TIMESTAMP,
+    )
+
+    assert result.detection.status == "incident"
+    assert len(result.detection.findings) == 2
+    assert result.incident_ids == (first_id, second_id)
+
+    monitoring.loki.query_range.assert_called_once()
+    monitoring.factory.assert_called_once()
+    assert monitoring.session.execute.call_count == 2
+    monitoring.session.commit.assert_called_once_with()
+    monitoring.session.rollback.assert_not_called()
+    monitoring.session.close.assert_called_once_with()
+
+
+def test_database_write_failure_rolls_back(monitoring):
+    set_snapshot(
+        monitoring,
+        error_rate_percent=100.0,
+        p95_latency_seconds=1.475,
+    )
+
+    first_result = Mock()
+    first_result.scalar_one.return_value = uuid4()
+
+    monitoring.session.execute.side_effect = [
+        first_result,
+        RuntimeError("Database write failed"),
+    ]
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database write failed",
+    ):
+        monitoring.cycle.run_once(
+            evaluation_time=TIMESTAMP,
+        )
+
+    assert monitoring.session.execute.call_count == 2
+    monitoring.session.commit.assert_not_called()
+    monitoring.session.rollback.assert_called_once_with()
+    monitoring.session.close.assert_called_once_with()
+
+
+def test_database_commit_failure_rolls_back(monitoring):
+    set_snapshot(
+        monitoring,
+        error_rate_percent=100.0,
+    )
+
+    monitoring.session.commit.side_effect = RuntimeError("Database commit failed")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database commit failed",
+    ):
+        monitoring.cycle.run_once(
+            evaluation_time=TIMESTAMP,
+        )
+
+    monitoring.session.commit.assert_called_once_with()
+    monitoring.session.rollback.assert_called_once_with()
+    monitoring.session.close.assert_called_once_with()
+
+
+def test_unexpected_collector_failure_is_propagated(
+    monitoring,
+):
+    monitoring.collector.collect.side_effect = RuntimeError(
+        "Unexpected collection failure"
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Unexpected collection failure",
+    ):
+        monitoring.cycle.run_once(
+            evaluation_time=TIMESTAMP,
+        )
+
+    monitoring.loki.query_range.assert_not_called()
+    monitoring.factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "evaluation_time",
+    [
+        0.0,
+        -1.0,
+        float("nan"),
+        float("inf"),
+    ],
+)
+def test_invalid_evaluation_time_is_rejected(
+    monitoring,
+    evaluation_time,
+):
+    with pytest.raises(ValueError):
+        monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+    monitoring.collector.collect.assert_not_called()
+    monitoring.loki.query_range.assert_not_called()
+    monitoring.factory.assert_not_called()
