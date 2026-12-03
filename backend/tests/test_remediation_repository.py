@@ -429,3 +429,44 @@ def test_repository_rejects_failure_for_missing_investigation():
         save_failure(repository, investigation)
 
     session.add.assert_not_called()
+
+
+def test_repository_loads_insufficient_evidence_investigation():
+    repository, session, investigation = make_repository()
+
+    investigation.status = "insufficient_evidence"
+
+    investigation.report = InvestigationReport(
+        status="insufficient_evidence",
+        summary="No reliable evidence available",
+        hypotheses=[],
+        recommended_actions=[],
+        limitations=["Operational evidence unavailable"],
+    ).model_dump(mode="json")
+
+    investigation.evidence = []
+
+    inputs = repository.load_inputs(investigation.id)
+
+    assert inputs.report.status == "insufficient_evidence"
+    assert inputs.evidence == ()
+
+    session.add.assert_not_called()
+
+
+def test_repository_rejects_result_for_unsupported_service():
+    repository, session, investigation = make_repository()
+
+    investigation.incident_context["service_name"] = "production-api"
+
+    with pytest.raises(
+        ValueError,
+        match="Unsupported remediation service",
+    ):
+        save_result(
+            repository,
+            investigation,
+            make_plan(),
+        )
+
+    session.add.assert_not_called()
