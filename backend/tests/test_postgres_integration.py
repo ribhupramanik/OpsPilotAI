@@ -4,7 +4,9 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
-from threading import Barrier
+from queue import Queue
+from threading import Barrier, Event
+from time import monotonic, sleep
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -14,7 +16,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from groq import APIError
-from sqlalchemy import create_engine, inspect, pool, select, text
+from sqlalchemy import create_engine, event, inspect, pool, select, text
 from sqlalchemy import inspect as inspect_database
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -51,6 +53,12 @@ from app.models.investigation import Investigation
 from app.models.remediation import RemediationAttempt
 from app.models.remediation_approval import RemediationApproval
 from app.observability.metrics import OperationalMetricsSnapshot
+from app.remediation.approval_schemas import ApprovalRequest
+from app.remediation.approval_service import (
+    ApprovalConflictError,
+    ApprovalService,
+)
+from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.planner import RemediationPlanner
 from app.remediation.schemas import RemediationProposal
 from app.remediation.service import RemediationService
@@ -2729,4 +2737,712 @@ def test_remediation_approval_migration_lifecycle(
             )
 
     finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("first_decision", "second_decision"),
+    [
+        ("approved", "rejected"),
+        ("rejected", "approved"),
+    ],
+)
+def test_concurrent_remediation_approval_decisions(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+    first_decision,
+    second_decision,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+    attempt_id = uuid4()
+
+    observed_at = datetime.now(UTC)
+
+    context = {
+        "incident_id": str(incident_id),
+        "service_name": "demo-api",
+        "incident_kind": "elevated_error_rate",
+        "severity": "critical",
+        "title": "Concurrent approval integration incident",
+        "first_observed_at": observed_at.isoformat(),
+        "last_observed_at": observed_at.isoformat(),
+    }
+
+    report = {
+        "status": "completed",
+        "summary": "Elevated HTTP error rate observed",
+        "hypotheses": [
+            {
+                "statement": "Application requests are failing",
+                "confidence": "high",
+                "evidence_ids": ["E1"],
+            }
+        ],
+        "recommended_actions": [
+            "Inspect current operational metrics",
+        ],
+        "limitations": [
+            "Root cause remains unconfirmed",
+        ],
+    }
+
+    evidence = [
+        {
+            "evidence_id": "E1",
+            "source": "prometheus",
+            "observed_at": observed_at.isoformat(),
+            "summary": "error_rate_percent=100%",
+        }
+    ]
+
+    plan = {
+        "summary": "Inspect and conditionally recover the sandbox",
+        "actions": [
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Investigate the observed service failure",
+                "evidence_ids": ["E1"],
+            }
+            for action in (
+                "check_service_health",
+                "inspect_service_metrics",
+                "reset_demo_fault",
+            )
+        ],
+        "limitations": [
+            "Current operational conditions require verification",
+        ],
+    }
+
+    first_ready = Event()
+    release_first = Event()
+
+    first_pid_queue = Queue()
+    second_pid_queue = Queue()
+
+    def hold_first_transaction(
+        session,
+        flush_context,
+        instances,
+    ):
+        first_ready.set()
+
+        if not release_first.wait(timeout=20):
+            raise TimeoutError("First approval transaction was not released")
+
+    def create_first_session():
+        session = factory()
+
+        pid = session.scalar(text("SELECT pg_backend_pid()"))
+
+        first_pid_queue.put(pid)
+
+        event.listen(
+            session,
+            "before_flush",
+            hold_first_transaction,
+            once=True,
+        )
+
+        return session
+
+    def create_second_session():
+        session = factory()
+
+        session.execute(text("SET LOCAL statement_timeout = '20s'"))
+
+        pid = session.scalar(text("SELECT pg_backend_pid()"))
+
+        second_pid_queue.put(pid)
+
+        return session
+
+    try:
+        with factory() as session:
+            session.add(
+                Incident(
+                    id=incident_id,
+                    title=context["title"],
+                    description="Elevated HTTP error rate",
+                    service_name="demo-api",
+                    severity="critical",
+                    status="resolved",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                Investigation(
+                    id=investigation_id,
+                    incident_id=incident_id,
+                    model_name="openai/gpt-oss-20b",
+                    incident_context=context,
+                    status="completed",
+                    report=report,
+                    evidence=evidence,
+                    tool_calls_used=1,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                RemediationAttempt(
+                    id=attempt_id,
+                    investigation_id=investigation_id,
+                    model_name="openai/gpt-oss-20b",
+                    status="planned",
+                    plan=plan,
+                    risk_level="medium",
+                    changes_state=True,
+                    requires_approval=True,
+                )
+            )
+
+            session.commit()
+
+        with factory() as session:
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+            )
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert attempt is not None
+            assert investigation is not None
+
+            review_fingerprint = compute_review_fingerprint(
+                attempt=attempt,
+                investigation=investigation,
+            )
+
+        first_request = ApprovalRequest(
+            decision=first_decision,
+            reason="First operator reviewed the remediation plan",
+            review_fingerprint=review_fingerprint,
+        )
+
+        second_request = ApprovalRequest(
+            decision=second_decision,
+            reason="Second operator reviewed the remediation plan",
+            review_fingerprint=review_fingerprint,
+        )
+
+        first_service = ApprovalService(
+            session_factory=create_first_session,
+        )
+
+        second_service = ApprovalService(
+            session_factory=create_second_session,
+        )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_future = executor.submit(
+                first_service.decide,
+                attempt_id=attempt_id,
+                request=first_request,
+                reviewer_id="operator-first",
+            )
+
+            try:
+                first_pid = first_pid_queue.get(timeout=5)
+
+                assert first_ready.wait(timeout=5), (
+                    "First transaction did not reach persistence"
+                )
+
+                second_future = executor.submit(
+                    second_service.decide,
+                    attempt_id=attempt_id,
+                    request=second_request,
+                    reviewer_id="operator-second",
+                )
+
+                second_pid = second_pid_queue.get(timeout=5)
+
+                assert first_pid != second_pid
+
+                blocked = False
+                deadline = monotonic() + 5
+
+                with factory() as observer:
+                    while monotonic() < deadline:
+                        blocked = observer.scalar(
+                            text(
+                                """
+                                SELECT :first_pid = ANY(
+                                    pg_blocking_pids(:second_pid)
+                                )
+                                """
+                            ),
+                            {
+                                "first_pid": first_pid,
+                                "second_pid": second_pid,
+                            },
+                        )
+
+                        if blocked:
+                            break
+
+                        sleep(0.05)
+
+                assert blocked, (
+                    "Second transaction was not blocked by the first transaction"
+                )
+
+                assert not first_future.done()
+                assert not second_future.done()
+
+            finally:
+                release_first.set()
+
+            approval_id = first_future.result(timeout=10)
+
+            with pytest.raises(
+                ApprovalConflictError,
+                match="already has a final decision",
+            ):
+                second_future.result(timeout=10)
+
+        with factory() as session:
+            approvals = session.scalars(
+                select(RemediationApproval).where(
+                    RemediationApproval.remediation_attempt_id == attempt_id
+                )
+            ).all()
+
+            assert len(approvals) == 1
+
+            approval = approvals[0]
+
+            assert approval.id == approval_id
+            assert approval.decision == first_decision
+            assert approval.reviewer_id == "operator-first"
+            assert approval.reason == first_request.reason
+
+            assert approval.review_fingerprint == review_fingerprint
+
+            assert approval.fingerprint_version == 1
+            assert approval.decided_at.utcoffset() is not None
+
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+            )
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert attempt.status == "planned"
+            assert attempt.plan == plan
+            assert attempt.risk_level == "medium"
+            assert attempt.changes_state is True
+            assert attempt.requires_approval is True
+
+            assert investigation.report == report
+            assert investigation.evidence == evidence
+
+            assert (
+                compute_review_fingerprint(
+                    attempt=attempt,
+                    investigation=investigation,
+                )
+                == review_fingerprint
+            )
+
+    finally:
+        release_first.set()
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("first_decision", "second_decision"),
+    [
+        ("approved", "rejected"),
+        ("rejected", "approved"),
+    ],
+)
+def test_concurrent_remediation_approval_decisions(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+    first_decision,
+    second_decision,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+    attempt_id = uuid4()
+
+    observed_at = datetime.now(UTC)
+
+    context = {
+        "incident_id": str(incident_id),
+        "service_name": "demo-api",
+        "incident_kind": "elevated_error_rate",
+        "severity": "critical",
+        "title": "Concurrent approval integration incident",
+        "first_observed_at": observed_at.isoformat(),
+        "last_observed_at": observed_at.isoformat(),
+    }
+
+    report = {
+        "status": "completed",
+        "summary": "Elevated HTTP error rate observed",
+        "hypotheses": [
+            {
+                "statement": "Application requests are failing",
+                "confidence": "high",
+                "evidence_ids": ["E1"],
+            }
+        ],
+        "recommended_actions": [
+            "Inspect current operational metrics",
+        ],
+        "limitations": [
+            "Root cause remains unconfirmed",
+        ],
+    }
+
+    evidence = [
+        {
+            "evidence_id": "E1",
+            "source": "prometheus",
+            "observed_at": observed_at.isoformat(),
+            "summary": "error_rate_percent=100%",
+        }
+    ]
+
+    plan = {
+        "summary": "Inspect and conditionally recover the sandbox",
+        "actions": [
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Investigate the observed service failure",
+                "evidence_ids": ["E1"],
+            }
+            for action in (
+                "check_service_health",
+                "inspect_service_metrics",
+                "reset_demo_fault",
+            )
+        ],
+        "limitations": [
+            "Current operational conditions require verification",
+        ],
+    }
+
+    first_ready = Event()
+    release_first = Event()
+
+    first_pid_queue = Queue()
+    second_pid_queue = Queue()
+
+    def hold_first_transaction(
+        session,
+        flush_context,
+        instances,
+    ):
+        first_ready.set()
+
+        if not release_first.wait(timeout=20):
+            raise TimeoutError("First approval transaction was not released")
+
+    def create_first_session():
+        session = factory()
+
+        pid = session.scalar(text("SELECT pg_backend_pid()"))
+
+        first_pid_queue.put(pid)
+
+        event.listen(
+            session,
+            "before_flush",
+            hold_first_transaction,
+            once=True,
+        )
+
+        return session
+
+    def create_second_session():
+        session = factory()
+
+        session.execute(text("SET LOCAL statement_timeout = '20s'"))
+
+        pid = session.scalar(text("SELECT pg_backend_pid()"))
+
+        second_pid_queue.put(pid)
+
+        return session
+
+    try:
+        with factory() as session:
+            session.add(
+                Incident(
+                    id=incident_id,
+                    title=context["title"],
+                    description="Elevated HTTP error rate",
+                    service_name="demo-api",
+                    severity="critical",
+                    status="resolved",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                Investigation(
+                    id=investigation_id,
+                    incident_id=incident_id,
+                    model_name="openai/gpt-oss-20b",
+                    incident_context=context,
+                    status="completed",
+                    report=report,
+                    evidence=evidence,
+                    tool_calls_used=1,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                RemediationAttempt(
+                    id=attempt_id,
+                    investigation_id=investigation_id,
+                    model_name="openai/gpt-oss-20b",
+                    status="planned",
+                    plan=plan,
+                    risk_level="medium",
+                    changes_state=True,
+                    requires_approval=True,
+                )
+            )
+
+            session.commit()
+
+        with factory() as session:
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+            )
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert attempt is not None
+            assert investigation is not None
+
+            review_fingerprint = compute_review_fingerprint(
+                attempt=attempt,
+                investigation=investigation,
+            )
+
+        first_request = ApprovalRequest(
+            decision=first_decision,
+            reason="First operator reviewed the remediation plan",
+            review_fingerprint=review_fingerprint,
+        )
+
+        second_request = ApprovalRequest(
+            decision=second_decision,
+            reason="Second operator reviewed the remediation plan",
+            review_fingerprint=review_fingerprint,
+        )
+
+        first_service = ApprovalService(
+            session_factory=create_first_session,
+        )
+
+        second_service = ApprovalService(
+            session_factory=create_second_session,
+        )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_future = executor.submit(
+                first_service.decide,
+                attempt_id=attempt_id,
+                request=first_request,
+                reviewer_id="operator-first",
+            )
+
+            try:
+                first_pid = first_pid_queue.get(timeout=5)
+
+                assert first_ready.wait(timeout=5), (
+                    "First transaction did not reach persistence"
+                )
+
+                second_future = executor.submit(
+                    second_service.decide,
+                    attempt_id=attempt_id,
+                    request=second_request,
+                    reviewer_id="operator-second",
+                )
+
+                second_pid = second_pid_queue.get(timeout=5)
+
+                assert first_pid != second_pid
+
+                blocked = False
+                deadline = monotonic() + 5
+
+                with factory() as observer:
+                    while monotonic() < deadline:
+                        blocked = observer.scalar(
+                            text(
+                                """
+                                SELECT :first_pid = ANY(
+                                    pg_blocking_pids(:second_pid)
+                                )
+                                """
+                            ),
+                            {
+                                "first_pid": first_pid,
+                                "second_pid": second_pid,
+                            },
+                        )
+
+                        if blocked:
+                            break
+
+                        sleep(0.05)
+
+                assert blocked, (
+                    "Second transaction was not blocked by the first transaction"
+                )
+
+                assert not first_future.done()
+                assert not second_future.done()
+
+            finally:
+                release_first.set()
+
+            approval_id = first_future.result(timeout=10)
+
+            with pytest.raises(
+                ApprovalConflictError,
+                match="already has a final decision",
+            ):
+                second_future.result(timeout=10)
+
+        with factory() as session:
+            approvals = session.scalars(
+                select(RemediationApproval).where(
+                    RemediationApproval.remediation_attempt_id == attempt_id
+                )
+            ).all()
+
+            assert len(approvals) == 1
+
+            approval = approvals[0]
+
+            assert approval.id == approval_id
+            assert approval.decision == first_decision
+            assert approval.reviewer_id == "operator-first"
+            assert approval.reason == first_request.reason
+
+            assert approval.review_fingerprint == review_fingerprint
+
+            assert approval.fingerprint_version == 1
+            assert approval.decided_at.utcoffset() is not None
+
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+            )
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert attempt.status == "planned"
+            assert attempt.plan == plan
+            assert attempt.risk_level == "medium"
+            assert attempt.changes_state is True
+            assert attempt.requires_approval is True
+
+            assert investigation.report == report
+            assert investigation.evidence == evidence
+
+            assert (
+                compute_review_fingerprint(
+                    attempt=attempt,
+                    investigation=investigation,
+                )
+                == review_fingerprint
+            )
+
+    finally:
+        release_first.set()
         engine.dispose()
