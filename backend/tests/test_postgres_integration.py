@@ -13,6 +13,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from groq import APIError
 from sqlalchemy import create_engine, inspect, pool, select, text
 from sqlalchemy import inspect as inspect_database
 from sqlalchemy.dialects.postgresql import JSONB
@@ -49,6 +50,9 @@ from app.models import Incident
 from app.models.investigation import Investigation
 from app.models.remediation import RemediationAttempt
 from app.observability.metrics import OperationalMetricsSnapshot
+from app.remediation.planner import RemediationPlanner
+from app.remediation.schemas import RemediationProposal
+from app.remediation.service import RemediationService
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("OPSPILOT_RUN_POSTGRES_INTEGRATION") != "1",
@@ -2007,6 +2011,294 @@ def test_remediation_migration_lifecycle(
                 )
                 is not None
             )
+
+    finally:
+        engine.dispose()
+
+
+def test_remediation_service_persistence(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv("OPSPILOT_POSTGRES_HOST", settings.host)
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+    insufficient_id = uuid4()
+    observed_at = datetime.now(UTC)
+
+    context = {
+        "incident_id": str(incident_id),
+        "service_name": "demo-api",
+        "incident_kind": "elevated_error_rate",
+        "severity": "critical",
+        "title": "Remediation service integration incident",
+        "first_observed_at": observed_at.isoformat(),
+        "last_observed_at": observed_at.isoformat(),
+    }
+
+    report = {
+        "status": "completed",
+        "summary": "Elevated HTTP error rate observed",
+        "hypotheses": [
+            {
+                "statement": "Application requests are failing",
+                "confidence": "high",
+                "evidence_ids": ["E1"],
+            }
+        ],
+        "recommended_actions": [
+            "Inspect current operational metrics",
+        ],
+        "limitations": [
+            "Root cause remains unconfirmed",
+        ],
+    }
+
+    evidence = [
+        {
+            "evidence_id": "E1",
+            "source": "prometheus",
+            "observed_at": observed_at.isoformat(),
+            "summary": "error_rate_percent=100%",
+        }
+    ]
+
+    def make_proposal(*actions):
+        return RemediationProposal(
+            summary="Investigate the observed service failure",
+            actions=[
+                {
+                    "action": action,
+                    "target_service": "demo-api",
+                    "reason": "Investigate current service conditions",
+                    "evidence_ids": ["E1"],
+                }
+                for action in actions
+            ],
+            limitations=[
+                "Historical evidence requires current verification",
+            ],
+        )
+
+    diagnostic = make_proposal(
+        "inspect_service_metrics",
+    )
+
+    recovery = make_proposal(
+        "check_service_health",
+        "inspect_service_metrics",
+        "reset_demo_fault",
+    )
+
+    abstention = RemediationProposal(
+        summary="No suitable operational action",
+        actions=[],
+        limitations=["Insufficient actionable evidence"],
+    )
+
+    invalid = make_proposal(
+        "inspect_service_metrics",
+    )
+
+    invalid.actions[0].evidence_ids = ["E999"]
+
+    model = Mock()
+
+    invoke = model.with_structured_output.return_value.invoke
+
+    invoke.side_effect = [
+        diagnostic,
+        recovery,
+        abstention,
+        invalid,
+        APIError(
+            "Sensitive provider failure details",
+            request=httpx.Request(
+                "POST",
+                "https://api.groq.com",
+            ),
+            body=None,
+        ),
+    ]
+
+    planner = RemediationPlanner(model=model)
+
+    service = RemediationService(
+        planner=planner,
+        session_factory=factory,
+        model_name="openai/gpt-oss-120b",
+    )
+
+    try:
+        with factory() as session:
+            session.add(
+                Incident(
+                    id=incident_id,
+                    title=context["title"],
+                    description="Elevated HTTP error rate",
+                    service_name="demo-api",
+                    severity="critical",
+                    status="resolved",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                )
+            )
+
+            session.flush()
+
+            session.add_all(
+                [
+                    Investigation(
+                        id=investigation_id,
+                        incident_id=incident_id,
+                        model_name="openai/gpt-oss-20b",
+                        incident_context=context,
+                        status="completed",
+                        report=report,
+                        evidence=evidence,
+                        tool_calls_used=1,
+                    ),
+                    Investigation(
+                        id=insufficient_id,
+                        incident_id=incident_id,
+                        model_name="openai/gpt-oss-20b",
+                        incident_context=context,
+                        status="insufficient_evidence",
+                        report={
+                            "status": "insufficient_evidence",
+                            "summary": "Evidence unavailable",
+                            "hypotheses": [],
+                            "recommended_actions": [],
+                            "limitations": ["No reliable evidence available"],
+                        },
+                        evidence=[],
+                        tool_calls_used=1,
+                    ),
+                ]
+            )
+
+            session.commit()
+
+        diagnostic_id = service.run(investigation_id)
+        recovery_id = service.run(investigation_id)
+        abstention_id = service.run(investigation_id)
+        invalid_id = service.run(investigation_id)
+        provider_failure_id = service.run(investigation_id)
+        insufficient_failure_id = service.run(insufficient_id)
+
+        attempt_ids = {
+            diagnostic_id,
+            recovery_id,
+            abstention_id,
+            invalid_id,
+            provider_failure_id,
+            insufficient_failure_id,
+        }
+
+        assert len(attempt_ids) == 6
+        assert invoke.call_count == 5
+
+        with factory() as session:
+            attempts = session.scalars(
+                select(RemediationAttempt).where(
+                    RemediationAttempt.investigation_id.in_(
+                        [investigation_id, insufficient_id]
+                    )
+                )
+            ).all()
+
+            assert len(attempts) == 6
+            assert {attempt.id for attempt in attempts} == attempt_ids
+
+            stored = {attempt.id: attempt for attempt in attempts}
+
+            for attempt in attempts:
+                assert attempt.model_name == "openai/gpt-oss-120b"
+                assert attempt.created_at.utcoffset() is not None
+
+            diagnostic_attempt = stored[diagnostic_id]
+
+            assert diagnostic_attempt.status == "planned"
+            assert diagnostic_attempt.investigation_id == investigation_id
+            assert diagnostic_attempt.plan == diagnostic.model_dump(mode="json")
+            assert diagnostic_attempt.risk_level == "low"
+            assert diagnostic_attempt.changes_state is False
+            assert diagnostic_attempt.requires_approval is False
+            assert diagnostic_attempt.abstention is None
+            assert diagnostic_attempt.error_code is None
+
+            recovery_attempt = stored[recovery_id]
+
+            assert recovery_attempt.status == "planned"
+            assert recovery_attempt.plan == recovery.model_dump(mode="json")
+            assert recovery_attempt.risk_level == "medium"
+            assert recovery_attempt.changes_state is True
+            assert recovery_attempt.requires_approval is True
+
+            abstained_attempt = stored[abstention_id]
+
+            assert abstained_attempt.status == "abstained"
+            assert abstained_attempt.abstention == {
+                "summary": abstention.summary,
+                "limitations": abstention.limitations,
+            }
+            assert abstained_attempt.plan is None
+            assert abstained_attempt.risk_level is None
+            assert abstained_attempt.changes_state is None
+            assert abstained_attempt.requires_approval is None
+            assert abstained_attempt.error_code is None
+
+            expected_failures = {
+                invalid_id: "invalid_plan",
+                provider_failure_id: "provider_error",
+                insufficient_failure_id: "insufficient_evidence",
+            }
+
+            for attempt_id, error_code in expected_failures.items():
+                attempt = stored[attempt_id]
+
+                assert attempt.status == "failed"
+                assert attempt.error_code == error_code
+                assert attempt.plan is None
+                assert attempt.abstention is None
+                assert attempt.risk_level is None
+                assert attempt.changes_state is None
+                assert attempt.requires_approval is None
+
+            assert stored[insufficient_failure_id].investigation_id == insufficient_id
+
+            original = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert original.status == "completed"
+            assert original.report == report
+            assert original.evidence == evidence
 
     finally:
         engine.dispose()
