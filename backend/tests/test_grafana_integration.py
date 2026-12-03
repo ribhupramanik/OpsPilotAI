@@ -100,7 +100,7 @@ def test_grafana_operational_dashboard():
             capture_output=True,
         )
 
-        assert "0003_create_investigations (head)" in revision.stdout
+        assert "0004_create_remediation_attempts (head)" in revision.stdout
 
         print("PASS: Database migrations applied")
 

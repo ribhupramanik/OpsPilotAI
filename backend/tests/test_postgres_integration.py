@@ -14,7 +14,9 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, pool, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import inspect as inspect_database
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.agents.graph import (
     InvestigationAgent,
@@ -45,6 +47,7 @@ from app.incidents.repository import IncidentRepository
 from app.main import create_app
 from app.models import Incident
 from app.models.investigation import Investigation
+from app.models.remediation import RemediationAttempt
 from app.observability.metrics import OperationalMetricsSnapshot
 
 pytestmark = pytest.mark.skipif(
@@ -1265,7 +1268,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0003_create_investigations"
+                == "0004_create_remediation_attempts"
             )
 
         factory = create_session_factory(app_engine)
@@ -1513,7 +1516,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0003_create_investigations"
+                == "0004_create_remediation_attempts"
             )
 
     finally:
@@ -1616,7 +1619,7 @@ try:
                 "SELECT version_num "
                 "FROM opspilot_migrations.alembic_version"
             )
-         ).scalar_one() == "0003_create_investigations"
+         ).scalar_one() == "0004_create_remediation_attempts"
 finally:
     engine.dispose()
 
@@ -1641,3 +1644,369 @@ print("PASS: Containerized migration identity and credentials")
 
     finally:
         app_engine.dispose()
+
+
+def test_remediation_migration_lifecycle(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv("OPSPILOT_POSTGRES_HOST", settings.host)
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+    observed_at = datetime.now(UTC)
+
+    context = {
+        "incident_id": str(incident_id),
+        "service_name": "demo-api",
+        "incident_kind": "elevated_error_rate",
+        "severity": "critical",
+        "title": "Remediation integration incident",
+        "first_observed_at": observed_at.isoformat(),
+        "last_observed_at": observed_at.isoformat(),
+    }
+
+    report = {
+        "status": "completed",
+        "summary": "Elevated HTTP error rate observed",
+        "hypotheses": [
+            {
+                "statement": "Application requests are failing",
+                "confidence": "high",
+                "evidence_ids": ["E1"],
+            }
+        ],
+        "recommended_actions": ["Inspect operational metrics"],
+        "limitations": ["Root cause remains unconfirmed"],
+    }
+
+    evidence = [
+        {
+            "evidence_id": "E1",
+            "source": "prometheus",
+            "observed_at": observed_at.isoformat(),
+            "summary": "error_rate_percent=100%",
+        }
+    ]
+
+    def make_action(action):
+        return {
+            "action": action,
+            "target_service": "demo-api",
+            "reason": "Investigate the observed failure",
+            "evidence_ids": ["E1"],
+        }
+
+    diagnostic_plan = {
+        "summary": "Inspect current operational metrics",
+        "actions": [
+            make_action("inspect_service_metrics"),
+        ],
+        "limitations": ["Historical evidence requires current verification"],
+    }
+
+    recovery_plan = {
+        "summary": "Inspect and conditionally recover the sandbox",
+        "actions": [
+            make_action("check_service_health"),
+            make_action("inspect_service_metrics"),
+            make_action("reset_demo_fault"),
+        ],
+        "limitations": ["Recovery requires execution-time verification"],
+    }
+
+    abstention = {
+        "summary": "No appropriate action identified",
+        "limitations": ["Insufficient actionable evidence"],
+    }
+
+    planned_values = {
+        "investigation_id": investigation_id,
+        "model_name": "openai/gpt-oss-20b",
+        "status": "planned",
+        "plan": diagnostic_plan,
+        "risk_level": "low",
+        "changes_state": False,
+        "requires_approval": False,
+    }
+
+    try:
+        assert inspect_database(engine).has_table(
+            "remediation_attempts",
+            schema="opspilot",
+        )
+
+        with factory() as session:
+            session.add(
+                Incident(
+                    id=incident_id,
+                    title="Remediation integration incident",
+                    description="Elevated HTTP error rate",
+                    service_name="demo-api",
+                    severity="critical",
+                    status="open",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                Investigation(
+                    id=investigation_id,
+                    incident_id=incident_id,
+                    model_name="openai/gpt-oss-20b",
+                    incident_context=context,
+                    status="completed",
+                    report=report,
+                    evidence=evidence,
+                    tool_calls_used=1,
+                )
+            )
+
+            session.commit()
+
+        with factory() as session:
+            planned = RemediationAttempt(**planned_values)
+
+            recovery = RemediationAttempt(
+                **{
+                    **planned_values,
+                    "plan": recovery_plan,
+                    "risk_level": "medium",
+                    "changes_state": True,
+                    "requires_approval": True,
+                }
+            )
+
+            abstained = RemediationAttempt(
+                investigation_id=investigation_id,
+                model_name="openai/gpt-oss-20b",
+                status="abstained",
+                abstention=abstention,
+            )
+
+            failed = RemediationAttempt(
+                investigation_id=investigation_id,
+                model_name="openai/gpt-oss-20b",
+                status="failed",
+                error_code="provider_error",
+            )
+
+            session.add_all([planned, recovery, abstained, failed])
+
+            session.commit()
+
+            planned_id = planned.id
+            recovery_id = recovery.id
+            abstained_id = abstained.id
+            failed_id = failed.id
+
+        with factory() as session:
+            planned = session.get(RemediationAttempt, planned_id)
+
+            recovery = session.get(RemediationAttempt, recovery_id)
+
+            abstained = session.get(RemediationAttempt, abstained_id)
+
+            failed = session.get(RemediationAttempt, failed_id)
+
+            assert planned.plan == diagnostic_plan
+            assert planned.risk_level == "low"
+            assert planned.changes_state is False
+            assert planned.requires_approval is False
+            assert planned.abstention is None
+            assert planned.error_code is None
+            assert planned.created_at.utcoffset() is not None
+
+            assert recovery.plan == recovery_plan
+            assert recovery.risk_level == "medium"
+            assert recovery.changes_state is True
+            assert recovery.requires_approval is True
+
+            assert abstained.status == "abstained"
+            assert abstained.abstention == abstention
+            assert abstained.plan is None
+            assert abstained.risk_level is None
+            assert abstained.changes_state is None
+            assert abstained.requires_approval is None
+            assert abstained.error_code is None
+
+            assert failed.status == "failed"
+            assert failed.error_code == "provider_error"
+            assert failed.plan is None
+            assert failed.abstention is None
+            assert failed.risk_level is None
+
+        invalid_cases = [
+            (
+                {"status": "unknown"},
+                {
+                    "ck_remediation_attempts_valid_status",
+                    "ck_remediation_attempts_valid_outcome",
+                },
+            ),
+            (
+                {"plan": None},
+                {"ck_remediation_attempts_valid_outcome"},
+            ),
+            (
+                {"abstention": abstention},
+                {"ck_remediation_attempts_valid_outcome"},
+            ),
+            (
+                {"error_code": "provider_error"},
+                {"ck_remediation_attempts_valid_outcome"},
+            ),
+            (
+                {"requires_approval": None},
+                {"ck_remediation_attempts_valid_outcome"},
+            ),
+            (
+                {"risk_level": "unknown"},
+                {"ck_remediation_attempts_valid_risk_level"},
+            ),
+            (
+                {"changes_state": True},
+                {"ck_remediation_attempts_state_change_requires_approval"},
+            ),
+            (
+                {"plan": []},
+                {"ck_remediation_attempts_valid_json_structure"},
+            ),
+            (
+                {"plan": JSONB.NULL},
+                {"ck_remediation_attempts_valid_json_structure"},
+            ),
+            (
+                {"status": "abstained"},
+                {"ck_remediation_attempts_valid_outcome"},
+            ),
+            (
+                {"status": "failed"},
+                {"ck_remediation_attempts_valid_outcome"},
+            ),
+        ]
+
+        for overrides, expected_constraints in invalid_cases:
+            with pytest.raises(IntegrityError) as error:
+                with factory() as session:
+                    session.add(
+                        RemediationAttempt(
+                            **{
+                                **planned_values,
+                                **overrides,
+                            }
+                        )
+                    )
+
+                    session.commit()
+
+            assert error.value.orig.sqlstate == "23514"
+
+            assert error.value.orig.diag.constraint_name in expected_constraints
+
+        with pytest.raises(IntegrityError) as error:
+            with factory() as session:
+                session.add(
+                    RemediationAttempt(
+                        **{
+                            **planned_values,
+                            "investigation_id": uuid4(),
+                        }
+                    )
+                )
+
+                session.commit()
+
+        assert error.value.orig.sqlstate == "23503"
+
+        with pytest.raises(IntegrityError) as error:
+            with factory() as session:
+                investigation = session.get(
+                    Investigation,
+                    investigation_id,
+                )
+
+                session.delete(investigation)
+                session.commit()
+
+        assert error.value.orig.sqlstate == "23503"
+
+        command.downgrade(
+            config,
+            "0003_create_investigations",
+        )
+
+        inspector = inspect_database(engine)
+
+        assert not inspector.has_table(
+            "remediation_attempts",
+            schema="opspilot",
+        )
+
+        assert inspector.has_table(
+            "investigations",
+            schema="opspilot",
+        )
+
+        with factory() as session:
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert investigation is not None
+            assert investigation.report == report
+            assert investigation.evidence == evidence
+
+        command.upgrade(config, "head")
+
+        assert inspect_database(engine).has_table(
+            "remediation_attempts",
+            schema="opspilot",
+        )
+
+        with factory() as session:
+            assert (
+                session.get(
+                    RemediationAttempt,
+                    planned_id,
+                )
+                is None
+            )
+
+            assert (
+                session.get(
+                    Investigation,
+                    investigation_id,
+                )
+                is not None
+            )
+
+    finally:
+        engine.dispose()
