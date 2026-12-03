@@ -8,6 +8,8 @@ import pytest
 from groq import APIError
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage, SystemMessage
+from langsmith.utils import tracing_is_enabled
+from pydantic import ValidationError
 
 from app.agents.schemas import (
     EvidenceRecord,
@@ -267,3 +269,221 @@ def test_planner_does_not_hide_programming_errors():
         match="Unexpected programming error",
     ):
         propose(planner)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["context", "report", "evidence"],
+)
+def test_planner_rejects_mutated_investigation_inputs(field):
+    context = make_context()
+    report = make_report()
+    evidence = make_evidence()
+
+    if field == "context":
+        context.severity = "invalid"
+
+    elif field == "report":
+        report.hypotheses.clear()
+
+    else:
+        evidence[0].evidence_id = "invalid"
+
+    model = make_model()
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as error:
+        planner.propose(
+            context=context,
+            report=report,
+            evidence=evidence,
+        )
+
+    assert error.value.code == "invalid_input"
+
+    model.with_structured_output.return_value.invoke.assert_not_called()
+
+
+def test_planner_rejects_duplicate_investigation_evidence():
+    evidence = make_evidence()
+
+    evidence.append(evidence[0].model_copy())
+
+    model = make_model()
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as error:
+        propose(planner, evidence=evidence)
+
+    assert error.value.code == "invalid_input"
+
+    model.with_structured_output.return_value.invoke.assert_not_called()
+
+
+def test_planner_rejects_unknown_investigation_evidence_reference():
+    report = make_report()
+
+    report.hypotheses[0].evidence_ids = ["E999"]
+
+    model = make_model()
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as error:
+        propose(planner, report=report)
+
+    assert error.value.code == "invalid_input"
+
+    model.with_structured_output.return_value.invoke.assert_not_called()
+
+
+def test_planner_rejects_fabricated_action_evidence():
+    plan = make_plan()
+
+    plan.actions[0].evidence_ids = ["E999"]
+
+    model = make_model()
+    model.with_structured_output.return_value.invoke.return_value = plan
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as error:
+        propose(planner)
+
+    assert error.value.code == "invalid_plan"
+
+
+def test_planner_rejects_mutated_model_output():
+    plan = make_plan()
+
+    plan.actions[0].action = "execute_shell_command"
+
+    model = make_model()
+    model.with_structured_output.return_value.invoke.return_value = plan
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as error:
+        propose(planner)
+
+    assert error.value.code == "invalid_plan"
+
+
+def test_planner_rejects_policy_violating_plan():
+    plan = RemediationPlan(
+        summary="Reset the sandbox service",
+        actions=[
+            {
+                "action": "reset_demo_fault",
+                "target_service": "demo-api",
+                "reason": "Attempt to restore normal operation",
+                "evidence_ids": ["E1"],
+            }
+        ],
+        limitations=["Root cause remains uncertain"],
+    )
+
+    model = make_model()
+    model.with_structured_output.return_value.invoke.return_value = plan
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as error:
+        propose(planner)
+
+    assert error.value.code == "policy_rejected"
+
+
+def test_planner_accepts_policy_compliant_reset_proposal():
+    actions = [
+        "check_service_health",
+        "inspect_service_metrics",
+        "reset_demo_fault",
+    ]
+
+    plan = RemediationPlan(
+        summary="Inspect the service before conditional recovery",
+        actions=[
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Investigate and recover the sandbox service",
+                "evidence_ids": ["E1"],
+            }
+            for action in actions
+        ],
+        limitations=["Current failure conditions must be verified"],
+    )
+
+    model = make_model()
+    model.with_structured_output.return_value.invoke.return_value = plan
+
+    planner = RemediationPlanner(model=model)
+
+    result = propose(planner)
+
+    assert [action.action for action in result.actions] == actions
+
+
+def test_planner_sanitizes_pydantic_output_validation_failure():
+    model = make_model()
+
+    with pytest.raises(ValidationError) as validation_error:
+        RemediationPlan.model_validate({})
+
+    model.with_structured_output.return_value.invoke.side_effect = (
+        validation_error.value
+    )
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as error:
+        propose(planner)
+
+    assert error.value.code == "invalid_plan"
+
+
+def test_planner_disables_tracing_during_inference(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
+
+    model = make_model()
+
+    def invoke(messages):
+        assert tracing_is_enabled() is False
+
+        return make_plan()
+
+    model.with_structured_output.return_value.invoke.side_effect = invoke
+
+    planner = RemediationPlanner(model=model)
+
+    result = propose(planner)
+
+    assert isinstance(result, RemediationPlan)
+
+
+def test_planner_supplies_trusted_action_catalogue():
+    model = make_model()
+    planner = RemediationPlanner(model=model)
+
+    propose(planner)
+
+    messages = model.with_structured_output.return_value.invoke.call_args.args[0]
+
+    payload = json.loads(messages[1].content)
+
+    catalogue = {
+        definition["action"]: definition for definition in payload["action_catalogue"]
+    }
+
+    assert set(catalogue) == {
+        "check_service_health",
+        "inspect_service_metrics",
+        "inspect_service_logs",
+        "reset_demo_fault",
+    }
+
+    assert catalogue["reset_demo_fault"]["changes_state"] is True
+    assert catalogue["reset_demo_fault"]["requires_approval"] is True
+
+    assert catalogue["reset_demo_fault"]["allowed_targets"] == ["demo-api"]

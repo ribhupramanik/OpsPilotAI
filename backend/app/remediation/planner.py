@@ -13,8 +13,13 @@ from app.agents.schemas import (
     EvidenceRecord,
     IncidentContext,
     InvestigationReport,
+    validate_report_evidence,
 )
 from app.remediation.catalogue import ACTION_CATALOGUE
+from app.remediation.policy import (
+    RemediationPolicyEngine,
+    RemediationPolicyError,
+)
 from app.remediation.schemas import RemediationPlan
 
 PlanningErrorCode = Literal[
@@ -22,6 +27,8 @@ PlanningErrorCode = Literal[
     "unsupported_service",
     "provider_error",
     "invalid_plan",
+    "invalid_input",
+    "policy_rejected",
 ]
 
 PLANNING_PROMPT = (
@@ -72,6 +79,8 @@ class RemediationPlanner:
             method="function_calling",
         )
 
+        self._policy_engine = RemediationPolicyEngine()
+
     def propose(
         self,
         *,
@@ -79,11 +88,32 @@ class RemediationPlanner:
         report: InvestigationReport,
         evidence: Sequence[EvidenceRecord],
     ) -> RemediationPlan:
+        try:
+            context = IncidentContext.model_validate(context.model_dump(warnings=False))
+
+            report = InvestigationReport.model_validate(
+                report.model_dump(warnings=False)
+            )
+
+            evidence = [
+                EvidenceRecord.model_validate(record.model_dump(warnings=False))
+                for record in evidence
+            ]
+
+        except ValidationError:
+            raise RemediationPlanningError(code="invalid_input") from None
+
         if context.service_name != "demo-api":
             raise RemediationPlanningError(code="unsupported_service")
 
         if report.status != "completed" or not evidence:
             raise RemediationPlanningError(code="insufficient_evidence")
+
+        try:
+            validate_report_evidence(report, evidence)
+
+        except ValueError:
+            raise RemediationPlanningError(code="invalid_input") from None
 
         payload = {
             "incident_context": context.model_dump(
@@ -122,4 +152,24 @@ class RemediationPlanner:
         if not isinstance(result, RemediationPlan):
             raise RemediationPlanningError(code="invalid_plan")
 
-        return result
+        try:
+            validated_plan = RemediationPlan.model_validate(
+                result.model_dump(warnings=False)
+            )
+
+        except ValidationError:
+            raise RemediationPlanningError(code="invalid_plan") from None
+
+        known_evidence_ids = {record.evidence_id for record in evidence}
+
+        for action in validated_plan.actions:
+            if not set(action.evidence_ids).issubset(known_evidence_ids):
+                raise RemediationPlanningError(code="invalid_plan")
+
+        try:
+            self._policy_engine.evaluate(validated_plan)
+
+        except RemediationPolicyError:
+            raise RemediationPlanningError(code="policy_rejected") from None
+
+        return validated_plan
