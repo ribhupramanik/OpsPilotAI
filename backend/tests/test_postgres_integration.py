@@ -7,8 +7,9 @@ from datetime import UTC, datetime
 from queue import Queue
 from threading import Barrier, Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -34,6 +35,7 @@ from app.agents.schemas import (
 )
 from app.agents.service import InvestigationService
 from app.agents.state import initialize_investigation
+from app.api.routes import remediation
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.database import (
     create_database_engine,
@@ -44,6 +46,10 @@ from app.core.database_config import DatabaseSettings
 from app.core.migration_config import (
     MigrationDatabaseSettings,
     build_migration_database_url,
+)
+from app.core.operator_config import (
+    OperatorSettings,
+    get_operator_settings,
 )
 from app.incidents.detector import IncidentDetector
 from app.incidents.repository import IncidentRepository
@@ -3406,6 +3412,465 @@ def test_remediation_approval_rejects_stale_database_review(
                 request=fresh_request,
                 reviewer_id="operator-integration",
             )
+
+    finally:
+        engine.dispose()
+
+
+def test_authenticated_remediation_approval_api_workflow(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    database_settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        database_settings.host,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(database_settings.port),
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        database_settings.database,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(database_settings)
+
+    factory = create_session_factory(engine)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+
+    observed_at = datetime.now(UTC)
+
+    token = "a" * 43
+    reviewer_id = "integration-test-operator"
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+    }
+
+    context = {
+        "incident_id": str(incident_id),
+        "service_name": "demo-api",
+        "incident_kind": "elevated_error_rate",
+        "severity": "critical",
+        "title": "Elevated HTTP error rate",
+        "first_observed_at": observed_at.isoformat(),
+        "last_observed_at": observed_at.isoformat(),
+    }
+
+    report = {
+        "status": "completed",
+        "summary": "Elevated HTTP error rate observed",
+        "hypotheses": [
+            {
+                "statement": "Application requests are failing",
+                "confidence": "high",
+                "evidence_ids": ["E1"],
+            }
+        ],
+        "recommended_actions": [
+            "Inspect current operational metrics",
+        ],
+        "limitations": [
+            "Root cause remains unconfirmed",
+        ],
+    }
+
+    evidence = [
+        {
+            "evidence_id": "E1",
+            "source": "prometheus",
+            "observed_at": observed_at.isoformat(),
+            "summary": "error_rate_percent=100%",
+        }
+    ]
+
+    proposal = RemediationProposal.model_validate(
+        {
+            "summary": "Inspect and conditionally recover the sandbox",
+            "actions": [
+                {
+                    "action": action,
+                    "target_service": "demo-api",
+                    "reason": "Investigate the observed failure",
+                    "evidence_ids": ["E1"],
+                }
+                for action in (
+                    "check_service_health",
+                    "inspect_service_metrics",
+                    "reset_demo_fault",
+                )
+            ],
+            "limitations": [
+                "Current conditions require verification",
+            ],
+        }
+    )
+
+    model = Mock()
+
+    structured_model = model.with_structured_output.return_value
+
+    structured_model.invoke.return_value = proposal
+
+    llm_factory = Mock(return_value=model)
+
+    monkeypatch.setattr(
+        remediation,
+        "LLMSettings",
+        lambda: SimpleNamespace(
+            model="openai/gpt-oss-20b",
+        ),
+    )
+
+    monkeypatch.setattr(
+        remediation,
+        "create_llm",
+        llm_factory,
+    )
+
+    try:
+        with session_scope(factory) as session:
+            session.add(
+                Incident(
+                    id=incident_id,
+                    title=context["title"],
+                    description="Synthetic integration test incident",
+                    service_name="demo-api",
+                    severity="critical",
+                    status="resolved",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                Investigation(
+                    id=investigation_id,
+                    incident_id=incident_id,
+                    model_name="openai/gpt-oss-20b",
+                    status="completed",
+                    incident_context=context,
+                    report=report,
+                    evidence=evidence,
+                    tool_calls_used=1,
+                    error_code=None,
+                    error_stage=None,
+                )
+            )
+
+            session.commit()
+
+        application = create_app(
+            settings=Settings(
+                environment="testing",
+                database_enabled=True,
+                redis_enabled=False,
+            ),
+            database_settings=database_settings,
+        )
+
+        application.dependency_overrides[get_operator_settings] = lambda: (
+            OperatorSettings(
+                token=token,
+                reviewer_id=reviewer_id,
+                _env_file=None,
+            )
+        )
+
+        creation_path = f"/investigations/{investigation_id}/remediation-attempts"
+
+        with TestClient(application) as client:
+            response = client.post(creation_path)
+
+            assert response.status_code == 401
+
+            llm_factory.assert_not_called()
+            structured_model.invoke.assert_not_called()
+
+            response = client.get(
+                f"/incidents/{incident_id}",
+                headers=headers,
+            )
+
+            assert response.status_code == 200
+            assert response.json()["id"] == str(incident_id)
+
+            response = client.get(
+                "/incidents",
+                headers=headers,
+                params={
+                    "status": "resolved",
+                    "limit": 100,
+                },
+            )
+
+            assert response.status_code == 200
+
+            assert str(incident_id) in {item["id"] for item in response.json()["items"]}
+
+            response = client.get(
+                f"/investigations/{investigation_id}",
+                headers=headers,
+            )
+
+            assert response.status_code == 200
+            assert response.json()["report"] == report
+            assert response.json()["evidence"] == evidence
+
+            response = client.post(
+                creation_path,
+                headers=headers,
+            )
+
+            assert response.status_code == 201
+
+            first_attempt_id = UUID(response.json()["attempt_id"])
+
+            first_attempt_path = f"/remediation-attempts/{first_attempt_id}"
+
+            assert response.headers["location"] == first_attempt_path
+
+            response = client.get(
+                first_attempt_path,
+                headers=headers,
+            )
+
+            assert response.status_code == 200
+
+            attempt_data = response.json()
+
+            assert attempt_data["status"] == "planned"
+            assert attempt_data["risk_level"] == "medium"
+            assert attempt_data["changes_state"] is True
+            assert attempt_data["requires_approval"] is True
+
+            response = client.get(
+                f"{first_attempt_path}/review",
+                headers=headers,
+            )
+
+            assert response.status_code == 200
+
+            first_review = response.json()
+
+            assert first_review["attempt"] == attempt_data
+            assert first_review["investigation"]["report"] == report
+            assert first_review["investigation"]["evidence"] == evidence
+
+            assert first_review["approval"] is None
+
+            assert first_review["approval_matches_current_review"] is None
+
+            assert response.headers["cache-control"] == "no-store"
+
+            first_payload = {
+                "decision": "approved",
+                "reason": "Approved for synthetic sandbox testing",
+                "review_fingerprint": first_review["review_fingerprint"],
+            }
+
+            response = client.post(
+                f"{first_attempt_path}/approval",
+                headers=headers,
+                json=first_payload,
+            )
+
+            assert response.status_code == 201
+
+            first_approval_id = UUID(response.json()["approval_id"])
+
+            response = client.get(
+                f"{first_attempt_path}/review",
+                headers=headers,
+            )
+
+            assert response.status_code == 200
+
+            approved_review = response.json()
+
+            assert approved_review["approval"]["id"] == str(first_approval_id)
+
+            assert approved_review["approval"]["decision"] == "approved"
+
+            assert approved_review["approval"]["reviewer_id"] == reviewer_id
+
+            assert approved_review["approval_matches_current_review"] is True
+
+            response = client.post(
+                f"{first_attempt_path}/approval",
+                headers=headers,
+                json={
+                    **first_payload,
+                    "decision": "rejected",
+                },
+            )
+
+            assert response.status_code == 409
+
+            assert response.json() == {
+                "detail": "Remediation approval conflict",
+            }
+
+            response = client.post(
+                creation_path,
+                headers=headers,
+            )
+
+            assert response.status_code == 201
+
+            second_attempt_id = UUID(response.json()["attempt_id"])
+
+            assert second_attempt_id != first_attempt_id
+
+            second_attempt_path = f"/remediation-attempts/{second_attempt_id}"
+
+            response = client.get(
+                f"{second_attempt_path}/review",
+                headers=headers,
+            )
+
+            assert response.status_code == 200
+
+            old_fingerprint = response.json()["review_fingerprint"]
+
+            with session_scope(factory) as session:
+                attempt = session.get(
+                    RemediationAttempt,
+                    second_attempt_id,
+                )
+
+                assert attempt is not None
+
+                attempt.plan = {
+                    **attempt.plan,
+                    "summary": "Updated synthetic recovery proposal",
+                }
+
+                session.commit()
+
+            response = client.post(
+                f"{second_attempt_path}/approval",
+                headers=headers,
+                json={
+                    "decision": "approved",
+                    "reason": "Approval of outdated review",
+                    "review_fingerprint": old_fingerprint,
+                },
+            )
+
+            assert response.status_code == 409
+
+            assert response.json() == {
+                "detail": "Remediation approval conflict",
+            }
+
+            response = client.get(
+                f"{second_attempt_path}/review",
+                headers=headers,
+            )
+
+            assert response.status_code == 200
+
+            fresh_review = response.json()
+
+            assert fresh_review["review_fingerprint"] != old_fingerprint
+
+            assert fresh_review["approval"] is None
+
+            response = client.post(
+                f"{second_attempt_path}/approval",
+                headers=headers,
+                json={
+                    "decision": "rejected",
+                    "reason": "Updated proposal requires further investigation",
+                    "review_fingerprint": fresh_review["review_fingerprint"],
+                },
+            )
+
+            assert response.status_code == 201
+
+            second_approval_id = UUID(response.json()["approval_id"])
+
+            response = client.get(
+                f"{second_attempt_path}/review",
+                headers=headers,
+            )
+
+            assert response.status_code == 200
+
+            rejected_review = response.json()
+
+            assert rejected_review["approval"]["decision"] == "rejected"
+
+            assert rejected_review["approval_matches_current_review"] is True
+
+        assert llm_factory.call_count == 2
+        assert structured_model.invoke.call_count == 2
+
+        with session_scope(factory) as session:
+            decisions = session.scalars(
+                select(RemediationApproval).where(
+                    RemediationApproval.remediation_attempt_id.in_(
+                        [
+                            first_attempt_id,
+                            second_attempt_id,
+                        ]
+                    )
+                )
+            ).all()
+
+            assert len(decisions) == 2
+
+            decisions_by_id = {decision.id: decision for decision in decisions}
+
+            assert decisions_by_id[first_approval_id].decision == "approved"
+
+            assert decisions_by_id[second_approval_id].decision == "rejected"
+
+            assert all(decision.reviewer_id == reviewer_id for decision in decisions)
+
+            for attempt_id in (
+                first_attempt_id,
+                second_attempt_id,
+            ):
+                attempt = session.get(
+                    RemediationAttempt,
+                    attempt_id,
+                )
+
+                assert attempt is not None
+                assert attempt.status == "planned"
+                assert attempt.requires_approval is True
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert investigation is not None
+            assert investigation.report == report
+            assert investigation.evidence == evidence
+            assert investigation.incident_context == context
 
     finally:
         engine.dispose()
