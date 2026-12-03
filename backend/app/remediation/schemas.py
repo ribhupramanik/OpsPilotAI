@@ -2,7 +2,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.agents.schemas import DetailedText, EvidenceIdentifier
+from app.agents.schemas import DetailedText, EvidenceIdentifier, ShortText
 
 RemediationActionType = Literal[
     "check_service_health",
@@ -32,5 +32,31 @@ class RemediationAction(BaseModel):
     def validate_evidence_ids(self) -> Self:
         if len(self.evidence_ids) != len(set(self.evidence_ids)):
             raise ValueError("Duplicate evidence identifiers")
+
+        return self
+
+
+class RemediationPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: DetailedText
+
+    actions: list[RemediationAction] = Field(
+        min_length=1,
+        max_length=4,
+    )
+
+    limitations: list[ShortText] = Field(
+        max_length=10,
+    )
+
+    @model_validator(mode="after")
+    def validate_unique_actions(self) -> Self:
+        action_keys = {
+            (action.action, action.target_service) for action in self.actions
+        }
+
+        if len(action_keys) != len(self.actions):
+            raise ValueError("Duplicate remediation actions")
 
         return self

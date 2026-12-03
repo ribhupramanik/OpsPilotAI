@@ -130,9 +130,7 @@ def make_plan(**overrides):
 def test_remediation_plan_accepts_valid_plan():
     result = make_plan()
 
-    assert result.summary == (
-        "Investigate the service and propose recovery actions"
-    )
+    assert result.summary == ("Investigate the service and propose recovery actions")
     assert len(result.actions) == 1
     assert isinstance(result.actions[0], RemediationAction)
     assert len(result.limitations) == 1
