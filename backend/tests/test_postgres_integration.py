@@ -49,6 +49,7 @@ from app.main import create_app
 from app.models import Incident
 from app.models.investigation import Investigation
 from app.models.remediation import RemediationAttempt
+from app.models.remediation_approval import RemediationApproval
 from app.observability.metrics import OperationalMetricsSnapshot
 from app.remediation.planner import RemediationPlanner
 from app.remediation.schemas import RemediationProposal
@@ -1272,7 +1273,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0004_create_remediation_attempts"
+                == "0005_remediation_approvals"
             )
 
         factory = create_session_factory(app_engine)
@@ -1520,7 +1521,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0004_create_remediation_attempts"
+                == "0005_remediation_approvals"
             )
 
     finally:
@@ -1623,7 +1624,7 @@ try:
                 "SELECT version_num "
                 "FROM opspilot_migrations.alembic_version"
             )
-         ).scalar_one() == "0004_create_remediation_attempts"
+         ).scalar_one() == "0005_remediation_approvals"
 finally:
     engine.dispose()
 
@@ -2299,6 +2300,433 @@ def test_remediation_service_persistence(
             assert original.status == "completed"
             assert original.report == report
             assert original.evidence == evidence
+
+    finally:
+        engine.dispose()
+
+
+def test_remediation_approval_migration_lifecycle(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv("OPSPILOT_POSTGRES_HOST", settings.host)
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+    approved_attempt_id = uuid4()
+    rejected_attempt_id = uuid4()
+    pending_attempt_id = uuid4()
+
+    approved_id = uuid4()
+    rejected_id = uuid4()
+
+    observed_at = datetime.now(UTC)
+
+    context = {
+        "incident_id": str(incident_id),
+        "service_name": "demo-api",
+        "incident_kind": "elevated_error_rate",
+        "severity": "critical",
+        "title": "Approval migration integration incident",
+        "first_observed_at": observed_at.isoformat(),
+        "last_observed_at": observed_at.isoformat(),
+    }
+
+    report = {
+        "status": "completed",
+        "summary": "Elevated HTTP error rate observed",
+        "hypotheses": [
+            {
+                "statement": "Application requests are failing",
+                "confidence": "high",
+                "evidence_ids": ["E1"],
+            }
+        ],
+        "recommended_actions": [
+            "Inspect current operational metrics",
+        ],
+        "limitations": [
+            "Root cause remains unconfirmed",
+        ],
+    }
+
+    evidence = [
+        {
+            "evidence_id": "E1",
+            "source": "prometheus",
+            "observed_at": observed_at.isoformat(),
+            "summary": "error_rate_percent=100%",
+        }
+    ]
+
+    plan = {
+        "summary": "Inspect and conditionally recover the sandbox",
+        "actions": [
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Investigate the observed failure",
+                "evidence_ids": ["E1"],
+            }
+            for action in (
+                "check_service_health",
+                "inspect_service_metrics",
+                "reset_demo_fault",
+            )
+        ],
+        "limitations": [
+            "Current service conditions require verification",
+        ],
+    }
+
+    def make_approval(**overrides):
+        values = {
+            "id": uuid4(),
+            "remediation_attempt_id": pending_attempt_id,
+            "reviewer_id": "operator-integration-test",
+            "decision": "approved",
+            "reason": "Reviewed the sandbox recovery proposal",
+            "review_fingerprint": "a" * 64,
+            "fingerprint_version": 1,
+        }
+
+        values.update(overrides)
+
+        return RemediationApproval(**values)
+
+    def assert_insert_rejected(
+        expected_sqlstate,
+        **overrides,
+    ):
+        with factory() as session:
+            with pytest.raises(DBAPIError) as caught:
+                session.add(make_approval(**overrides))
+                session.commit()
+
+            assert caught.value.orig.sqlstate == expected_sqlstate
+
+            session.rollback()
+
+    def assert_statement_rejected(
+        statement,
+        expected_sqlstates,
+        parameters=None,
+    ):
+        with factory() as session:
+            with pytest.raises(DBAPIError) as caught:
+                session.execute(
+                    text(statement),
+                    parameters or {},
+                )
+
+                session.commit()
+
+            assert caught.value.orig.sqlstate in expected_sqlstates
+
+            session.rollback()
+
+    try:
+        with factory() as session:
+            session.add(
+                Incident(
+                    id=incident_id,
+                    title=context["title"],
+                    description="Elevated HTTP error rate",
+                    service_name="demo-api",
+                    severity="critical",
+                    status="resolved",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                Investigation(
+                    id=investigation_id,
+                    incident_id=incident_id,
+                    model_name="openai/gpt-oss-20b",
+                    incident_context=context,
+                    status="completed",
+                    report=report,
+                    evidence=evidence,
+                    tool_calls_used=1,
+                )
+            )
+
+            session.flush()
+
+            session.add_all(
+                [
+                    RemediationAttempt(
+                        id=attempt_id,
+                        investigation_id=investigation_id,
+                        model_name="openai/gpt-oss-20b",
+                        status="planned",
+                        plan=plan,
+                        risk_level="medium",
+                        changes_state=True,
+                        requires_approval=True,
+                    )
+                    for attempt_id in (
+                        approved_attempt_id,
+                        rejected_attempt_id,
+                        pending_attempt_id,
+                    )
+                ]
+            )
+
+            session.flush()
+
+            session.add_all(
+                [
+                    make_approval(
+                        id=approved_id,
+                        remediation_attempt_id=approved_attempt_id,
+                        decision="approved",
+                    ),
+                    make_approval(
+                        id=rejected_id,
+                        remediation_attempt_id=rejected_attempt_id,
+                        decision="rejected",
+                        reason="Current evidence does not justify recovery",
+                        review_fingerprint="b" * 64,
+                    ),
+                ]
+            )
+
+            session.commit()
+
+        with factory() as session:
+            approved = session.get(
+                RemediationApproval,
+                approved_id,
+            )
+
+            rejected = session.get(
+                RemediationApproval,
+                rejected_id,
+            )
+
+            assert approved is not None
+            assert rejected is not None
+
+            assert approved.decision == "approved"
+            assert rejected.decision == "rejected"
+
+            assert approved.reviewer_id == "operator-integration-test"
+            assert approved.fingerprint_version == 1
+            assert approved.review_fingerprint == "a" * 64
+            assert rejected.review_fingerprint == "b" * 64
+
+            assert approved.decided_at.utcoffset() is not None
+            assert rejected.decided_at.utcoffset() is not None
+
+        invalid_cases = [
+            ("23514", {"decision": "pending"}),
+            ("23514", {"reviewer_id": ""}),
+            ("23514", {"reviewer_id": "   "}),
+            ("23514", {"reason": ""}),
+            ("23514", {"reason": "   "}),
+            ("23514", {"review_fingerprint": "a" * 63}),
+            ("23514", {"review_fingerprint": "g" * 64}),
+            ("23514", {"review_fingerprint": "A" * 64}),
+            ("23514", {"fingerprint_version": 0}),
+            ("23514", {"fingerprint_version": 2}),
+            ("23502", {"reviewer_id": None}),
+            ("22001", {"reviewer_id": "a" * 256}),
+            ("22001", {"reason": "a" * 501}),
+            ("22001", {"review_fingerprint": "a" * 65}),
+            ("23503", {"remediation_attempt_id": uuid4()}),
+            (
+                "23505",
+                {
+                    "remediation_attempt_id": approved_attempt_id,
+                    "decision": "rejected",
+                },
+            ),
+        ]
+
+        for expected_sqlstate, overrides in invalid_cases:
+            assert_insert_rejected(
+                expected_sqlstate,
+                **overrides,
+            )
+
+        assert_statement_rejected(
+            """
+            UPDATE opspilot.remediation_approvals
+            SET decision = 'rejected'
+            WHERE id = :approval_id
+            """,
+            {"55000"},
+            {"approval_id": approved_id},
+        )
+
+        assert_statement_rejected(
+            """
+            UPDATE opspilot.remediation_approvals
+            SET reason = 'Modified decision reason'
+            WHERE id = :approval_id
+            """,
+            {"55000"},
+            {"approval_id": approved_id},
+        )
+
+        assert_statement_rejected(
+            """
+            DELETE FROM opspilot.remediation_approvals
+            WHERE id = :approval_id
+            """,
+            {"55000"},
+            {"approval_id": approved_id},
+        )
+
+        assert_statement_rejected(
+            "TRUNCATE TABLE opspilot.remediation_approvals",
+            {"55000", "42501"},
+        )
+
+        assert_statement_rejected(
+            """
+            DELETE FROM opspilot.remediation_attempts
+            WHERE id = :attempt_id
+            """,
+            {"23503"},
+            {"attempt_id": approved_attempt_id},
+        )
+
+        with factory() as session:
+            trigger_definition = session.execute(
+                text(
+                    """
+                    SELECT pg_get_triggerdef(t.oid)
+                    FROM pg_trigger AS t
+                    WHERE t.tgrelid =
+                        'opspilot.remediation_approvals'::regclass
+                    AND t.tgname =
+                        'remediation_approvals_immutable'
+                    AND t.tgenabled = 'O'
+                    """
+                )
+            ).scalar_one()
+
+            assert "UPDATE" in trigger_definition
+            assert "DELETE" in trigger_definition
+            assert "TRUNCATE" in trigger_definition
+            assert "FOR EACH STATEMENT" in trigger_definition
+
+            approvals = session.scalars(
+                select(RemediationApproval).where(
+                    RemediationApproval.remediation_attempt_id.in_(
+                        [
+                            approved_attempt_id,
+                            rejected_attempt_id,
+                            pending_attempt_id,
+                        ]
+                    )
+                )
+            ).all()
+
+            assert len(approvals) == 2
+
+            approved = session.get(
+                RemediationApproval,
+                approved_id,
+            )
+
+            assert approved.decision == "approved"
+            assert approved.reason == ("Reviewed the sandbox recovery proposal")
+
+        command.downgrade(
+            config,
+            "0004_create_remediation_attempts",
+        )
+
+        with factory() as session:
+            assert (
+                session.execute(
+                    text(
+                        """
+                    SELECT to_regclass(
+                        'opspilot.remediation_approvals'
+                    ) IS NULL
+                    """
+                    )
+                ).scalar_one()
+                is True
+            )
+
+            assert (
+                session.execute(
+                    text(
+                        """
+                    SELECT to_regprocedure(
+                        'opspilot.prevent_approval_mutation()'
+                    ) IS NULL
+                    """
+                    )
+                ).scalar_one()
+                is True
+            )
+
+            assert (
+                session.get(
+                    Investigation,
+                    investigation_id,
+                )
+                is not None
+            )
+
+            for attempt_id in (
+                approved_attempt_id,
+                rejected_attempt_id,
+                pending_attempt_id,
+            ):
+                assert (
+                    session.get(
+                        RemediationAttempt,
+                        attempt_id,
+                    )
+                    is not None
+                )
+
+        command.upgrade(config, "head")
+
+        with factory() as session:
+            assert session.scalars(select(RemediationApproval)).all() == []
+
+            assert (
+                session.get(
+                    RemediationAttempt,
+                    approved_attempt_id,
+                )
+                is not None
+            )
 
     finally:
         engine.dispose()
