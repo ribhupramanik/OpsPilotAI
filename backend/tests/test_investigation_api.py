@@ -1,0 +1,833 @@
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, call
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.agents.service import InvestigationService
+from app.api.routes import investigations
+from app.api.routes.investigations import (
+    get_investigation_service,
+    get_investigation_session,
+)
+from app.core.config import Settings
+from app.core.operator_config import (
+    OperatorSettings,
+    get_operator_settings,
+)
+from app.main import create_app
+from app.models.investigation import Investigation
+
+TOKEN = "a" * 43
+
+HEADERS = {
+    "Authorization": f"Bearer {TOKEN}",
+}
+
+
+@pytest.fixture
+def investigation():
+    observed_at = datetime.now(UTC)
+
+    incident_id = uuid4()
+
+    return Investigation(
+        id=uuid4(),
+        incident_id=incident_id,
+        model_name="openai/gpt-oss-20b",
+        status="completed",
+        incident_context={
+            "incident_id": str(incident_id),
+            "service_name": "demo-api",
+            "incident_kind": "elevated_error_rate",
+            "severity": "critical",
+            "title": "Elevated HTTP error rate",
+            "first_observed_at": observed_at.isoformat(),
+            "last_observed_at": observed_at.isoformat(),
+        },
+        report={
+            "status": "completed",
+            "summary": "Elevated HTTP error rate observed",
+            "hypotheses": [
+                {
+                    "statement": "Application requests are failing",
+                    "confidence": "high",
+                    "evidence_ids": ["E1"],
+                }
+            ],
+            "recommended_actions": [
+                "Inspect current operational metrics",
+            ],
+            "limitations": [
+                "Root cause remains unconfirmed",
+            ],
+        },
+        evidence=[
+            {
+                "evidence_id": "E1",
+                "source": "prometheus",
+                "observed_at": observed_at.isoformat(),
+                "summary": "error_rate_percent=100%",
+            }
+        ],
+        tool_calls_used=1,
+        error_code=None,
+        error_stage=None,
+        created_at=observed_at,
+    )
+
+
+@pytest.fixture
+def session(investigation):
+    database_session = Mock(spec=Session)
+
+    database_session.get.return_value = investigation
+
+    return database_session
+
+
+@pytest.fixture
+def service(investigation):
+    investigation_service = Mock(spec=InvestigationService)
+
+    investigation_service.run.return_value = investigation.id
+
+    return investigation_service
+
+
+@pytest.fixture
+def application(session, service):
+    app = create_app(
+        settings=Settings(
+            environment="testing",
+            database_enabled=False,
+            redis_enabled=False,
+        ),
+    )
+
+    app.dependency_overrides[get_operator_settings] = lambda: OperatorSettings(
+        token=TOKEN,
+        reviewer_id="operator-test",
+        _env_file=None,
+    )
+
+    app.dependency_overrides[get_investigation_session] = lambda: session
+
+    app.dependency_overrides[get_investigation_service] = lambda: service
+
+    return app
+
+
+@pytest.fixture
+def client(application):
+    with TestClient(application) as test_client:
+        yield test_client
+
+
+def make_request(
+    client,
+    investigation,
+    endpoint,
+    headers,
+):
+    if endpoint == "create":
+        return client.post(
+            f"/incidents/{investigation.incident_id}/investigations",
+            headers=headers,
+        )
+
+    return client.get(
+        f"/investigations/{investigation.id}",
+        headers=headers,
+    )
+
+
+def test_create_investigation(
+    client,
+    service,
+    investigation,
+):
+    response = client.post(
+        f"/incidents/{investigation.incident_id}/investigations",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 201
+
+    assert response.json() == {
+        "investigation_id": str(investigation.id),
+    }
+
+    assert response.headers["location"] == (f"/investigations/{investigation.id}")
+
+    service.run.assert_called_once_with(investigation.incident_id)
+
+
+def test_create_investigation_handles_missing_incident(
+    client,
+    service,
+    investigation,
+):
+    service.run.side_effect = LookupError("Incident not found")
+
+    response = client.post(
+        f"/incidents/{investigation.incident_id}/investigations",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 404
+
+    assert response.json() == {
+        "detail": "Incident not found",
+    }
+
+
+def test_create_investigation_handles_ineligible_incident(
+    client,
+    service,
+    investigation,
+):
+    service.run.side_effect = ValueError("Internal incident validation information")
+
+    response = client.post(
+        f"/incidents/{investigation.incident_id}/investigations",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 409
+
+    assert response.json() == {
+        "detail": "Incident is not eligible for investigation",
+    }
+
+    assert "Internal incident validation information" not in response.text
+
+
+def test_retrieve_completed_investigation(
+    client,
+    session,
+    service,
+    investigation,
+):
+    response = client.get(
+        f"/investigations/{investigation.id}",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["id"] == str(investigation.id)
+    assert body["incident_id"] == str(investigation.incident_id)
+
+    assert body["model_name"] == "openai/gpt-oss-20b"
+    assert body["status"] == "completed"
+
+    assert body["incident_context"]["service_name"] == "demo-api"
+
+    assert body["report"] == investigation.report
+
+    assert len(body["evidence"]) == 1
+    assert body["evidence"][0]["evidence_id"] == "E1"
+    assert body["evidence"][0]["source"] == "prometheus"
+
+    assert body["evidence"][0]["summary"] == "error_rate_percent=100%"
+
+    assert body["tool_calls_used"] == 1
+    assert body["error_code"] is None
+    assert body["error_stage"] is None
+
+    assert datetime.fromisoformat(body["created_at"]) == investigation.created_at
+
+    session.get.assert_called_once_with(
+        Investigation,
+        investigation.id,
+    )
+
+    session.commit.assert_not_called()
+    session.add.assert_not_called()
+    service.run.assert_not_called()
+
+
+def test_retrieve_failed_investigation(
+    client,
+    investigation,
+):
+    investigation.status = "failed"
+    investigation.report = None
+    investigation.evidence = []
+    investigation.tool_calls_used = None
+    investigation.error_code = "provider_error"
+    investigation.error_stage = "reason"
+
+    response = client.get(
+        f"/investigations/{investigation.id}",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["status"] == "failed"
+    assert body["report"] is None
+    assert body["evidence"] == []
+    assert body["tool_calls_used"] is None
+    assert body["error_code"] == "provider_error"
+    assert body["error_stage"] == "reason"
+
+
+def test_retrieve_insufficient_evidence_investigation(
+    client,
+    investigation,
+):
+    investigation.status = "insufficient_evidence"
+
+    investigation.report = {
+        "status": "insufficient_evidence",
+        "summary": "Operational evidence unavailable",
+        "hypotheses": [],
+        "recommended_actions": [],
+        "limitations": [
+            "Insufficient operational evidence",
+        ],
+    }
+
+    investigation.evidence = []
+    investigation.tool_calls_used = 2
+
+    response = client.get(
+        f"/investigations/{investigation.id}",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["status"] == "insufficient_evidence"
+
+    assert body["report"] == investigation.report
+    assert body["evidence"] == []
+    assert body["tool_calls_used"] == 2
+    assert body["error_code"] is None
+
+
+def test_retrieve_missing_investigation(
+    client,
+    session,
+):
+    session.get.return_value = None
+
+    response = client.get(
+        f"/investigations/{uuid4()}",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 404
+
+    assert response.json() == {
+        "detail": "Investigation not found",
+    }
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["create", "detail"],
+)
+def test_investigation_endpoints_reject_invalid_uuid(
+    client,
+    session,
+    service,
+    endpoint,
+):
+    if endpoint == "create":
+        response = client.post(
+            "/incidents/invalid-uuid/investigations",
+            headers=HEADERS,
+        )
+
+    else:
+        response = client.get(
+            "/investigations/invalid-uuid",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 422
+
+    service.run.assert_not_called()
+    session.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["create", "detail"],
+)
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Authorization": "Bearer incorrect-token"},
+    ],
+)
+def test_investigation_endpoints_require_authentication(
+    client,
+    session,
+    service,
+    investigation,
+    endpoint,
+    headers,
+):
+    response = make_request(
+        client,
+        investigation,
+        endpoint,
+        headers,
+    )
+
+    assert response.status_code == 401
+
+    assert response.headers["www-authenticate"] == "Bearer"
+
+    service.run.assert_not_called()
+    session.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["create", "detail"],
+)
+def test_investigation_endpoints_fail_closed(
+    application,
+    session,
+    service,
+    investigation,
+    endpoint,
+):
+    application.dependency_overrides[get_operator_settings] = lambda: OperatorSettings(
+        token=None,
+        reviewer_id=None,
+        _env_file=None,
+    )
+
+    with TestClient(application) as client:
+        response = make_request(
+            client,
+            investigation,
+            endpoint,
+            HEADERS,
+        )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Operator authentication unavailable",
+    }
+
+    service.run.assert_not_called()
+    session.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["create", "detail"],
+)
+def test_investigation_endpoints_handle_disabled_database(
+    application,
+    investigation,
+    endpoint,
+):
+    application.dependency_overrides.pop(get_investigation_service)
+
+    application.dependency_overrides.pop(get_investigation_session)
+
+    with TestClient(application) as client:
+        response = make_request(
+            client,
+            investigation,
+            endpoint,
+            HEADERS,
+        )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Investigation data unavailable",
+    }
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["create", "detail"],
+)
+def test_investigation_endpoints_sanitize_database_errors(
+    client,
+    session,
+    service,
+    investigation,
+    endpoint,
+):
+    error = SQLAlchemyError("Sensitive internal database information")
+
+    session.get.side_effect = error
+    service.run.side_effect = error
+
+    response = make_request(
+        client,
+        investigation,
+        endpoint,
+        HEADERS,
+    )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Investigation data unavailable",
+    }
+
+    assert "Sensitive internal database information" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [
+        ("success", 200),
+        ("database_error", 503),
+    ],
+)
+def test_investigation_session_lifecycle(
+    application,
+    session,
+    investigation,
+    outcome,
+    expected_status,
+):
+    application.dependency_overrides.pop(get_investigation_session)
+
+    factory = Mock(return_value=session)
+
+    if outcome == "database_error":
+        session.get.side_effect = SQLAlchemyError("Internal database failure")
+
+    with TestClient(application) as client:
+        application.state.session_factory = factory
+
+        response = client.get(
+            f"/investigations/{investigation.id}",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == expected_status
+
+    factory.assert_called_once()
+    session.close.assert_called_once()
+    session.commit.assert_not_called()
+
+    if outcome == "database_error":
+        session.rollback.assert_called_once()
+
+    else:
+        session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [
+        ("success", 201),
+        ("database_error", 503),
+        ("unauthorized", 401),
+        ("invalid_uuid", 422),
+    ],
+)
+def test_investigation_service_dependency_wiring(
+    application,
+    service,
+    investigation,
+    monkeypatch,
+    outcome,
+    expected_status,
+):
+    application.dependency_overrides.pop(get_investigation_service)
+
+    factory = Mock()
+
+    llm_settings = SimpleNamespace(
+        model="openai/gpt-oss-20b",
+    )
+
+    monitoring_settings = SimpleNamespace(
+        http_timeout_seconds=5.0,
+    )
+
+    llm_config = Mock(return_value=llm_settings)
+
+    monitoring_config = Mock(return_value=monitoring_settings)
+
+    model = Mock()
+
+    llm_factory = Mock(return_value=model)
+
+    prometheus_http = MagicMock()
+    loki_http = MagicMock()
+
+    prometheus_http.__enter__.return_value = prometheus_http
+    loki_http.__enter__.return_value = loki_http
+
+    http_client = Mock(
+        side_effect=[
+            prometheus_http,
+            loki_http,
+        ]
+    )
+
+    prometheus_client = Mock()
+    loki_client = Mock()
+    metrics_collector = Mock()
+    tools = Mock()
+    agent = Mock()
+
+    prometheus_constructor = Mock(return_value=prometheus_client)
+
+    loki_constructor = Mock(return_value=loki_client)
+
+    metrics_constructor = Mock(return_value=metrics_collector)
+
+    tools_constructor = Mock(return_value=tools)
+
+    agent_constructor = Mock(return_value=agent)
+
+    service_constructor = Mock(return_value=service)
+
+    monkeypatch.setattr(
+        investigations,
+        "LLMSettings",
+        llm_config,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "MonitoringSettings",
+        monitoring_config,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "create_llm",
+        llm_factory,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "HTTPClient",
+        http_client,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "PrometheusClient",
+        prometheus_constructor,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "LokiClient",
+        loki_constructor,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "MetricsCollector",
+        metrics_constructor,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "InvestigationTools",
+        tools_constructor,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "InvestigationAgent",
+        agent_constructor,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "InvestigationService",
+        service_constructor,
+    )
+
+    headers = HEADERS
+
+    incident_id = str(investigation.incident_id)
+
+    if outcome == "database_error":
+        service.run.side_effect = SQLAlchemyError("Sensitive database failure")
+
+    elif outcome == "unauthorized":
+        headers = {}
+
+    elif outcome == "invalid_uuid":
+        incident_id = "invalid-uuid"
+
+    with TestClient(application) as client:
+        application.state.session_factory = factory
+
+        response = client.post(
+            f"/incidents/{incident_id}/investigations",
+            headers=headers,
+        )
+
+    assert response.status_code == expected_status
+
+    if outcome in ("unauthorized", "invalid_uuid"):
+        llm_config.assert_not_called()
+        monitoring_config.assert_not_called()
+        llm_factory.assert_not_called()
+        http_client.assert_not_called()
+        service_constructor.assert_not_called()
+        service.run.assert_not_called()
+
+        return
+
+    llm_config.assert_called_once()
+    monitoring_config.assert_called_once()
+
+    llm_factory.assert_called_once_with(llm_settings)
+
+    assert http_client.call_args_list == [
+        call(
+            base_url="http://127.0.0.1:9090",
+            timeout=5.0,
+            trust_env=False,
+        ),
+        call(
+            base_url="http://127.0.0.1:3100",
+            timeout=5.0,
+            trust_env=False,
+        ),
+    ]
+
+    prometheus_constructor.assert_called_once_with(prometheus_http)
+
+    loki_constructor.assert_called_once_with(loki_http)
+
+    metrics_constructor.assert_called_once_with(prometheus_client)
+
+    tools_constructor.assert_called_once_with(
+        metrics_collector=metrics_collector,
+        loki_client=loki_client,
+    )
+
+    agent_constructor.assert_called_once_with(
+        model=model,
+        tools=tools,
+    )
+
+    service_constructor.assert_called_once_with(
+        agent=agent,
+        session_factory=factory,
+        model_name="openai/gpt-oss-20b",
+    )
+
+    service.run.assert_called_once_with(investigation.incident_id)
+
+    prometheus_http.__enter__.assert_called_once()
+    loki_http.__enter__.assert_called_once()
+
+    prometheus_http.__exit__.assert_called_once()
+    loki_http.__exit__.assert_called_once()
+
+    if outcome == "database_error":
+        assert response.json() == {
+            "detail": "Investigation data unavailable",
+        }
+
+
+@pytest.mark.parametrize(
+    "invalid_config",
+    ["llm", "monitoring"],
+)
+def test_investigation_service_handles_invalid_configuration(
+    application,
+    service,
+    investigation,
+    monkeypatch,
+    invalid_config,
+):
+    application.dependency_overrides.pop(get_investigation_service)
+
+    error = ValidationError.from_exception_data(
+        "Invalid configuration",
+        [],
+    )
+
+    llm_config = Mock(
+        return_value=SimpleNamespace(
+            model="openai/gpt-oss-20b",
+        )
+    )
+
+    monitoring_config = Mock(
+        return_value=SimpleNamespace(
+            http_timeout_seconds=5.0,
+        )
+    )
+
+    if invalid_config == "llm":
+        llm_config.side_effect = error
+
+    else:
+        monitoring_config.side_effect = error
+
+    http_client = Mock()
+    llm_factory = Mock()
+
+    monkeypatch.setattr(
+        investigations,
+        "LLMSettings",
+        llm_config,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "MonitoringSettings",
+        monitoring_config,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "HTTPClient",
+        http_client,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "create_llm",
+        llm_factory,
+    )
+
+    with TestClient(application) as client:
+        application.state.session_factory = Mock()
+
+        response = client.post(
+            f"/incidents/{investigation.incident_id}/investigations",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Investigation service unavailable",
+    }
+
+    http_client.assert_not_called()
+    llm_factory.assert_not_called()
+    service.run.assert_not_called()
