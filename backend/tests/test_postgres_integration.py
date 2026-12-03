@@ -3092,3 +3092,320 @@ def test_concurrent_remediation_approval_decisions(
     finally:
         release_first.set()
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "modified_record",
+    ["plan", "report", "evidence"],
+)
+def test_remediation_approval_rejects_stale_database_review(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+    modified_record,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+    attempt_id = uuid4()
+
+    observed_at = datetime.now(UTC)
+
+    context = {
+        "incident_id": str(incident_id),
+        "service_name": "demo-api",
+        "incident_kind": "elevated_error_rate",
+        "severity": "critical",
+        "title": "Stale review integration incident",
+        "first_observed_at": observed_at.isoformat(),
+        "last_observed_at": observed_at.isoformat(),
+    }
+
+    report = {
+        "status": "completed",
+        "summary": "Elevated HTTP error rate observed",
+        "hypotheses": [
+            {
+                "statement": "Application requests are failing",
+                "confidence": "high",
+                "evidence_ids": ["E1"],
+            }
+        ],
+        "recommended_actions": [
+            "Inspect current operational metrics",
+        ],
+        "limitations": [
+            "Root cause remains unconfirmed",
+        ],
+    }
+
+    evidence = [
+        {
+            "evidence_id": "E1",
+            "source": "prometheus",
+            "observed_at": observed_at.isoformat(),
+            "summary": "error_rate_percent=100%",
+        }
+    ]
+
+    plan = {
+        "summary": "Inspect and conditionally recover the sandbox",
+        "actions": [
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Investigate the observed failure",
+                "evidence_ids": ["E1"],
+            }
+            for action in (
+                "check_service_health",
+                "inspect_service_metrics",
+                "reset_demo_fault",
+            )
+        ],
+        "limitations": [
+            "Current service conditions require verification",
+        ],
+    }
+
+    service = ApprovalService(
+        session_factory=factory,
+    )
+
+    try:
+        with factory() as session:
+            session.add(
+                Incident(
+                    id=incident_id,
+                    title=context["title"],
+                    description="Elevated HTTP error rate",
+                    service_name="demo-api",
+                    severity="critical",
+                    status="resolved",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                Investigation(
+                    id=investigation_id,
+                    incident_id=incident_id,
+                    model_name="openai/gpt-oss-20b",
+                    incident_context=context,
+                    status="completed",
+                    report=report,
+                    evidence=evidence,
+                    tool_calls_used=1,
+                )
+            )
+
+            session.flush()
+
+            session.add(
+                RemediationAttempt(
+                    id=attempt_id,
+                    investigation_id=investigation_id,
+                    model_name="openai/gpt-oss-20b",
+                    status="planned",
+                    plan=plan,
+                    risk_level="medium",
+                    changes_state=True,
+                    requires_approval=True,
+                )
+            )
+
+            session.commit()
+
+        with factory() as session:
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+            )
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert attempt is not None
+            assert investigation is not None
+
+            original_fingerprint = compute_review_fingerprint(
+                attempt=attempt,
+                investigation=investigation,
+            )
+
+        original_request = ApprovalRequest(
+            decision="approved",
+            reason="Reviewed the original remediation proposal",
+            review_fingerprint=original_fingerprint,
+        )
+
+        with factory() as session:
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+            )
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert attempt is not None
+            assert investigation is not None
+
+            if modified_record == "plan":
+                attempt.plan = {
+                    **attempt.plan,
+                    "summary": "Updated remediation proposal",
+                }
+
+            elif modified_record == "report":
+                investigation.report = {
+                    **investigation.report,
+                    "summary": "Updated investigation findings",
+                }
+
+            else:
+                investigation.evidence = [
+                    {
+                        **investigation.evidence[0],
+                        "summary": "error_rate_percent=90%",
+                    }
+                ]
+
+            session.commit()
+
+        with factory() as session:
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+            )
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            current_fingerprint = compute_review_fingerprint(
+                attempt=attempt,
+                investigation=investigation,
+            )
+
+            assert current_fingerprint != original_fingerprint
+
+        with pytest.raises(
+            ApprovalConflictError,
+            match="review fingerprint mismatch",
+        ):
+            service.decide(
+                attempt_id=attempt_id,
+                request=original_request,
+                reviewer_id="operator-integration",
+            )
+
+        with factory() as session:
+            approvals = session.scalars(
+                select(RemediationApproval).where(
+                    RemediationApproval.remediation_attempt_id == attempt_id
+                )
+            ).all()
+
+            assert approvals == []
+
+        fresh_request = ApprovalRequest(
+            decision="rejected",
+            reason="Reviewed the updated data and declined recovery",
+            review_fingerprint=current_fingerprint,
+        )
+
+        approval_id = service.decide(
+            attempt_id=attempt_id,
+            request=fresh_request,
+            reviewer_id="operator-integration",
+        )
+
+        with factory() as session:
+            approvals = session.scalars(
+                select(RemediationApproval).where(
+                    RemediationApproval.remediation_attempt_id == attempt_id
+                )
+            ).all()
+
+            assert len(approvals) == 1
+
+            approval = approvals[0]
+
+            assert approval.id == approval_id
+            assert approval.decision == "rejected"
+            assert approval.reviewer_id == "operator-integration"
+            assert approval.reason == fresh_request.reason
+
+            assert approval.review_fingerprint == current_fingerprint
+
+            assert approval.fingerprint_version == 1
+            assert approval.decided_at.utcoffset() is not None
+
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+            )
+
+            investigation = session.get(
+                Investigation,
+                investigation_id,
+            )
+
+            assert attempt.status == "planned"
+            assert attempt.requires_approval is True
+
+            assert (
+                compute_review_fingerprint(
+                    attempt=attempt,
+                    investigation=investigation,
+                )
+                == current_fingerprint
+            )
+
+        with pytest.raises(
+            ApprovalConflictError,
+            match="already has a final decision",
+        ):
+            service.decide(
+                attempt_id=attempt_id,
+                request=fresh_request,
+                reviewer_id="operator-integration",
+            )
+
+    finally:
+        engine.dispose()
