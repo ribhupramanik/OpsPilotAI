@@ -17,10 +17,14 @@ from app.agents.schemas import (
     InvestigationReport,
 )
 from app.remediation.planner import (
+    RemediationAbstention,
     RemediationPlanner,
     RemediationPlanningError,
 )
-from app.remediation.schemas import RemediationPlan
+from app.remediation.schemas import (
+    RemediationPlan,
+    RemediationProposal,
+)
 
 
 def make_context(**overrides):
@@ -73,7 +77,7 @@ def make_report():
 
 
 def make_plan():
-    return RemediationPlan(
+    return RemediationProposal(
         summary="Collect additional diagnostic evidence",
         actions=[
             {
@@ -115,7 +119,7 @@ def test_planner_configures_structured_output_without_tools():
     RemediationPlanner(model=model)
 
     model.with_structured_output.assert_called_once_with(
-        RemediationPlan,
+        RemediationProposal,
         method="function_calling",
     )
 
@@ -369,7 +373,7 @@ def test_planner_rejects_mutated_model_output():
 
 
 def test_planner_rejects_policy_violating_plan():
-    plan = RemediationPlan(
+    plan = RemediationProposal(
         summary="Reset the sandbox service",
         actions=[
             {
@@ -400,7 +404,7 @@ def test_planner_accepts_policy_compliant_reset_proposal():
         "reset_demo_fault",
     ]
 
-    plan = RemediationPlan(
+    plan = RemediationProposal(
         summary="Inspect the service before conditional recovery",
         actions=[
             {
@@ -487,3 +491,74 @@ def test_planner_supplies_trusted_action_catalogue():
     assert catalogue["reset_demo_fault"]["requires_approval"] is True
 
     assert catalogue["reset_demo_fault"]["allowed_targets"] == ["demo-api"]
+
+
+def test_planner_returns_explicit_abstention():
+    model = make_model()
+
+    model.with_structured_output.return_value.invoke.return_value = RemediationProposal(
+        summary="No appropriate action can be proposed",
+        actions=[],
+        limitations=[
+            "The available evidence does not justify an action",
+        ],
+    )
+
+    planner = RemediationPlanner(model=model)
+
+    result = propose(planner)
+
+    assert isinstance(result, RemediationAbstention)
+    assert result.summary == "No appropriate action can be proposed"
+    assert result.limitations == ("The available evidence does not justify an action",)
+
+
+def test_planner_abstention_does_not_evaluate_action_policy(
+    monkeypatch,
+):
+    model = make_model()
+
+    model.with_structured_output.return_value.invoke.return_value = RemediationProposal(
+        summary="No safe action identified",
+        actions=[],
+        limitations=["Insufficient actionable evidence"],
+    )
+
+    planner = RemediationPlanner(model=model)
+
+    evaluate = Mock(
+        side_effect=AssertionError("Abstention must not reach action policy evaluation")
+    )
+
+    monkeypatch.setattr(
+        planner._policy_engine,
+        "evaluate",
+        evaluate,
+    )
+
+    result = propose(planner)
+
+    assert isinstance(result, RemediationAbstention)
+
+    evaluate.assert_not_called()
+
+
+def test_planner_rejects_mutated_abstention_without_limitations():
+    proposal = RemediationProposal(
+        summary="No appropriate action",
+        actions=[],
+        limitations=["Missing operational evidence"],
+    )
+
+    proposal.limitations.clear()
+
+    model = make_model()
+
+    model.with_structured_output.return_value.invoke.return_value = proposal
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as error:
+        propose(planner)
+
+    assert error.value.code == "invalid_plan"

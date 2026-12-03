@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from app.remediation.schemas import (
     RemediationAction,
     RemediationPlan,
+    RemediationProposal,
 )
 
 
@@ -228,3 +229,46 @@ def test_remediation_plan_validates_nested_actions():
 def test_remediation_plan_rejects_unexpected_fields(extra_field):
     with pytest.raises(ValidationError):
         make_plan(**{extra_field: str(uuid4())})
+
+
+def test_remediation_proposal_accepts_actionable_proposal():
+    proposal = RemediationProposal(
+        summary="Inspect current service metrics",
+        actions=[
+            make_action(action="inspect_service_metrics"),
+        ],
+        limitations=[],
+    )
+
+    assert len(proposal.actions) == 1
+
+
+def test_remediation_proposal_allows_abstention():
+    proposal = RemediationProposal(
+        summary="No appropriate remediation action can be proposed",
+        actions=[],
+        limitations=[
+            "Available evidence does not justify an operational action",
+        ],
+    )
+
+    assert proposal.actions == []
+    assert len(proposal.limitations) == 1
+
+
+def test_remediation_proposal_requires_abstention_limitations():
+    with pytest.raises(ValidationError):
+        RemediationProposal(
+            summary="No appropriate action",
+            actions=[],
+            limitations=[],
+        )
+
+
+def test_remediation_proposal_rejects_excessive_actions():
+    with pytest.raises(ValidationError):
+        RemediationProposal(
+            summary="Inspect the service",
+            actions=[make_action() for _ in range(5)],
+            limitations=[],
+        )

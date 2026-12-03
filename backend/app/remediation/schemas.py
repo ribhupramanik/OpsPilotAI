@@ -60,3 +60,24 @@ class RemediationPlan(BaseModel):
             raise ValueError("Duplicate remediation actions")
 
         return self
+
+
+class RemediationProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: DetailedText
+
+    actions: list[RemediationAction] = Field(
+        max_length=4,
+    )
+
+    limitations: list[ShortText] = Field(
+        max_length=10,
+    )
+
+    @model_validator(mode="after")
+    def validate_abstention(self) -> Self:
+        if not self.actions and not self.limitations:
+            raise ValueError("Abstention requires at least one limitation")
+
+        return self

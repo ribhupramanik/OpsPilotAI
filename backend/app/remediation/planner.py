@@ -1,5 +1,6 @@
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 from groq import APIError
@@ -20,7 +21,10 @@ from app.remediation.policy import (
     RemediationPolicyEngine,
     RemediationPolicyError,
 )
-from app.remediation.schemas import RemediationPlan
+from app.remediation.schemas import (
+    RemediationPlan,
+    RemediationProposal,
+)
 
 PlanningErrorCode = Literal[
     "insufficient_evidence",
@@ -36,7 +40,12 @@ PLANNING_PROMPT = (
     "Generate a structured remediation proposal using the supplied "
     "incident context, investigation report and operational evidence. "
     "Use only actions and targets defined in the supplied action catalogue. "
-    "Propose between one and four unique actions in execution order. "
+    "Propose between zero and four unique actions in execution order. "
+    "If no appropriate action can be justified, return an empty action list. "
+    "For an empty action list, explain the decision in the summary "
+    "and provide at least one limitation. "
+    "Do not invent an action merely to produce a nonempty plan. "
+    "Root cause uncertainty alone does not prevent useful diagnostic actions. "
     "Every action must reference existing operational evidence identifiers. "
     "Explain why each action is relevant to the observed incident. "
     "Prefer diagnostic actions when the root cause remains uncertain. "
@@ -68,6 +77,12 @@ class RemediationPlanningError(RuntimeError):
         super().__init__(f"Remediation planning failed: {code}")
 
 
+@dataclass(frozen=True, slots=True)
+class RemediationAbstention:
+    summary: str
+    limitations: tuple[str, ...]
+
+
 class RemediationPlanner:
     def __init__(
         self,
@@ -75,7 +90,7 @@ class RemediationPlanner:
         model: ChatGroq,
     ) -> None:
         self._model = model.with_structured_output(
-            RemediationPlan,
+            RemediationProposal,
             method="function_calling",
         )
 
@@ -87,7 +102,7 @@ class RemediationPlanner:
         context: IncidentContext,
         report: InvestigationReport,
         evidence: Sequence[EvidenceRecord],
-    ) -> RemediationPlan:
+    ) -> RemediationPlan | RemediationAbstention:
         try:
             context = IncidentContext.model_validate(context.model_dump(warnings=False))
 
@@ -149,12 +164,22 @@ class RemediationPlanner:
         except (OutputParserException, ValidationError):
             raise RemediationPlanningError(code="invalid_plan") from None
 
-        if not isinstance(result, RemediationPlan):
+        if not isinstance(result, RemediationProposal):
             raise RemediationPlanningError(code="invalid_plan")
 
         try:
-            validated_plan = RemediationPlan.model_validate(
+            proposal = RemediationProposal.model_validate(
                 result.model_dump(warnings=False)
+            )
+
+            if not proposal.actions:
+                return RemediationAbstention(
+                    summary=proposal.summary,
+                    limitations=tuple(proposal.limitations),
+                )
+
+            validated_plan = RemediationPlan.model_validate(
+                proposal.model_dump(warnings=False)
             )
 
         except ValidationError:
