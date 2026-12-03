@@ -11,6 +11,8 @@ from langchain_groq import ChatGroq
 from langsmith.utils import tracing_is_enabled
 
 from app.agents.graph import (
+    REASONING_PROMPT,
+    REPORT_PROMPT,
     InvestigationAgent,
     InvestigationExecutionError,
 )
@@ -917,3 +919,62 @@ def test_agent_disables_tracing_during_execution(
         False,
         False,
     ]
+
+
+def test_reasoning_prompt_distinguishes_reachability_from_health():
+    assert "Reachability does not establish application health" in REASONING_PROMPT
+
+
+def test_reasoning_prompt_requires_baselines_for_trend_claims():
+    assert "Do not infer trends or normality without a baseline" in REASONING_PROMPT
+
+
+def test_reasoning_prompt_requires_missing_evidence_acknowledgement():
+    assert "Identify missing evidence before drawing conclusions" in REASONING_PROMPT
+
+
+def test_report_prompt_distinguishes_reachability_from_health():
+    assert "Reachability does not establish application health" in REPORT_PROMPT
+
+
+def test_report_prompt_prohibits_unsupported_metric_trends():
+    assert "Do not infer trends or normality without a baseline" in REPORT_PROMPT
+
+
+def test_report_prompt_requires_complete_evidence_references():
+    assert (
+        "Reference every evidence identifier needed to support each hypothesis"
+        in REPORT_PROMPT
+    )
+
+
+def test_report_prompt_limits_confidence_for_unverified_causes():
+    assert "Unverified root causes must not receive high confidence" in REPORT_PROMPT
+
+
+def test_report_prompt_prohibits_unsupported_causal_claims():
+    assert "Do not present unobserved mechanisms as established facts" in REPORT_PROMPT
+
+
+def test_report_prompt_requires_explicit_causal_uncertainty():
+    assert (
+        "State when evidence cannot distinguish between possible causes"
+        in REPORT_PROMPT
+    )
+
+
+def test_report_prompt_requires_diagnostic_recommendations():
+    assert "Recommend diagnostic checks for missing evidence" in REPORT_PROMPT
+
+
+def test_report_prompt_preserves_observation_window():
+    assert (
+        "Do not generalize a single observation to the entire incident" in REPORT_PROMPT
+    )
+
+
+def test_report_prompt_preserves_log_sampling_scope():
+    assert (
+        "Distinguish retrieved log records from total incident requests"
+        in REPORT_PROMPT
+    )
