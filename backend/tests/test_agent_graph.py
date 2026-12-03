@@ -978,3 +978,27 @@ def test_report_prompt_preserves_log_sampling_scope():
         "Distinguish retrieved log records from total incident requests"
         in REPORT_PROMPT
     )
+
+
+def test_report_prompt_defines_completed_status_contract():
+    assert (
+        "Use completed when at least one evidence-supported hypothesis exists"
+        in REPORT_PROMPT
+    )
+
+
+def test_report_prompt_defines_insufficient_evidence_contract():
+    assert (
+        "For insufficient_evidence, hypotheses must be an empty list" in REPORT_PROMPT
+    )
+
+
+def test_report_prompt_requires_insufficient_evidence_limitations():
+    assert "For insufficient_evidence, provide at least one limitation" in REPORT_PROMPT
+
+
+def test_report_prompt_distinguishes_uncertainty_from_insufficient_evidence():
+    assert (
+        "Root cause uncertainty alone does not require insufficient_evidence"
+        in REPORT_PROMPT
+    )
