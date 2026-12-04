@@ -5604,7 +5604,12 @@ def test_concurrent_reset_intent_reservation(
     [
         (
             "matching",
-            "state_change_execution_unavailable",
+            "fault_state_changed",
+            True,
+        ),
+        (
+            "reset_acknowledged",
+            "recovery_unverified",
             True,
         ),
         (
@@ -5734,9 +5739,23 @@ def test_execution_service_persists_reset_intent(
 
     dispatcher = Mock(spec=ActionDispatcher)
 
-    dispatcher.execute.side_effect = diagnostics
-
     dispatcher.get_fault_state.return_value = fault
+
+    dispatch_expected = scenario in (
+        "matching",
+        "reset_acknowledged",
+    )
+
+    reset_result = {
+        "action": "reset_demo_fault",
+        "status": "blocked",
+        "error_code": "fault_state_changed",
+        "details": {
+            "service_name": "demo-api",
+            "before": fault.model_dump(mode="json"),
+            "http_status": 409,
+        },
+    }
 
     try:
         with session_scope(factory) as session:
@@ -5896,6 +5915,80 @@ def test_execution_service_persists_reset_intent(
 
         dispatcher.collect_reset_evidence.side_effect = collect_evidence
 
+        def execute_action(
+            action,
+            *,
+            evaluation_time,
+            expected_fault=None,
+        ):
+            if action.action == "check_service_health":
+                assert expected_fault is None
+
+                return diagnostics[0]
+
+            if action.action == "inspect_service_metrics":
+                assert expected_fault is None
+
+                return diagnostics[1]
+
+            assert action.action == "reset_demo_fault"
+            assert dispatch_expected
+            assert expected_fault == fault
+            assert evaluation_time == evidence.evaluation_time
+            assert dispatcher.execute.call_count == 3
+
+            with session_scope(factory) as observer:
+                execution = observer.scalar(
+                    select(RemediationExecution).where(
+                        RemediationExecution.remediation_attempt_id == attempt_id
+                    )
+                )
+
+                assert execution is not None
+                assert execution.status == "running"
+                assert execution.action_results == diagnostics
+                assert execution.approval_id == approval_id
+                assert execution.review_fingerprint == fingerprint
+                assert execution.finished_at is None
+
+                intent = observer.get(
+                    RemediationResetIntent,
+                    execution.id,
+                )
+
+                assert intent is not None
+                assert intent.execution_id == execution.id
+                assert intent.action_index == 2
+                assert intent.fault_instance_id == fault.instance_id
+                assert intent.fault_generation == fault.generation
+                assert intent.fault_mode == fault.mode
+                assert intent.fault_changed_at == fault.changed_at
+                assert intent.intended_at == evaluation_time
+                assert intent.evidence_evaluated_at == evidence.evaluation_time
+                assert intent.scraped_at == evidence.scraped_at
+
+            if scenario == "reset_acknowledged":
+                recovered_fault = fault.model_copy(
+                    update={
+                        "generation": fault.generation + 1,
+                        "mode": "normal",
+                        "changed_at": evaluation_time,
+                    },
+                )
+
+                reset_result["status"] = "succeeded"
+                reset_result.pop("error_code")
+
+                reset_result["details"] = {
+                    "service_name": "demo-api",
+                    "before": fault.model_dump(mode="json"),
+                    "after": recovered_fault.model_dump(mode="json"),
+                }
+
+            return reset_result
+
+        dispatcher.execute.side_effect = execute_action
+
         service = ExecutionService(
             session_factory=factory,
             dispatcher=dispatcher,
@@ -5917,12 +6010,24 @@ def test_execution_service_persists_reset_intent(
             evaluation_time=evidence.evaluation_time,
         )
 
-        assert dispatcher.execute.call_count == 2
+        expected_actions = list(actions) if dispatch_expected else list(actions[:2])
+
+        assert dispatcher.execute.call_count == len(
+            expected_actions,
+        )
 
         assert [
             invocation.args[0].action
             for invocation in dispatcher.execute.call_args_list
-        ] == list(actions[:2])
+        ] == expected_actions
+
+        if dispatch_expected:
+            reset_invocation = dispatcher.execute.call_args_list[-1]
+
+            assert reset_invocation.kwargs == {
+                "evaluation_time": evidence.evaluation_time,
+                "expected_fault": fault,
+            }
 
         with session_scope(factory) as observer:
             execution = observer.get(
@@ -5931,7 +6036,12 @@ def test_execution_service_persists_reset_intent(
             )
 
             assert execution is not None
-            assert execution.status == "blocked"
+
+            expected_execution_status = (
+                "indeterminate" if scenario == "reset_acknowledged" else "blocked"
+            )
+
+            assert execution.status == expected_execution_status
             assert execution.remediation_attempt_id == attempt_id
             assert execution.approval_id == approval_id
             assert execution.operator_id == operator_id
@@ -5948,16 +6058,22 @@ def test_execution_service_persists_reset_intent(
             assert execution.error_code == expected_error
             assert execution.verification_result is None
 
-            assert execution.action_results == [
-                *diagnostics,
-                {
+            if dispatch_expected:
+                expected_reset_result = reset_result
+
+            else:
+                expected_reset_result = {
                     "action": "reset_demo_fault",
                     "status": "blocked",
                     "error_code": expected_error,
                     "details": {
                         "service_name": "demo-api",
                     },
-                },
+                }
+
+            assert execution.action_results == [
+                *diagnostics,
+                expected_reset_result,
             ]
 
             intent = observer.get(
