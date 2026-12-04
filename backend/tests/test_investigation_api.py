@@ -569,6 +569,12 @@ def test_investigation_service_dependency_wiring(
 
     monitoring_config = Mock(return_value=monitoring_settings)
 
+    fault_config = Mock(
+        return_value=SimpleNamespace(
+            fault_token=None,
+        )
+    )
+
     model = Mock()
 
     llm_factory = Mock(return_value=model)
@@ -614,6 +620,12 @@ def test_investigation_service_dependency_wiring(
         investigations,
         "MonitoringSettings",
         monitoring_config,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "FaultCaptureSettings",
+        fault_config,
     )
 
     monkeypatch.setattr(
@@ -734,7 +746,8 @@ def test_investigation_service_dependency_wiring(
     service_constructor.assert_called_once_with(
         agent=agent,
         session_factory=factory,
-        model_name="openai/gpt-oss-20b",
+        model_name=llm_settings.model,
+        fault_client=None,
     )
 
     service.run.assert_called_once_with(investigation.incident_id)
