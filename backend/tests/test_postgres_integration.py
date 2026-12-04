@@ -59,6 +59,7 @@ from app.models.investigation import Investigation
 from app.models.remediation import RemediationAttempt
 from app.models.remediation_approval import RemediationApproval
 from app.observability.metrics import OperationalMetricsSnapshot
+from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.approval_schemas import ApprovalRequest
 from app.remediation.approval_service import (
     ApprovalConflictError,
@@ -68,6 +69,8 @@ from app.remediation.execution_repository import (
     ExecutionConflictError,
     ExecutionRepository,
 )
+from app.remediation.execution_schemas import ExecutionRequest
+from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import FaultState
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.planner import RemediationPlanner
@@ -5594,3 +5597,409 @@ def test_concurrent_reset_intent_reservation(
 
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error", "intent_expected"),
+    [
+        (
+            "matching",
+            "state_change_execution_unavailable",
+            True,
+        ),
+        (
+            "resolved_incident",
+            "incident_not_active",
+            False,
+        ),
+        (
+            "expired_evidence",
+            "reset_evidence_expired",
+            False,
+        ),
+        (
+            "invalid_diagnostic",
+            "execution_not_ready_for_reset",
+            False,
+        ),
+    ],
+)
+def test_execution_service_persists_reset_intent(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+    scenario,
+    expected_error,
+    intent_expected,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    now = datetime.now(UTC)
+    observed_at = now - timedelta(seconds=30)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+    attempt_id = uuid4()
+    approval_id = uuid4()
+
+    operator_id = "integration-operator"
+
+    fault = FaultState(
+        instance_id=uuid4(),
+        generation=7,
+        mode="high_latency",
+        changed_at=observed_at - timedelta(minutes=2),
+    )
+
+    actions = (
+        "check_service_health",
+        "inspect_service_metrics",
+        "reset_demo_fault",
+    )
+
+    plan = {
+        "summary": "Recover the sandbox latency fault",
+        "actions": [
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Inspect and recover the sandbox",
+                "evidence_ids": ["E1"],
+            }
+            for action in actions
+        ],
+        "limitations": [
+            "Recovery requires independent verification",
+        ],
+    }
+
+    diagnostics = [
+        {
+            "action": "check_service_health",
+            "status": "succeeded",
+            "details": {
+                "service_name": "demo-api",
+                "health_endpoint_ok": scenario != "invalid_diagnostic",
+            },
+        },
+        {
+            "action": "inspect_service_metrics",
+            "status": "succeeded",
+            "details": {
+                "service_name": "demo-api",
+                "collection_status": "available",
+            },
+        },
+    ]
+
+    evidence = ResetEvidence(
+        fault=fault,
+        evaluation_time=now,
+        scraped_at=now - timedelta(seconds=5),
+        target_instance="demo-api:8000",
+        minimum_sample_count=12,
+        availability=1.0,
+        request_rate=5.0,
+        error_rate_percent=0.0,
+        p95_latency_seconds=0.9,
+    )
+
+    clock = Mock(side_effect=lambda: datetime.now(UTC))
+
+    started_at = None
+
+    dispatcher = Mock(spec=ActionDispatcher)
+
+    dispatcher.execute.side_effect = diagnostics
+
+    dispatcher.get_fault_state.return_value = fault
+
+    try:
+        with session_scope(factory) as session:
+            incident = Incident(
+                id=incident_id,
+                title="Synthetic sandbox latency incident",
+                description="Verify durable execution orchestration",
+                service_name="demo-api",
+                severity="critical",
+                status="open",
+                incident_kind="high_latency",
+                first_observed_at=observed_at,
+                last_observed_at=observed_at,
+                created_at=observed_at,
+            )
+
+            session.add(incident)
+            session.flush()
+
+            investigation = Investigation(
+                id=investigation_id,
+                incident_id=incident_id,
+                model_name="openai/gpt-oss-20b",
+                status="completed",
+                incident_context={
+                    "incident_id": str(incident_id),
+                    "service_name": "demo-api",
+                    "incident_kind": "high_latency",
+                    "severity": "critical",
+                    "title": incident.title,
+                    "first_observed_at": observed_at.isoformat(),
+                    "last_observed_at": observed_at.isoformat(),
+                    "fault_state": fault.model_dump(mode="json"),
+                },
+                report={
+                    "status": "completed",
+                    "summary": "Elevated sandbox latency",
+                    "hypotheses": [
+                        {
+                            "statement": "Workload latency is elevated",
+                            "confidence": "high",
+                            "evidence_ids": ["E1"],
+                        }
+                    ],
+                    "recommended_actions": [
+                        "Inspect operational metrics",
+                    ],
+                    "limitations": [
+                        "Recovery requires independent verification",
+                    ],
+                },
+                evidence=[
+                    {
+                        "evidence_id": "E1",
+                        "source": "prometheus",
+                        "observed_at": observed_at.isoformat(),
+                        "summary": "p95_latency_seconds=0.9",
+                    }
+                ],
+                tool_calls_used=1,
+                created_at=observed_at + timedelta(seconds=5),
+            )
+
+            session.add(investigation)
+            session.flush()
+
+            attempt = RemediationAttempt(
+                id=attempt_id,
+                investigation_id=investigation_id,
+                model_name="openai/gpt-oss-20b",
+                status="planned",
+                plan=plan,
+                risk_level="medium",
+                changes_state=True,
+                requires_approval=True,
+                created_at=observed_at + timedelta(seconds=10),
+            )
+
+            session.add(attempt)
+            session.flush()
+
+            fingerprint = compute_review_fingerprint(
+                attempt=attempt,
+                investigation=investigation,
+            )
+
+            approval = RemediationApproval(
+                id=approval_id,
+                remediation_attempt_id=attempt_id,
+                reviewer_id=operator_id,
+                decision="approved",
+                reason="Synthetic reset integration verification",
+                review_fingerprint=fingerprint,
+                fingerprint_version=1,
+                decided_at=observed_at + timedelta(seconds=15),
+            )
+
+            session.add(approval)
+            session.commit()
+
+        def collect_evidence(*, authorized_fault, evaluation_time):
+            nonlocal evidence, started_at
+
+            assert authorized_fault == fault
+
+            evidence = replace(
+                evidence,
+                evaluation_time=evaluation_time,
+                scraped_at=evaluation_time - timedelta(seconds=5),
+            )
+
+            with session_scope(factory) as observer:
+                execution = observer.scalar(
+                    select(RemediationExecution).where(
+                        RemediationExecution.remediation_attempt_id == attempt_id
+                    )
+                )
+
+                assert execution is not None
+                assert execution.status == "running"
+                assert execution.approval_id == approval_id
+                assert execution.action_results == diagnostics
+
+                assert execution.started_at is not None
+
+                started_at = execution.started_at
+
+                assert execution.created_at <= started_at <= evaluation_time
+
+                assert (
+                    observer.get(
+                        RemediationResetIntent,
+                        execution.id,
+                    )
+                    is None
+                )
+
+                if scenario == "resolved_incident":
+                    persisted_incident = observer.get(
+                        Incident,
+                        incident_id,
+                    )
+
+                    assert persisted_incident is not None
+
+                    persisted_incident.status = "resolved"
+
+                    observer.commit()
+
+            clock.side_effect = None
+            clock.return_value = evaluation_time
+
+            if scenario == "expired_evidence":
+                clock.return_value = evaluation_time + timedelta(seconds=11)
+
+            return evidence
+
+        dispatcher.collect_reset_evidence.side_effect = collect_evidence
+
+        service = ExecutionService(
+            session_factory=factory,
+            dispatcher=dispatcher,
+            clock=clock,
+        )
+
+        execution_id = service.run(
+            attempt_id=attempt_id,
+            request=ExecutionRequest(
+                review_fingerprint=fingerprint,
+            ),
+            operator_id=operator_id,
+        )
+
+        dispatcher.get_fault_state.assert_called_once_with()
+
+        dispatcher.collect_reset_evidence.assert_called_once_with(
+            authorized_fault=fault,
+            evaluation_time=evidence.evaluation_time,
+        )
+
+        assert dispatcher.execute.call_count == 2
+
+        assert [
+            invocation.args[0].action
+            for invocation in dispatcher.execute.call_args_list
+        ] == list(actions[:2])
+
+        with session_scope(factory) as observer:
+            execution = observer.get(
+                RemediationExecution,
+                execution_id,
+            )
+
+            assert execution is not None
+            assert execution.status == "blocked"
+            assert execution.remediation_attempt_id == attempt_id
+            assert execution.approval_id == approval_id
+            assert execution.operator_id == operator_id
+            assert execution.review_fingerprint == fingerprint
+            assert execution.fingerprint_version == 1
+            assert execution.plan_snapshot == plan
+            assert execution.changes_state is True
+            assert execution.requires_approval is True
+            assert started_at is not None
+            assert execution.started_at == started_at
+            assert execution.created_at <= execution.started_at
+            assert execution.started_at <= execution.finished_at
+            assert execution.finished_at == clock.return_value
+            assert execution.error_code == expected_error
+            assert execution.verification_result is None
+
+            assert execution.action_results == [
+                *diagnostics,
+                {
+                    "action": "reset_demo_fault",
+                    "status": "blocked",
+                    "error_code": expected_error,
+                    "details": {
+                        "service_name": "demo-api",
+                    },
+                },
+            ]
+
+            intent = observer.get(
+                RemediationResetIntent,
+                execution_id,
+            )
+
+            if intent_expected:
+                assert intent is not None
+                assert intent.execution_id == execution_id
+                assert intent.action_index == 2
+                assert intent.fault_instance_id == fault.instance_id
+                assert intent.fault_generation == fault.generation
+                assert intent.fault_mode == fault.mode
+                assert intent.fault_changed_at == fault.changed_at
+                assert intent.evidence_evaluated_at == evidence.evaluation_time
+                assert intent.scraped_at == evidence.scraped_at
+                assert intent.intended_at == evidence.evaluation_time
+
+                assert intent.evidence_snapshot == {
+                    "target_instance": evidence.target_instance,
+                    "minimum_sample_count": evidence.minimum_sample_count,
+                    "availability": evidence.availability,
+                    "request_rate": evidence.request_rate,
+                    "error_rate_percent": evidence.error_rate_percent,
+                    "p95_latency_seconds": evidence.p95_latency_seconds,
+                }
+
+            else:
+                assert intent is None
+
+    finally:
+        try:
+            with session_scope(factory) as session:
+                incident = session.get(
+                    Incident,
+                    incident_id,
+                )
+
+                if incident is not None:
+                    incident.status = "resolved"
+                    session.commit()
+
+        finally:
+            engine.dispose()
