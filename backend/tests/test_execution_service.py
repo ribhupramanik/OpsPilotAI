@@ -1054,8 +1054,27 @@ def test_execution_service_blocks_unauthorized_live_fault(
         session.rollback.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "expected_error",
+    [
+        "scrape_query_failed",
+        "scrape_evidence_missing",
+        "invalid_scrape_evidence",
+        "scrape_target_mismatch",
+        "scrape_not_fresh",
+        "scrape_timestamp_mismatch",
+        "metric_window_incomplete",
+        "invalid_evidence_timestamp",
+        "fault_window_incomplete",
+        "reset_metrics_unavailable",
+        "target_not_available",
+        "insufficient_workload_traffic",
+        "fault_not_confirmed",
+    ],
+)
 def test_execution_service_blocks_reset_when_evidence_collection_fails(
     harness,
+    expected_error,
 ):
     inputs = harness.inputs
     attempt = inputs.attempt
@@ -1125,7 +1144,7 @@ def test_execution_service_blocks_reset_when_evidence_collection_fails(
             session.commit.assert_called_once()
             session.close.assert_called_once()
 
-        raise ExecutionSafetyError("scrape_not_fresh")
+        raise ExecutionSafetyError(expected_error)
 
     harness.dispatcher.collect_reset_evidence = Mock(
         side_effect=collect_evidence,
@@ -1139,7 +1158,7 @@ def test_execution_service_blocks_reset_when_evidence_collection_fails(
         execution_id,
         status="blocked",
         finished_at=NOW,
-        error_code="scrape_not_fresh",
+        error_code=expected_error,
         verification_result=None,
     )
 
@@ -1156,7 +1175,7 @@ def test_execution_service_blocks_reset_when_evidence_collection_fails(
     blocked_result = {
         "action": "reset_demo_fault",
         "status": "blocked",
-        "error_code": "scrape_not_fresh",
+        "error_code": expected_error,
         "details": {
             "service_name": "demo-api",
         },
