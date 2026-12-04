@@ -22,7 +22,7 @@ from app.remediation.execution_repository import (
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.execution_service import ExecutionService
-from app.remediation.fault_client import FaultState
+from app.remediation.fault_client import FaultState, FaultStateError
 from app.remediation.integrity import compute_review_fingerprint
 
 NOW = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
@@ -842,8 +842,27 @@ def test_execution_service_approved_reset_stops_after_failed_diagnostic(
         session.rollback.assert_not_called()
 
 
-def test_execution_service_blocks_mismatched_live_fault_generation(
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("generation", "fault_episode_mismatch"),
+        ("instance", "fault_episode_mismatch"),
+        ("mode", "fault_episode_mismatch"),
+        ("changed_at", "fault_episode_mismatch"),
+        ("cleared", "fault_episode_mismatch"),
+        ("normal", "fault_not_active"),
+        ("missing_binding", "fault_binding_required"),
+        ("invalid_snapshot", "invalid_fault_state"),
+        ("transport_failure", "fault_state_request_failed"),
+        ("http_failure", "fault_state_http_error"),
+        ("invalid_response", "invalid_fault_state"),
+        ("future_approval", "invalid_authorization_timestamps"),
+    ],
+)
+def test_execution_service_blocks_unauthorized_live_fault(
     harness,
+    scenario,
+    expected_error,
 ):
     inputs = harness.inputs
     attempt = inputs.attempt
@@ -855,16 +874,54 @@ def test_execution_service_blocks_mismatched_live_fault_generation(
         changed_at=OBSERVED_AT - timedelta(seconds=30),
     )
 
-    live_fault = FaultState(
-        instance_id=reviewed_fault.instance_id,
-        generation=8,
-        mode=reviewed_fault.mode,
-        changed_at=OBSERVED_AT + timedelta(seconds=20),
-    )
+    live_fault = reviewed_fault
 
-    inputs.investigation.incident_context["fault_state"] = reviewed_fault.model_dump(
-        mode="json"
-    )
+    if scenario == "generation":
+        live_fault = reviewed_fault.model_copy(
+            update={"generation": 8},
+        )
+
+    elif scenario == "instance":
+        live_fault = reviewed_fault.model_copy(
+            update={"instance_id": uuid4()},
+        )
+
+    elif scenario == "mode":
+        live_fault = reviewed_fault.model_copy(
+            update={"mode": "dependency_failure"},
+        )
+
+    elif scenario == "changed_at":
+        live_fault = reviewed_fault.model_copy(
+            update={
+                "changed_at": (reviewed_fault.changed_at + timedelta(seconds=1)),
+            },
+        )
+
+    elif scenario == "cleared":
+        live_fault = reviewed_fault.model_copy(
+            update={
+                "generation": 8,
+                "mode": "normal",
+                "changed_at": OBSERVED_AT + timedelta(seconds=20),
+            },
+        )
+
+    elif scenario == "normal":
+        reviewed_fault = reviewed_fault.model_copy(
+            update={"mode": "normal"},
+        )
+        live_fault = reviewed_fault
+
+    elif scenario == "invalid_snapshot":
+        live_fault = reviewed_fault.model_copy(
+            update={"generation": True},
+        )
+
+    if scenario != "missing_binding":
+        inputs.investigation.incident_context["fault_state"] = (
+            reviewed_fault.model_dump(mode="json")
+        )
 
     attempt.plan["actions"].append(
         {
@@ -903,31 +960,33 @@ def test_execution_service_blocks_mismatched_live_fault_generation(
         decided_at=OBSERVED_AT + timedelta(seconds=15),
     )
 
+    if scenario == "future_approval":
+        inputs.approval.decided_at = NOW + timedelta(seconds=1)
+
     def get_fault_state():
         assert harness.dispatcher.execute.call_count == 2
         assert harness.repository.record_action_result.call_count == 2
 
-        for session in harness.sessions[:3]:
+        assert len(harness.sessions) == 3
+
+        for session in harness.sessions:
             session.commit.assert_called_once()
             session.close.assert_called_once()
 
+        if scenario in (
+            "transport_failure",
+            "http_failure",
+            "invalid_response",
+        ):
+            raise FaultStateError(expected_error)
+
         return live_fault
 
-    harness.dispatcher.get_fault_state = Mock(
-        side_effect=get_fault_state,
-    )
+    harness.dispatcher.get_fault_state.side_effect = get_fault_state
 
     execution_id = run_execution(harness)
 
     assert execution_id == inputs.execution_id
-
-    harness.repository.finish.assert_called_once_with(
-        execution_id,
-        status="blocked",
-        finished_at=NOW,
-        error_code="fault_episode_mismatch",
-        verification_result=None,
-    )
 
     harness.dispatcher.get_fault_state.assert_called_once_with()
 
@@ -936,13 +995,44 @@ def test_execution_service_blocks_mismatched_live_fault_generation(
         for invocation in (harness.dispatcher.execute.call_args_list)
     ] == list(DIAGNOSTIC_ACTIONS)
 
-    reset_result = harness.repository.record_action_result.call_args
+    blocked_result = {
+        "action": "reset_demo_fault",
+        "status": "blocked",
+        "error_code": expected_error,
+        "details": {
+            "service_name": "demo-api",
+        },
+    }
 
-    assert reset_result.args == (execution_id,)
-    assert reset_result.kwargs["action_index"] == 2
+    assert harness.repository.record_action_result.call_args_list == [
+        call(
+            execution_id,
+            action_index=0,
+            result=make_action_result("check_service_health"),
+        ),
+        call(
+            execution_id,
+            action_index=1,
+            result=make_action_result("inspect_service_metrics"),
+        ),
+        call(
+            execution_id,
+            action_index=2,
+            result=blocked_result,
+        ),
+    ]
 
-    result = reset_result.kwargs["result"]
+    harness.repository.finish.assert_called_once_with(
+        execution_id,
+        status="blocked",
+        finished_at=NOW,
+        error_code=expected_error,
+        verification_result=None,
+    )
 
-    assert result["action"] == "reset_demo_fault"
-    assert result["status"] == "blocked"
-    assert result["error_code"] == "fault_episode_mismatch"
+    assert len(harness.sessions) == 5
+
+    for session in harness.sessions:
+        session.commit.assert_called_once()
+        session.close.assert_called_once()
+        session.rollback.assert_not_called()
