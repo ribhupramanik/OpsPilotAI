@@ -11,6 +11,8 @@ from pydantic import (
     model_validator,
 )
 
+from app.remediation.fault_client import FaultState
+
 IncidentKind = Literal[
     "target_unavailable",
     "elevated_error_rate",
@@ -97,6 +99,11 @@ class IncidentContext(BaseModel):
     first_observed_at: AwareDatetime
 
     last_observed_at: AwareDatetime
+
+    fault_state: FaultState | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def validate_observation_window(self) -> Self:

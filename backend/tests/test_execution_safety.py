@@ -3,6 +3,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.agents.schemas import IncidentContext
 from app.models import (
     Incident,
     Investigation,
@@ -12,7 +13,9 @@ from app.models import (
 from app.remediation.execution_safety import (
     ExecutionSafetyError,
     validate_execution_eligibility,
+    validate_fault_authorization,
 )
+from app.remediation.fault_client import FaultState
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.schemas import RemediationPlan
 
@@ -599,3 +602,444 @@ def test_execution_safety_rejects_invalid_evidence_record(
         validate_execution_eligibility(**execution_inputs)
 
     assert captured.value.code == "invalid_evidence"
+
+
+AUTHORIZATION_TIME = OBSERVED_AT + timedelta(seconds=60)
+
+
+@pytest.fixture
+def fault_authorization_inputs(execution_inputs):
+    fault = FaultState.model_validate(
+        {
+            "instance_id": str(uuid4()),
+            "generation": 7,
+            "mode": "dependency_failure",
+            "changed_at": (OBSERVED_AT - timedelta(minutes=2)).isoformat(),
+        }
+    )
+
+    execution_inputs["investigation"].incident_context["fault_state"] = (
+        fault.model_dump(mode="json")
+    )
+
+    refresh_fingerprint(execution_inputs)
+
+    return {
+        **execution_inputs,
+        "current_fault": fault,
+        "evaluation_time": AUTHORIZATION_TIME,
+    }
+
+
+def test_fault_authorization_accepts_matching_episode(
+    fault_authorization_inputs,
+):
+    authorized_fault = validate_fault_authorization(**fault_authorization_inputs)
+
+    assert isinstance(authorized_fault, FaultState)
+
+    assert authorized_fault == (fault_authorization_inputs["current_fault"])
+
+
+def test_fault_authorization_rejects_legacy_approval(
+    execution_inputs,
+    fault_authorization_inputs,
+):
+    execution_inputs["investigation"].incident_context.pop("fault_state")
+
+    refresh_fingerprint(execution_inputs)
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(
+            **execution_inputs,
+            current_fault=(fault_authorization_inputs["current_fault"]),
+            evaluation_time=AUTHORIZATION_TIME,
+        )
+
+    assert captured.value.code == "fault_binding_required"
+
+
+def test_fault_authorization_rejects_modified_reviewed_fault(
+    fault_authorization_inputs,
+):
+    investigation = fault_authorization_inputs["investigation"]
+
+    investigation.incident_context["fault_state"]["generation"] = 8
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "review_fingerprint_mismatch"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "different_instance",
+        "new_generation",
+        "different_mode",
+        "different_timestamp",
+    ],
+)
+def test_fault_authorization_rejects_changed_episode(
+    fault_authorization_inputs,
+    scenario,
+):
+    current_fault = fault_authorization_inputs["current_fault"]
+
+    if scenario == "different_instance":
+        overrides = {
+            "instance_id": uuid4(),
+        }
+
+    elif scenario == "new_generation":
+        overrides = {
+            "generation": current_fault.generation + 1,
+        }
+
+    elif scenario == "different_mode":
+        overrides = {
+            "mode": "error_rate",
+        }
+
+    else:
+        overrides = {
+            "changed_at": (current_fault.changed_at + timedelta(seconds=1)),
+        }
+
+    fault_authorization_inputs["current_fault"] = current_fault.model_copy(
+        update=overrides
+    )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "fault_episode_mismatch"
+
+
+def test_fault_authorization_rejects_normal_service(
+    fault_authorization_inputs,
+):
+    current_fault = fault_authorization_inputs["current_fault"]
+
+    normal_fault = current_fault.model_copy(
+        update={"mode": "normal"},
+    )
+
+    fault_authorization_inputs["current_fault"] = normal_fault
+
+    fault_authorization_inputs["investigation"].incident_context["fault_state"] = (
+        normal_fault.model_dump(mode="json")
+    )
+
+    refresh_fingerprint(fault_authorization_inputs)
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "fault_not_active"
+
+
+def test_fault_authorization_rejects_fault_newer_than_incident(
+    fault_authorization_inputs,
+):
+    current_fault = fault_authorization_inputs["current_fault"]
+
+    newer_fault = current_fault.model_copy(
+        update={
+            "changed_at": (OBSERVED_AT + timedelta(seconds=1)),
+        },
+    )
+
+    fault_authorization_inputs["current_fault"] = newer_fault
+
+    fault_authorization_inputs["investigation"].incident_context["fault_state"] = (
+        newer_fault.model_dump(mode="json")
+    )
+
+    refresh_fingerprint(fault_authorization_inputs)
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "fault_newer_than_incident"
+
+
+def test_fault_authorization_rejects_invalid_current_snapshot(
+    fault_authorization_inputs,
+):
+    current_fault = fault_authorization_inputs["current_fault"]
+
+    fault_authorization_inputs["current_fault"] = current_fault.model_copy(
+        update={"generation": True},
+    )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "invalid_fault_state"
+
+
+def test_fault_authorization_rejects_invalid_reviewed_snapshot(
+    fault_authorization_inputs,
+):
+    fault_authorization_inputs["investigation"].incident_context["fault_state"][
+        "generation"
+    ] = -1
+
+    refresh_fingerprint(fault_authorization_inputs)
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "invalid_investigation"
+
+
+@pytest.mark.parametrize(
+    "incident_kind",
+    [
+        "high_latency",
+        "target_unavailable",
+    ],
+)
+def test_fault_authorization_rejects_incompatible_incident(
+    fault_authorization_inputs,
+    incident_kind,
+):
+    fault_authorization_inputs["incident"].incident_kind = incident_kind
+
+    fault_authorization_inputs["investigation"].incident_context["incident_kind"] = (
+        incident_kind
+    )
+
+    refresh_fingerprint(fault_authorization_inputs)
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "fault_incident_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("mode", "incident_kind"),
+    [
+        ("error_rate", "elevated_error_rate"),
+        ("dependency_failure", "elevated_error_rate"),
+        ("high_latency", "high_latency"),
+    ],
+)
+def test_fault_authorization_accepts_compatible_incident(
+    fault_authorization_inputs,
+    mode,
+    incident_kind,
+):
+    current_fault = fault_authorization_inputs["current_fault"].model_copy(
+        update={"mode": mode},
+    )
+
+    fault_authorization_inputs["current_fault"] = current_fault
+
+    fault_authorization_inputs["incident"].incident_kind = incident_kind
+
+    context = fault_authorization_inputs["investigation"].incident_context
+
+    context["incident_kind"] = incident_kind
+
+    context["fault_state"] = current_fault.model_dump(
+        mode="json",
+    )
+
+    refresh_fingerprint(fault_authorization_inputs)
+
+    result = validate_fault_authorization(**fault_authorization_inputs)
+
+    assert result == current_fault
+
+
+def test_fault_authorization_rejects_read_only_plan(
+    fault_authorization_inputs,
+):
+    make_read_only(fault_authorization_inputs)
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "state_change_not_authorized"
+
+
+def test_fault_authorization_rejects_expired_approval(
+    fault_authorization_inputs,
+):
+    approval = fault_authorization_inputs["approval"]
+
+    fault_authorization_inputs["evaluation_time"] = approval.decided_at + timedelta(
+        minutes=10, seconds=1
+    )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "approval_expired"
+
+
+def test_fault_authorization_rejects_stale_investigation(
+    fault_authorization_inputs,
+):
+    evaluation_time = OBSERVED_AT + timedelta(minutes=16)
+
+    fault_authorization_inputs["evaluation_time"] = evaluation_time
+
+    fault_authorization_inputs["approval"].decided_at = evaluation_time - timedelta(
+        seconds=30
+    )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "investigation_expired"
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "future_approval",
+        "approval_before_plan",
+        "plan_before_investigation",
+        "investigation_before_observation",
+        "missing_approval_timestamp",
+        "naive_approval_timestamp",
+        "missing_plan_timestamp",
+        "future_incident_observation",
+        "naive_evaluation_timestamp",
+    ],
+)
+def test_fault_authorization_rejects_invalid_chronology(
+    fault_authorization_inputs,
+    scenario,
+):
+    approval = fault_authorization_inputs["approval"]
+    attempt = fault_authorization_inputs["attempt"]
+    investigation = fault_authorization_inputs["investigation"]
+
+    if scenario == "future_approval":
+        approval.decided_at = AUTHORIZATION_TIME + timedelta(seconds=1)
+
+    elif scenario == "approval_before_plan":
+        approval.decided_at = attempt.created_at - timedelta(seconds=1)
+
+    elif scenario == "plan_before_investigation":
+        attempt.created_at = investigation.created_at - timedelta(seconds=1)
+
+    elif scenario == "investigation_before_observation":
+        investigation.created_at = OBSERVED_AT - timedelta(seconds=1)
+
+    elif scenario == "missing_approval_timestamp":
+        approval.decided_at = None
+
+    elif scenario == "naive_approval_timestamp":
+        approval.decided_at = approval.decided_at.replace(
+            tzinfo=None,
+        )
+
+    elif scenario == "missing_plan_timestamp":
+        attempt.created_at = None
+
+    elif scenario == "future_incident_observation":
+        fault_authorization_inputs["incident"].last_observed_at = (
+            AUTHORIZATION_TIME + timedelta(seconds=1)
+        )
+
+    else:
+        fault_authorization_inputs["evaluation_time"] = AUTHORIZATION_TIME.replace(
+            tzinfo=None
+        )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == ("invalid_authorization_timestamps")
+
+
+def test_fault_authorization_accepts_approval_at_expiry_boundary(
+    fault_authorization_inputs,
+):
+    approval = fault_authorization_inputs["approval"]
+
+    fault_authorization_inputs["evaluation_time"] = approval.decided_at + timedelta(
+        minutes=10
+    )
+
+    result = validate_fault_authorization(**fault_authorization_inputs)
+
+    assert result == fault_authorization_inputs["current_fault"]
+
+
+def test_legacy_context_serialization_excludes_fault_binding(
+    execution_inputs,
+):
+    context = IncidentContext.model_validate(
+        execution_inputs["investigation"].incident_context,
+    )
+
+    assert context.fault_state is None
+
+    assert "fault_state" not in context.model_dump()
+
+    assert "fault_state" not in context.model_dump(
+        mode="json",
+    )
+
+
+def test_bound_context_serialization_preserves_fault_identity(
+    fault_authorization_inputs,
+):
+    context = IncidentContext.model_validate(
+        fault_authorization_inputs["investigation"].incident_context,
+    )
+
+    current_fault = fault_authorization_inputs["current_fault"]
+
+    assert context.fault_state == current_fault
+
+    assert context.model_dump(
+        mode="json",
+    )["fault_state"] == current_fault.model_dump(
+        mode="json",
+    )
+
+
+def test_newer_monitoring_observation_does_not_refresh_authorization(
+    fault_authorization_inputs,
+):
+    evaluation_time = OBSERVED_AT + timedelta(minutes=16)
+
+    fault_authorization_inputs["evaluation_time"] = evaluation_time
+
+    fault_authorization_inputs["incident"].last_observed_at = (
+        evaluation_time - timedelta(seconds=5)
+    )
+
+    fault_authorization_inputs["approval"].decided_at = evaluation_time - timedelta(
+        seconds=30
+    )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        validate_fault_authorization(**fault_authorization_inputs)
+
+    assert captured.value.code == "investigation_expired"
+
+
+def test_fault_authorization_accepts_investigation_expiry_boundary(
+    fault_authorization_inputs,
+):
+    evaluation_time = OBSERVED_AT + timedelta(minutes=15)
+
+    fault_authorization_inputs["evaluation_time"] = evaluation_time
+
+    fault_authorization_inputs["approval"].decided_at = evaluation_time - timedelta(
+        seconds=30
+    )
+
+    result = validate_fault_authorization(**fault_authorization_inputs)
+
+    assert result == fault_authorization_inputs["current_fault"]

@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+
 from app.agents.schemas import (
     EvidenceRecord,
     IncidentContext,
@@ -10,6 +12,7 @@ from app.models import (
     RemediationApproval,
     RemediationAttempt,
 )
+from app.remediation.fault_client import FaultState
 from app.remediation.integrity import (
     FINGERPRINT_VERSION,
     compute_review_fingerprint,
@@ -19,6 +22,15 @@ from app.remediation.policy import (
     RemediationPolicyError,
 )
 from app.remediation.schemas import RemediationPlan
+
+MAX_APPROVAL_AGE = timedelta(minutes=10)
+MAX_INVESTIGATION_AGE = timedelta(minutes=15)
+
+FAULT_INCIDENT_COMPATIBILITY = {
+    "error_rate": "elevated_error_rate",
+    "dependency_failure": "elevated_error_rate",
+    "high_latency": "high_latency",
+}
 
 
 class ExecutionSafetyError(RuntimeError):
@@ -159,3 +171,90 @@ def validate_execution_eligibility(
         raise ExecutionSafetyError("unexpected_approval")
 
     return plan
+
+
+def _is_aware_datetime(value: datetime | None) -> bool:
+    return isinstance(value, datetime) and value.utcoffset() is not None
+
+
+def validate_fault_authorization(
+    *,
+    incident: Incident,
+    investigation: Investigation,
+    attempt: RemediationAttempt,
+    approval: RemediationApproval | None,
+    review_fingerprint: str,
+    current_fault: FaultState,
+    evaluation_time: datetime,
+) -> FaultState:
+    validate_execution_eligibility(
+        incident=incident,
+        investigation=investigation,
+        attempt=attempt,
+        approval=approval,
+        review_fingerprint=review_fingerprint,
+    )
+
+    if attempt.changes_state is not True or approval is None:
+        raise ExecutionSafetyError("state_change_not_authorized")
+
+    context = IncidentContext.model_validate(
+        investigation.incident_context,
+    )
+
+    reviewed_fault = context.fault_state
+
+    if reviewed_fault is None:
+        raise ExecutionSafetyError("fault_binding_required")
+
+    try:
+        current_fault = FaultState.model_validate(
+            current_fault,
+        )
+
+    except ValueError:
+        raise ExecutionSafetyError("invalid_fault_state") from None
+
+    if current_fault != reviewed_fault:
+        raise ExecutionSafetyError("fault_episode_mismatch")
+
+    if current_fault.mode == "normal":
+        raise ExecutionSafetyError("fault_not_active")
+
+    if current_fault.changed_at > context.first_observed_at:
+        raise ExecutionSafetyError("fault_newer_than_incident")
+
+    if FAULT_INCIDENT_COMPATIBILITY.get(current_fault.mode) != context.incident_kind:
+        raise ExecutionSafetyError("fault_incident_mismatch")
+
+    timestamps = (
+        context.last_observed_at,
+        incident.last_observed_at,
+        investigation.created_at,
+        attempt.created_at,
+        approval.decided_at,
+        evaluation_time,
+    )
+
+    if not all(_is_aware_datetime(timestamp) for timestamp in timestamps):
+        raise ExecutionSafetyError("invalid_authorization_timestamps")
+
+    if (
+        not (
+            context.last_observed_at
+            <= investigation.created_at
+            <= attempt.created_at
+            <= approval.decided_at
+            <= evaluation_time
+        )
+        or incident.last_observed_at > evaluation_time
+    ):
+        raise ExecutionSafetyError("invalid_authorization_timestamps")
+
+    if evaluation_time - approval.decided_at > MAX_APPROVAL_AGE:
+        raise ExecutionSafetyError("approval_expired")
+
+    if evaluation_time - context.last_observed_at > MAX_INVESTIGATION_AGE:
+        raise ExecutionSafetyError("investigation_expired")
+
+    return reviewed_fault
