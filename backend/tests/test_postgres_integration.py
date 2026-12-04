@@ -54,7 +54,7 @@ from app.core.operator_config import (
 from app.incidents.detector import IncidentDetector
 from app.incidents.repository import IncidentRepository
 from app.main import create_app
-from app.models import Incident, RemediationExecution
+from app.models import Incident, RemediationExecution, RemediationResetIntent
 from app.models.investigation import Investigation
 from app.models.remediation import RemediationAttempt
 from app.models.remediation_approval import RemediationApproval
@@ -68,8 +68,11 @@ from app.remediation.execution_repository import (
     ExecutionConflictError,
     ExecutionRepository,
 )
+from app.remediation.fault_client import FaultState
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.planner import RemediationPlanner
+from app.remediation.reset_evidence import ResetEvidence
+from app.remediation.reset_intent_repository import ResetIntentRepository
 from app.remediation.schemas import RemediationProposal
 from app.remediation.service import RemediationService
 
@@ -1291,7 +1294,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0006_remediation_executions"
+                == "0007_remediation_reset_intents"
             )
 
         factory = create_session_factory(app_engine)
@@ -1539,7 +1542,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0006_remediation_executions"
+                == "0007_remediation_reset_intents"
             )
 
     finally:
@@ -1642,7 +1645,7 @@ try:
                 "SELECT version_num "
                 "FROM opspilot_migrations.alembic_version"
             )
-         ).scalar_one() == "0006_remediation_executions"
+        ).scalar_one() == "0007_remediation_reset_intents"
 finally:
     engine.dispose()
 
@@ -4987,6 +4990,607 @@ def test_concurrent_execution_repository_operations(
                 assert completed.finished_at is not None
 
                 assert completed.error_code is None
+
+    finally:
+        engine.dispose()
+
+
+def test_reset_intent_migration_lifecycle(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    engine = create_database_engine(settings)
+
+    table_name = "remediation_reset_intents"
+
+    try:
+        command.upgrade(config, "head")
+
+        assert table_name in inspect(engine).get_table_names(schema="opspilot")
+
+        command.downgrade(
+            config,
+            "0006_remediation_executions",
+        )
+
+        tables = inspect(engine).get_table_names(schema="opspilot")
+
+        assert table_name not in tables
+
+        assert "remediation_executions" in tables
+        assert "remediation_approvals" in tables
+
+        command.upgrade(config, "head")
+
+        inspector = inspect(engine)
+
+        assert table_name in inspector.get_table_names(schema="opspilot")
+
+        primary_key = inspector.get_pk_constraint(
+            table_name,
+            schema="opspilot",
+        )
+
+        assert primary_key["constrained_columns"] == ["execution_id"]
+
+        unique_constraints = inspector.get_unique_constraints(
+            table_name,
+            schema="opspilot",
+        )
+
+        assert any(
+            constraint["column_names"]
+            == [
+                "fault_instance_id",
+                "fault_generation",
+            ]
+            for constraint in unique_constraints
+        )
+
+        foreign_keys = inspector.get_foreign_keys(
+            table_name,
+            schema="opspilot",
+        )
+
+        assert any(
+            key["referred_table"] == "remediation_executions"
+            and key["options"].get("ondelete") == "RESTRICT"
+            for key in foreign_keys
+        )
+
+        with engine.connect() as connection:
+            trigger = connection.scalar(
+                text(
+                    """
+                    SELECT pg_get_triggerdef(oid)
+                    FROM pg_trigger
+                    WHERE tgrelid =
+                        'opspilot.remediation_reset_intents'::regclass
+                    AND tgname =
+                        'prevent_reset_intent_mutation'
+                    """
+                )
+            )
+
+            assert trigger is not None
+
+            for operation in (
+                "BEFORE",
+                "UPDATE",
+                "DELETE",
+                "TRUNCATE",
+                "FOR EACH STATEMENT",
+            ):
+                assert operation in trigger
+
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "first_commits",
+    [True, False],
+)
+def test_concurrent_reset_intent_reservation(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+    first_commits,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    observed_at = datetime.now(UTC) - timedelta(seconds=30)
+
+    fault = FaultState(
+        instance_id=uuid4(),
+        generation=7,
+        mode="dependency_failure",
+        changed_at=observed_at - timedelta(minutes=2),
+    )
+
+    plan = {
+        "summary": "Recover the sandbox dependency failure",
+        "actions": [
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Inspect and recover the sandbox",
+                "evidence_ids": ["E1"],
+            }
+            for action in (
+                "check_service_health",
+                "inspect_service_metrics",
+                "reset_demo_fault",
+            )
+        ],
+        "limitations": [
+            "Synthetic integration verification only",
+        ],
+    }
+
+    diagnostic_results = [
+        {
+            "action": "check_service_health",
+            "status": "succeeded",
+            "details": {
+                "service_name": "demo-api",
+                "health_endpoint_ok": True,
+            },
+        },
+        {
+            "action": "inspect_service_metrics",
+            "status": "succeeded",
+            "details": {
+                "service_name": "demo-api",
+                "collection_status": "available",
+            },
+        },
+    ]
+
+    execution_ids = []
+
+    first_ready = Event()
+    second_ready = Event()
+    release_first = Event()
+
+    backend_pids = {}
+
+    try:
+        with session_scope(factory) as session:
+            incident = Incident(
+                id=uuid4(),
+                title="Synthetic reset intention incident",
+                description="Verify fault episode reservation",
+                service_name="demo-api",
+                severity="critical",
+                status="resolved",
+                incident_kind="elevated_error_rate",
+                first_observed_at=observed_at,
+                last_observed_at=observed_at,
+            )
+
+            session.add(incident)
+            session.flush()
+
+            investigation = Investigation(
+                id=uuid4(),
+                incident_id=incident.id,
+                model_name="openai/gpt-oss-20b",
+                status="completed",
+                incident_context={
+                    "incident_id": str(incident.id),
+                    "service_name": "demo-api",
+                    "incident_kind": "elevated_error_rate",
+                    "severity": "critical",
+                    "title": incident.title,
+                    "first_observed_at": observed_at.isoformat(),
+                    "last_observed_at": observed_at.isoformat(),
+                    "fault_state": fault.model_dump(mode="json"),
+                },
+                report={
+                    "status": "completed",
+                    "summary": "Synthetic workload failure",
+                    "hypotheses": [
+                        {
+                            "statement": "Dependency failure is possible",
+                            "confidence": "high",
+                            "evidence_ids": ["E1"],
+                        }
+                    ],
+                    "recommended_actions": [
+                        "Inspect operational evidence",
+                    ],
+                    "limitations": [
+                        "Synthetic integration verification",
+                    ],
+                },
+                evidence=[
+                    {
+                        "evidence_id": "E1",
+                        "source": "prometheus",
+                        "observed_at": observed_at.isoformat(),
+                        "summary": "error_rate_percent=100%",
+                    }
+                ],
+                tool_calls_used=1,
+                error_code=None,
+                error_stage=None,
+            )
+
+            session.add(investigation)
+            session.flush()
+
+            for _ in range(2):
+                attempt = RemediationAttempt(
+                    id=uuid4(),
+                    investigation_id=investigation.id,
+                    model_name="openai/gpt-oss-20b",
+                    status="planned",
+                    plan=plan,
+                    abstention=None,
+                    risk_level="medium",
+                    changes_state=True,
+                    requires_approval=True,
+                    error_code=None,
+                )
+
+                session.add(attempt)
+                session.flush()
+
+                fingerprint = compute_review_fingerprint(
+                    attempt=attempt,
+                    investigation=investigation,
+                )
+
+                approval = RemediationApproval(
+                    id=uuid4(),
+                    remediation_attempt_id=attempt.id,
+                    reviewer_id="integration-operator",
+                    decision="approved",
+                    reason="Synthetic reservation verification",
+                    review_fingerprint=fingerprint,
+                    fingerprint_version=1,
+                )
+
+                session.add(approval)
+                session.flush()
+
+                repository = ExecutionRepository(session)
+
+                execution_id = repository.reserve(
+                    attempt=attempt,
+                    approval_id=approval.id,
+                    operator_id="integration-operator",
+                    review_fingerprint=fingerprint,
+                )
+
+                repository.claim(
+                    execution_id,
+                    started_at=datetime.now(UTC),
+                )
+
+                for index, result in enumerate(diagnostic_results):
+                    repository.record_action_result(
+                        execution_id,
+                        action_index=index,
+                        result=result,
+                    )
+
+                execution_ids.append(execution_id)
+
+            session.commit()
+
+        evaluated_at = datetime.now(UTC)
+
+        evidence = ResetEvidence(
+            fault=fault,
+            evaluation_time=evaluated_at,
+            scraped_at=evaluated_at - timedelta(seconds=5),
+            target_instance="demo-api:8000",
+            minimum_sample_count=12,
+            availability=1.0,
+            request_rate=5.0,
+            error_rate_percent=100.0,
+            p95_latency_seconds=0.25,
+        )
+
+        def first_worker():
+            with session_scope(factory) as session:
+                backend_pids["first"] = session.scalar(text("SELECT pg_backend_pid()"))
+
+                reserved_id = ResetIntentRepository(session).record_intent(
+                    execution_ids[0],
+                    evidence=evidence,
+                    intended_at=datetime.now(UTC),
+                )
+
+                first_ready.set()
+
+                assert release_first.wait(timeout=25)
+
+                if first_commits:
+                    session.commit()
+
+                else:
+                    session.rollback()
+
+                return reserved_id
+
+        def second_worker():
+            with session_scope(factory) as session:
+                session.execute(text("SET LOCAL statement_timeout = '20s'"))
+
+                backend_pids["second"] = session.scalar(text("SELECT pg_backend_pid()"))
+
+                second_ready.set()
+
+                try:
+                    reserved_id = ResetIntentRepository(session).record_intent(
+                        execution_ids[1],
+                        evidence=evidence,
+                        intended_at=datetime.now(UTC),
+                    )
+
+                except ExecutionConflictError as error:
+                    assert session.scalar(text("SELECT 1")) == 1
+
+                    return (
+                        "conflict",
+                        str(error),
+                    )
+
+                session.commit()
+
+                return (
+                    "succeeded",
+                    reserved_id,
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_future = executor.submit(first_worker)
+
+            try:
+                assert first_ready.wait(timeout=10)
+
+                second_future = executor.submit(second_worker)
+
+                assert second_ready.wait(timeout=10)
+
+                assert backend_pids["first"] != backend_pids["second"]
+
+                blocked = False
+
+                deadline = monotonic() + 8
+
+                with session_scope(factory) as observer:
+                    while monotonic() < deadline:
+                        blocked = observer.scalar(
+                            text(
+                                "SELECT :first_pid = ANY(pg_blocking_pids(:second_pid))"
+                            ),
+                            {
+                                "first_pid": backend_pids["first"],
+                                "second_pid": backend_pids["second"],
+                            },
+                        )
+
+                        if blocked:
+                            break
+
+                        sleep(0.05)
+
+                assert blocked, (
+                    "Second reset intention did not block on the first reservation"
+                )
+
+                assert not second_future.done()
+
+            finally:
+                release_first.set()
+
+            first_result = first_future.result(timeout=25)
+
+            second_outcome, second_result = second_future.result(timeout=25)
+
+        assert first_result == execution_ids[0]
+
+        if first_commits:
+            assert second_outcome == "conflict"
+
+            assert second_result == ("Reset intention already reserved")
+
+            winning_execution_id = execution_ids[0]
+
+        else:
+            assert second_outcome == "succeeded"
+
+            assert second_result == execution_ids[1]
+
+            winning_execution_id = execution_ids[1]
+
+        with session_scope(factory) as session:
+            intentions = session.scalars(
+                select(RemediationResetIntent).where(
+                    RemediationResetIntent.fault_instance_id == fault.instance_id,
+                    RemediationResetIntent.fault_generation == fault.generation,
+                )
+            ).all()
+
+            assert len(intentions) == 1
+
+            persisted = intentions[0]
+
+            assert persisted.execution_id == winning_execution_id
+
+            assert persisted.action_index == 2
+            assert persisted.fault_mode == fault.mode
+
+            assert persisted.fault_changed_at == fault.changed_at
+
+            assert persisted.evidence_evaluated_at == evidence.evaluation_time
+
+            assert persisted.scraped_at == (evidence.scraped_at)
+
+            assert persisted.evidence_snapshot == {
+                "target_instance": evidence.target_instance,
+                "minimum_sample_count": evidence.minimum_sample_count,
+                "availability": evidence.availability,
+                "request_rate": evidence.request_rate,
+                "error_rate_percent": evidence.error_rate_percent,
+                "p95_latency_seconds": evidence.p95_latency_seconds,
+            }
+
+            for execution_id in execution_ids:
+                execution = session.get(
+                    RemediationExecution,
+                    execution_id,
+                )
+
+                assert execution is not None
+                assert execution.status == "running"
+
+                assert execution.action_results == (diagnostic_results)
+
+            for statement in (
+                """
+                UPDATE opspilot.remediation_reset_intents
+                SET action_index = 3
+                WHERE execution_id = :execution_id
+                """,
+                """
+                DELETE FROM opspilot.remediation_reset_intents
+                WHERE execution_id = :execution_id
+                """,
+            ):
+                with pytest.raises(DBAPIError) as captured:
+                    with session.begin_nested():
+                        session.execute(
+                            text(statement),
+                            {"execution_id": (winning_execution_id)},
+                        )
+
+                assert captured.value.orig.sqlstate == "55000"
+
+            with pytest.raises(DBAPIError) as captured:
+                with session.begin_nested():
+                    session.execute(
+                        text("TRUNCATE TABLE opspilot.remediation_reset_intents")
+                    )
+
+            assert captured.value.orig.sqlstate in (
+                "55000",
+                "42501",
+            )
+
+            intent_table = RemediationResetIntent.__table__
+
+            duplicate_values = {
+                column.name: getattr(persisted, column.name)
+                for column in intent_table.columns
+            }
+
+            duplicate_values["fault_generation"] += 1
+
+            with pytest.raises(IntegrityError) as captured:
+                with session.begin_nested():
+                    session.execute(intent_table.insert().values(**duplicate_values))
+
+            assert captured.value.orig.sqlstate == "23505"
+
+            losing_execution_id = next(
+                execution_id
+                for execution_id in execution_ids
+                if execution_id != winning_execution_id
+            )
+
+            candidate_values = {
+                **duplicate_values,
+                "execution_id": losing_execution_id,
+            }
+
+            for overrides in (
+                {"fault_generation": 0},
+                {"fault_mode": "normal"},
+                {"action_index": 1},
+                {"evidence_snapshot": []},
+                {
+                    "scraped_at": (persisted.intended_at - timedelta(seconds=16)),
+                },
+            ):
+                with pytest.raises(IntegrityError) as captured:
+                    with session.begin_nested():
+                        session.execute(
+                            intent_table.insert().values(
+                                **{
+                                    **candidate_values,
+                                    **overrides,
+                                }
+                            )
+                        )
+
+                assert captured.value.orig.sqlstate == "23514"
+
+            assert session.scalar(text("SELECT 1")) == 1
+
+            session.refresh(persisted)
+
+            assert persisted.action_index == 2
+
+            assert persisted.fault_generation == (fault.generation)
+
+            session.commit()
 
     finally:
         engine.dispose()
