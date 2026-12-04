@@ -420,8 +420,21 @@ def test_execution_service_enforces_eligibility(
     harness.sessions[0].commit.assert_not_called()
 
 
-def test_execution_service_blocks_reset_dispatch_until_enabled(
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("matching", "state_change_execution_unavailable"),
+        ("generation", "reset_evidence_fault_mismatch"),
+        ("instance", "reset_evidence_fault_mismatch"),
+        ("mode", "reset_evidence_fault_mismatch"),
+        ("changed_at", "reset_evidence_fault_mismatch"),
+        ("missing_evidence", "invalid_reset_evidence"),
+    ],
+)
+def test_execution_service_validates_reset_evidence_binding(
     harness,
+    scenario,
+    expected_error,
 ):
     inputs = harness.inputs
     attempt = inputs.attempt
@@ -470,8 +483,48 @@ def test_execution_service_blocks_reset_dispatch_until_enabled(
         inputs.investigation.incident_context["fault_state"],
     )
 
-    harness.dispatcher.collect_reset_evidence.return_value = Mock(
-        spec=ResetEvidence,
+    reviewed_fault = FaultState.model_validate(
+        inputs.investigation.incident_context["fault_state"],
+    )
+
+    evidence_fault = reviewed_fault
+
+    if scenario == "generation":
+        evidence_fault = reviewed_fault.model_copy(
+            update={"generation": reviewed_fault.generation + 1},
+        )
+
+    elif scenario == "instance":
+        evidence_fault = reviewed_fault.model_copy(
+            update={"instance_id": uuid4()},
+        )
+
+    elif scenario == "mode":
+        evidence_fault = reviewed_fault.model_copy(
+            update={"mode": "dependency_failure"},
+        )
+
+    elif scenario == "changed_at":
+        evidence_fault = reviewed_fault.model_copy(
+            update={
+                "changed_at": (reviewed_fault.changed_at + timedelta(seconds=1)),
+            },
+        )
+
+    evidence = ResetEvidence(
+        fault=evidence_fault,
+        evaluation_time=NOW,
+        scraped_at=NOW - timedelta(seconds=5),
+        target_instance="demo-api:8000",
+        minimum_sample_count=12,
+        availability=1.0,
+        request_rate=5.0,
+        error_rate_percent=50.0,
+        p95_latency_seconds=0.25,
+    )
+
+    harness.dispatcher.collect_reset_evidence.return_value = (
+        None if scenario == "missing_evidence" else evidence
     )
 
     execution_id = run_execution(harness)
@@ -509,7 +562,7 @@ def test_execution_service_blocks_reset_dispatch_until_enabled(
     blocked_result = {
         "action": "reset_demo_fault",
         "status": "blocked",
-        "error_code": "state_change_execution_unavailable",
+        "error_code": expected_error,
         "details": {
             "service_name": "demo-api",
         },
@@ -537,7 +590,7 @@ def test_execution_service_blocks_reset_dispatch_until_enabled(
         execution_id,
         status="blocked",
         finished_at=NOW,
-        error_code="state_change_execution_unavailable",
+        error_code=expected_error,
         verification_result=None,
     )
 

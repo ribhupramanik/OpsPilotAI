@@ -21,6 +21,7 @@ from app.remediation.execution_safety import (
 )
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.fault_client import FaultStateError
+from app.remediation.reset_evidence import ResetEvidence
 
 
 class ExecutionService:
@@ -126,10 +127,20 @@ class ExecutionService:
                         evaluation_time=self._clock(),
                     )
 
-                    self._dispatcher.collect_reset_evidence(
+                    evidence = self._dispatcher.collect_reset_evidence(
                         authorized_fault=authorized_fault,
                         evaluation_time=self._clock(),
                     )
+
+                    if not isinstance(evidence, ResetEvidence):
+                        raise ExecutionSafetyError(
+                            "invalid_reset_evidence",
+                        )
+
+                    if evidence.fault != authorized_fault:
+                        raise ExecutionSafetyError(
+                            "reset_evidence_fault_mismatch",
+                        )
 
                 except (ExecutionSafetyError, FaultStateError) as exc:
                     error_code = exc.code
