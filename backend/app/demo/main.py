@@ -2,18 +2,24 @@ import os
 from secrets import compare_digest
 from time import sleep
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import (
     APIRouter,
+    Depends,
     FastAPI,
     Header,
     HTTPException,
     Path,
     Response,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.demo.faults import FaultController, FaultMode
+from app.demo.faults import (
+    FaultController,
+    FaultMode,
+    FaultSnapshot,
+)
 from app.demo.metrics import DemoMetrics, MeasuredOrderRoute
 from app.middleware.http_logging import HTTPLoggingMiddleware
 from app.middleware.request_id import RequestIDMiddleware
@@ -28,6 +34,13 @@ class OrderResponse(BaseModel):
 
 class FaultConfiguration(BaseModel):
     mode: FaultMode
+
+
+class FaultResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instance_id: UUID
+    generation: Annotated[int, Field(strict=True, ge=0)]
 
 
 ORDERS = {
@@ -65,29 +78,12 @@ def create_demo_app(
         route_class=MeasuredOrderRoute,
     )
 
-    @application.get("/metrics", include_in_schema=False)
-    def metrics() -> Response:
-        return application.state.demo_metrics.response()
-
-    @application.get("/health")
-    def health() -> dict[str, str]:
-        return {
-            "service": "demo-api",
-            "status": "healthy",
-        }
-
-    @application.post(
-        "/internal/faults",
-        response_model=FaultConfiguration,
-        include_in_schema=False,
-    )
-    def configure_faults(
-        configuration: FaultConfiguration,
+    def require_fault_token(
         token: Annotated[
             str | None,
             Header(alias="X-Demo-Fault-Token"),
         ] = None,
-    ) -> FaultConfiguration:
+    ) -> None:
         if not fault_token:
             raise HTTPException(
                 status_code=404,
@@ -103,9 +99,64 @@ def create_demo_app(
                 detail="Forbidden",
             )
 
+    @application.get("/metrics", include_in_schema=False)
+    def metrics() -> Response:
+        return application.state.demo_metrics.response()
+
+    @application.get("/health")
+    def health() -> dict[str, str]:
+        return {
+            "service": "demo-api",
+            "status": "healthy",
+        }
+
+    @application.post(
+        "/internal/faults",
+        response_model=FaultConfiguration,
+        include_in_schema=False,
+        dependencies=[Depends(require_fault_token)],
+    )
+    def configure_faults(
+        configuration: FaultConfiguration,
+    ) -> FaultConfiguration:
         faults.set_mode(configuration.mode)
 
         return configuration
+
+    @application.get(
+        "/internal/faults/state",
+        response_model=FaultSnapshot,
+        include_in_schema=False,
+        dependencies=[Depends(require_fault_token)],
+    )
+    def get_fault_state(
+        response: Response,
+    ) -> FaultSnapshot:
+        response.headers["Cache-Control"] = "no-store"
+
+        return faults.snapshot()
+
+    @application.post(
+        "/internal/faults/reset",
+        response_model=FaultSnapshot,
+        include_in_schema=False,
+        dependencies=[Depends(require_fault_token)],
+    )
+    def reset_fault(
+        request: FaultResetRequest,
+    ) -> FaultSnapshot:
+        snapshot = faults.reset_if_current(
+            instance_id=request.instance_id,
+            generation=request.generation,
+        )
+
+        if snapshot is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Fault state no longer matches",
+            )
+
+        return snapshot
 
     @orders_router.get(
         "/orders/{order_id}",
