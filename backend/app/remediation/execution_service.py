@@ -25,6 +25,7 @@ from app.remediation.reset_evidence import (
     ResetEvidence,
     validate_reset_evidence_freshness,
 )
+from app.remediation.reset_intent_repository import ResetIntentRepository
 
 
 class ExecutionService:
@@ -158,9 +159,21 @@ class ExecutionService:
                                     "approval_identity_mismatch",
                                 )
 
+                            intended_at = self._clock()
+
                             validate_reset_evidence_freshness(
                                 evidence,
-                                evaluation_time=self._clock(),
+                                evaluation_time=intended_at,
+                            )
+
+                            intent_repository = ResetIntentRepository(
+                                session,
+                            )
+
+                            intent_repository.record_intent(
+                                execution_id,
+                                evidence=evidence,
+                                intended_at=intended_at,
                             )
 
                             session.commit()
