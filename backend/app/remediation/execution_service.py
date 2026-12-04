@@ -116,13 +116,18 @@ class ExecutionService:
                 try:
                     current_fault = self._dispatcher.get_fault_state()
 
-                    validate_fault_authorization(
+                    authorized_fault = validate_fault_authorization(
                         incident=incident,
                         investigation=investigation,
                         attempt=attempt,
                         approval=approval,
                         review_fingerprint=request.review_fingerprint,
                         current_fault=current_fault,
+                        evaluation_time=self._clock(),
+                    )
+
+                    self._dispatcher.collect_reset_evidence(
+                        authorized_fault=authorized_fault,
                         evaluation_time=self._clock(),
                     )
 
@@ -137,6 +142,7 @@ class ExecutionService:
                         "service_name": action.target_service,
                     },
                 }
+
             else:
                 result = self._dispatcher.execute(
                     action,
