@@ -21,7 +21,10 @@ from app.remediation.execution_safety import (
 )
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.fault_client import FaultStateError
-from app.remediation.reset_evidence import ResetEvidence
+from app.remediation.reset_evidence import (
+    ResetEvidence,
+    validate_reset_evidence_freshness,
+)
 
 
 class ExecutionService:
@@ -141,6 +144,11 @@ class ExecutionService:
                         raise ExecutionSafetyError(
                             "reset_evidence_fault_mismatch",
                         )
+
+                    validate_reset_evidence_freshness(
+                        evidence,
+                        evaluation_time=self._clock(),
+                    )
 
                 except (ExecutionSafetyError, FaultStateError) as exc:
                     error_code = exc.code

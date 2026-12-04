@@ -225,10 +225,12 @@ def harness(
 
     dispatcher.execute.side_effect = execute_action
 
+    clock = Mock(return_value=NOW)
+
     service = ExecutionService(
         session_factory=factory,
         dispatcher=dispatcher,
-        clock=lambda: NOW,
+        clock=clock,
     )
 
     return SimpleNamespace(
@@ -240,6 +242,7 @@ def harness(
         factory=factory,
         sessions=sessions,
         commit_failures=commit_failures,
+        clock=clock,
     )
 
 
@@ -429,6 +432,9 @@ def test_execution_service_enforces_eligibility(
         ("mode", "reset_evidence_fault_mismatch"),
         ("changed_at", "reset_evidence_fault_mismatch"),
         ("missing_evidence", "invalid_reset_evidence"),
+        ("freshness_boundary", "state_change_execution_unavailable"),
+        ("expired_after_collection", "reset_evidence_expired"),
+        ("future_evaluation", "invalid_evidence_timestamp"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -511,9 +517,21 @@ def test_execution_service_validates_reset_evidence_binding(
             },
         )
 
+    completed_at = NOW
+    evidence_evaluation_time = NOW
+
+    if scenario == "freshness_boundary":
+        completed_at = NOW + timedelta(seconds=10)
+
+    elif scenario == "expired_after_collection":
+        completed_at = NOW + timedelta(seconds=11)
+
+    elif scenario == "future_evaluation":
+        evidence_evaluation_time = NOW + timedelta(seconds=1)
+
     evidence = ResetEvidence(
         fault=evidence_fault,
-        evaluation_time=NOW,
+        evaluation_time=evidence_evaluation_time,
         scraped_at=NOW - timedelta(seconds=5),
         target_instance="demo-api:8000",
         minimum_sample_count=12,
@@ -523,9 +541,15 @@ def test_execution_service_validates_reset_evidence_binding(
         p95_latency_seconds=0.25,
     )
 
-    harness.dispatcher.collect_reset_evidence.return_value = (
-        None if scenario == "missing_evidence" else evidence
-    )
+    def collect_evidence(*, authorized_fault, evaluation_time):
+        assert authorized_fault == reviewed_fault
+        assert evaluation_time == NOW
+
+        harness.clock.return_value = completed_at
+
+        return None if scenario == "missing_evidence" else evidence
+
+    harness.dispatcher.collect_reset_evidence.side_effect = collect_evidence
 
     execution_id = run_execution(harness)
 
@@ -589,7 +613,7 @@ def test_execution_service_validates_reset_evidence_binding(
     harness.repository.finish.assert_called_once_with(
         execution_id,
         status="blocked",
-        finished_at=NOW,
+        finished_at=completed_at,
         error_code=expected_error,
         verification_result=None,
     )
