@@ -486,6 +486,12 @@ def test_execution_service_enforces_eligibility(
         ("replaced_approval", "approval_identity_mismatch"),
         ("lock_freshness_boundary", "state_change_execution_unavailable"),
         ("expired_during_lock", "reset_evidence_expired"),
+        ("intent_not_ready", "execution_not_ready_for_reset"),
+        ("intent_invalid_evidence", "invalid_reset_intent_evidence"),
+        ("intent_conflict", "Synthetic reset intent conflict"),
+        ("intent_missing_execution", "Execution not found"),
+        ("intent_insert_failure", "Synthetic intent insert failure"),
+        ("intent_commit_failure", "Sensitive database failure"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -677,9 +683,81 @@ def test_execution_service_validates_reset_evidence_binding(
 
         harness.repository.finish.assert_not_called()
 
+        if scenario in (
+            "intent_not_ready",
+            "intent_invalid_evidence",
+        ):
+            raise ExecutionSafetyError(expected_error)
+
+        if scenario == "intent_conflict":
+            raise ExecutionConflictError(expected_error)
+
+        if scenario == "intent_missing_execution":
+            raise LookupError(expected_error)
+
+        if scenario == "intent_insert_failure":
+            raise SQLAlchemyError(expected_error)
+
         return execution_id
 
     harness.intent_repository.record_intent.side_effect = record_intent
+
+    if scenario == "intent_commit_failure":
+        harness.commit_failures.add(3)
+
+    propagated_errors = {
+        "intent_conflict": ExecutionConflictError,
+        "intent_missing_execution": LookupError,
+        "intent_insert_failure": SQLAlchemyError,
+        "intent_commit_failure": SQLAlchemyError,
+    }
+
+    if scenario in propagated_errors:
+        with pytest.raises(
+            propagated_errors[scenario],
+            match=expected_error,
+        ):
+            run_execution(harness)
+
+        assert len(harness.sessions) == 4
+
+        authorization_session = harness.sessions[3]
+
+        harness.intent_repository_constructor.assert_called_once_with(
+            authorization_session,
+        )
+
+        harness.intent_repository.record_intent.assert_called_once_with(
+            inputs.execution_id,
+            evidence=evidence,
+            intended_at=finished_at,
+        )
+
+        if scenario == "intent_commit_failure":
+            authorization_session.commit.assert_called_once()
+        else:
+            authorization_session.commit.assert_not_called()
+
+        authorization_session.rollback.assert_called_once()
+        authorization_session.close.assert_called_once()
+
+        assert [
+            invocation.args[0].action
+            for invocation in harness.dispatcher.execute.call_args_list
+        ] == list(DIAGNOSTIC_ACTIONS)
+
+        assert harness.repository.record_action_result.call_args_list == [
+            call(
+                inputs.execution_id,
+                action_index=index,
+                result=make_action_result(action),
+            )
+            for index, action in enumerate(DIAGNOSTIC_ACTIONS)
+        ]
+
+        harness.repository.finish.assert_not_called()
+
+        return
 
     execution_id = run_execution(harness)
 
@@ -815,7 +893,11 @@ def test_execution_service_validates_reset_evidence_binding(
         authorization_session.commit.assert_called_once()
         authorization_session.close.assert_called_once()
 
-    elif harness.authorization_overrides or scenario == "expired_during_lock":
+    elif harness.authorization_overrides or scenario in (
+        "expired_during_lock",
+        "intent_not_ready",
+        "intent_invalid_evidence",
+    ):
         assert len(harness.sessions) == 6
 
         authorization_session = harness.sessions[3]
@@ -829,7 +911,13 @@ def test_execution_service_validates_reset_evidence_binding(
 
     for index, session in enumerate(harness.sessions):
         if index == 3 and (
-            harness.authorization_overrides or scenario == "expired_during_lock"
+            harness.authorization_overrides
+            or scenario
+            in (
+                "expired_during_lock",
+                "intent_not_ready",
+                "intent_invalid_evidence",
+            )
         ):
             session.commit.assert_not_called()
             session.rollback.assert_called_once()
@@ -839,7 +927,21 @@ def test_execution_service_validates_reset_evidence_binding(
 
         session.close.assert_called_once()
 
-    if scenario not in (
+    if scenario in (
+        "intent_not_ready",
+        "intent_invalid_evidence",
+    ):
+        harness.intent_repository_constructor.assert_called_once_with(
+            harness.sessions[3],
+        )
+
+        harness.intent_repository.record_intent.assert_called_once_with(
+            execution_id,
+            evidence=evidence,
+            intended_at=finished_at,
+        )
+
+    elif scenario not in (
         "matching",
         "freshness_boundary",
         "lock_freshness_boundary",

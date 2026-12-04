@@ -127,10 +127,10 @@ class ExecutionService:
                         evaluation_time=self._clock(),
                     )
 
-                    try:
-                        with session_scope(
-                            self._session_factory,
-                        ) as session:
+                    with session_scope(
+                        self._session_factory,
+                    ) as session:
+                        try:
                             (
                                 refreshed_attempt,
                                 refreshed_investigation,
@@ -141,47 +141,47 @@ class ExecutionService:
                                 attempt_id,
                             )
 
-                            validate_fault_authorization(
-                                incident=refreshed_incident,
-                                investigation=refreshed_investigation,
-                                attempt=refreshed_attempt,
-                                approval=refreshed_approval,
-                                review_fingerprint=request.review_fingerprint,
-                                current_fault=authorized_fault,
-                                evaluation_time=self._clock(),
+                        except LookupError:
+                            raise ExecutionSafetyError(
+                                "authorization_record_missing",
+                            ) from None
+
+                        validate_fault_authorization(
+                            incident=refreshed_incident,
+                            investigation=refreshed_investigation,
+                            attempt=refreshed_attempt,
+                            approval=refreshed_approval,
+                            review_fingerprint=request.review_fingerprint,
+                            current_fault=authorized_fault,
+                            evaluation_time=self._clock(),
+                        )
+
+                        if (
+                            refreshed_approval is None
+                            or refreshed_approval.id != reserved_approval_id
+                        ):
+                            raise ExecutionSafetyError(
+                                "approval_identity_mismatch",
                             )
 
-                            if (
-                                refreshed_approval is None
-                                or refreshed_approval.id != reserved_approval_id
-                            ):
-                                raise ExecutionSafetyError(
-                                    "approval_identity_mismatch",
-                                )
+                        intended_at = self._clock()
 
-                            intended_at = self._clock()
+                        validate_reset_evidence_freshness(
+                            evidence,
+                            evaluation_time=intended_at,
+                        )
 
-                            validate_reset_evidence_freshness(
-                                evidence,
-                                evaluation_time=intended_at,
-                            )
+                        intent_repository = ResetIntentRepository(
+                            session,
+                        )
 
-                            intent_repository = ResetIntentRepository(
-                                session,
-                            )
+                        intent_repository.record_intent(
+                            execution_id,
+                            evidence=evidence,
+                            intended_at=intended_at,
+                        )
 
-                            intent_repository.record_intent(
-                                execution_id,
-                                evidence=evidence,
-                                intended_at=intended_at,
-                            )
-
-                            session.commit()
-
-                    except LookupError:
-                        raise ExecutionSafetyError(
-                            "authorization_record_missing",
-                        ) from None
+                        session.commit()
 
                 except (ExecutionSafetyError, FaultStateError) as exc:
                     error_code = exc.code
