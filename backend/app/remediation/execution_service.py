@@ -1,0 +1,189 @@
+from collections.abc import Callable
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.database import session_scope
+from app.models import (
+    Incident,
+    Investigation,
+    RemediationApproval,
+    RemediationAttempt,
+)
+from app.remediation.action_dispatcher import ActionDispatcher
+from app.remediation.execution_repository import ExecutionRepository
+from app.remediation.execution_safety import (
+    ExecutionSafetyError,
+    validate_execution_eligibility,
+)
+from app.remediation.execution_schemas import ExecutionRequest
+
+
+class ExecutionService:
+    def __init__(
+        self,
+        *,
+        session_factory: sessionmaker[Session],
+        dispatcher: ActionDispatcher,
+        clock: Callable[[], datetime],
+    ) -> None:
+        self._session_factory = session_factory
+        self._dispatcher = dispatcher
+        self._clock = clock
+
+    def run(
+        self,
+        *,
+        attempt_id: UUID,
+        request: ExecutionRequest,
+        operator_id: str,
+    ) -> UUID:
+        request = ExecutionRequest.model_validate(
+            request.model_dump(warnings=False),
+        )
+
+        with session_scope(self._session_factory) as session:
+            attempt = session.get(
+                RemediationAttempt,
+                attempt_id,
+                with_for_update=True,
+                populate_existing=True,
+            )
+
+            if attempt is None:
+                raise LookupError("Remediation attempt not found")
+
+            investigation = session.get(
+                Investigation,
+                attempt.investigation_id,
+                with_for_update=True,
+                populate_existing=True,
+            )
+
+            if investigation is None:
+                raise LookupError("Investigation not found")
+
+            incident = session.get(
+                Incident,
+                investigation.incident_id,
+                with_for_update=True,
+                populate_existing=True,
+            )
+
+            if incident is None:
+                raise LookupError("Incident not found")
+
+            approval = session.scalar(
+                select(RemediationApproval).where(
+                    RemediationApproval.remediation_attempt_id == attempt.id
+                )
+            )
+
+            plan = validate_execution_eligibility(
+                incident=incident,
+                investigation=investigation,
+                attempt=attempt,
+                approval=approval,
+                review_fingerprint=request.review_fingerprint,
+            )
+
+            if attempt.changes_state:
+                raise ExecutionSafetyError("state_change_execution_unavailable")
+
+            repository = ExecutionRepository(session)
+
+            execution_id = repository.reserve(
+                attempt=attempt,
+                approval_id=None,
+                operator_id=operator_id,
+                review_fingerprint=request.review_fingerprint,
+            )
+
+            repository.claim(
+                execution_id,
+                started_at=self._clock(),
+            )
+
+            session.commit()
+
+        final_status = "succeeded"
+        final_error_code = None
+
+        for index, action in enumerate(plan.actions):
+            result = self._dispatcher.execute(
+                action,
+                evaluation_time=self._clock(),
+            )
+
+            self._validate_action_result(
+                result=result,
+                expected_action=action.action,
+            )
+
+            with session_scope(self._session_factory) as session:
+                repository = ExecutionRepository(session)
+
+                repository.record_action_result(
+                    execution_id,
+                    action_index=index,
+                    result=result,
+                )
+
+                session.commit()
+
+            if result["status"] != "succeeded":
+                final_status = result["status"]
+                final_error_code = result["error_code"]
+
+                break
+
+        with session_scope(self._session_factory) as session:
+            repository = ExecutionRepository(session)
+
+            repository.finish(
+                execution_id,
+                status=final_status,
+                finished_at=self._clock(),
+                error_code=final_error_code,
+                verification_result=None,
+            )
+
+            session.commit()
+
+        return execution_id
+
+    @staticmethod
+    def _validate_action_result(
+        *,
+        result: dict,
+        expected_action: str,
+    ) -> None:
+        if (
+            not isinstance(result, dict)
+            or result.get("action") != expected_action
+            or result.get("status")
+            not in (
+                "succeeded",
+                "failed",
+                "blocked",
+                "indeterminate",
+            )
+        ):
+            raise ValueError("Invalid execution action result")
+
+        error_code = result.get("error_code")
+
+        if result["status"] == "succeeded":
+            if error_code is not None:
+                raise ValueError("Successful action cannot contain an error code")
+
+        elif (
+            not isinstance(error_code, str)
+            or not error_code.strip()
+            or error_code != error_code.strip()
+            or len(error_code) > 50
+            or not error_code.isprintable()
+        ):
+            raise ValueError("Unsuccessful action requires a valid error code")

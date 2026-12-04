@@ -1,0 +1,663 @@
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+from uuid import uuid4
+
+import pytest
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.models import (
+    Incident,
+    Investigation,
+    RemediationApproval,
+    RemediationAttempt,
+)
+from app.remediation import execution_service
+from app.remediation.action_dispatcher import ActionDispatcher
+from app.remediation.execution_repository import (
+    ExecutionConflictError,
+    ExecutionRepository,
+)
+from app.remediation.execution_safety import ExecutionSafetyError
+from app.remediation.execution_schemas import ExecutionRequest
+from app.remediation.execution_service import ExecutionService
+from app.remediation.integrity import compute_review_fingerprint
+
+NOW = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
+
+OBSERVED_AT = NOW - timedelta(minutes=2)
+
+OPERATOR_ID = "sandbox-operator"
+
+DIAGNOSTIC_ACTIONS = (
+    "check_service_health",
+    "inspect_service_metrics",
+)
+
+
+@pytest.fixture
+def execution_inputs():
+    incident = Incident(
+        id=uuid4(),
+        title="Sandbox operational failure",
+        description="Elevated order-request errors",
+        service_name="demo-api",
+        severity="critical",
+        status="open",
+        incident_kind="elevated_error_rate",
+        first_observed_at=OBSERVED_AT,
+        last_observed_at=OBSERVED_AT,
+    )
+
+    investigation = Investigation(
+        id=uuid4(),
+        incident_id=incident.id,
+        model_name="openai/gpt-oss-20b",
+        status="completed",
+        incident_context={
+            "incident_id": str(incident.id),
+            "service_name": incident.service_name,
+            "incident_kind": incident.incident_kind,
+            "severity": incident.severity,
+            "title": incident.title,
+            "first_observed_at": OBSERVED_AT.isoformat(),
+            "last_observed_at": OBSERVED_AT.isoformat(),
+        },
+        report={
+            "status": "completed",
+            "summary": "Elevated workload errors",
+            "hypotheses": [
+                {
+                    "statement": "Dependency failure is possible",
+                    "confidence": "high",
+                    "evidence_ids": ["E1"],
+                }
+            ],
+            "recommended_actions": [
+                "Inspect current workload conditions",
+            ],
+            "limitations": [
+                "Root cause requires independent verification",
+            ],
+        },
+        evidence=[
+            {
+                "evidence_id": "E1",
+                "source": "prometheus",
+                "observed_at": OBSERVED_AT.isoformat(),
+                "summary": "error_rate_percent=100%",
+            }
+        ],
+        tool_calls_used=1,
+        created_at=OBSERVED_AT + timedelta(seconds=5),
+    )
+
+    attempt = RemediationAttempt(
+        id=uuid4(),
+        investigation_id=investigation.id,
+        model_name="openai/gpt-oss-20b",
+        status="planned",
+        plan={
+            "summary": "Inspect the affected service",
+            "actions": [
+                {
+                    "action": action,
+                    "target_service": "demo-api",
+                    "reason": "Collect current operational evidence",
+                    "evidence_ids": ["E1"],
+                }
+                for action in DIAGNOSTIC_ACTIONS
+            ],
+            "limitations": [
+                "Diagnostic execution only",
+            ],
+        },
+        risk_level="low",
+        changes_state=False,
+        requires_approval=False,
+        created_at=OBSERVED_AT + timedelta(seconds=10),
+    )
+
+    fingerprint = compute_review_fingerprint(
+        attempt=attempt,
+        investigation=investigation,
+    )
+
+    return SimpleNamespace(
+        incident=incident,
+        investigation=investigation,
+        attempt=attempt,
+        approval=None,
+        request=ExecutionRequest(
+            review_fingerprint=fingerprint,
+        ),
+        execution_id=uuid4(),
+    )
+
+
+def make_action_result(
+    action,
+    status="succeeded",
+):
+    result = {
+        "action": action,
+        "status": status,
+        "details": {
+            "service_name": "demo-api",
+        },
+    }
+
+    if status != "succeeded":
+        result["error_code"] = "synthetic_action_error"
+
+    return result
+
+
+@pytest.fixture
+def harness(
+    monkeypatch,
+    execution_inputs,
+):
+    inputs = execution_inputs
+
+    repository = Mock(spec=ExecutionRepository)
+    repository.reserve.return_value = inputs.execution_id
+
+    repository_constructor = Mock(
+        return_value=repository,
+    )
+
+    monkeypatch.setattr(
+        execution_service,
+        "ExecutionRepository",
+        repository_constructor,
+    )
+
+    sessions = []
+    commit_failures = set()
+
+    def create_session():
+        session = Mock(spec=Session)
+
+        session_index = len(sessions)
+
+        def get_record(model, identity, **kwargs):
+            records = {
+                RemediationAttempt: inputs.attempt,
+                Investigation: inputs.investigation,
+                Incident: inputs.incident,
+            }
+
+            record = records.get(model)
+
+            if record is None or record.id != identity:
+                return None
+
+            return record
+
+        def commit():
+            if session_index in commit_failures:
+                raise SQLAlchemyError("Sensitive database failure")
+
+        session.get.side_effect = get_record
+        session.scalar.side_effect = lambda *args, **kwargs: inputs.approval
+        session.commit.side_effect = commit
+
+        sessions.append(session)
+
+        return session
+
+    factory = Mock(side_effect=create_session)
+
+    dispatcher = Mock(spec=ActionDispatcher)
+
+    def execute_action(action, *, evaluation_time):
+        assert evaluation_time == NOW
+
+        for session in sessions:
+            session.commit.assert_called_once()
+            session.close.assert_called_once()
+
+        return make_action_result(action.action)
+
+    dispatcher.execute.side_effect = execute_action
+
+    service = ExecutionService(
+        session_factory=factory,
+        dispatcher=dispatcher,
+        clock=lambda: NOW,
+    )
+
+    return SimpleNamespace(
+        service=service,
+        inputs=inputs,
+        repository=repository,
+        repository_constructor=repository_constructor,
+        dispatcher=dispatcher,
+        factory=factory,
+        sessions=sessions,
+        commit_failures=commit_failures,
+    )
+
+
+def run_execution(harness):
+    return harness.service.run(
+        attempt_id=harness.inputs.attempt.id,
+        request=harness.inputs.request,
+        operator_id=OPERATOR_ID,
+    )
+
+
+def test_execution_service_runs_diagnostics_in_plan_order(
+    harness,
+):
+    execution_id = run_execution(harness)
+
+    assert execution_id == harness.inputs.execution_id
+
+    harness.repository.reserve.assert_called_once_with(
+        attempt=harness.inputs.attempt,
+        approval_id=None,
+        operator_id=OPERATOR_ID,
+        review_fingerprint=(harness.inputs.request.review_fingerprint),
+    )
+
+    harness.repository.claim.assert_called_once_with(
+        execution_id,
+        started_at=NOW,
+    )
+
+    assert harness.dispatcher.execute.call_count == 2
+
+    assert [
+        invocation.args[0].action
+        for invocation in (harness.dispatcher.execute.call_args_list)
+    ] == list(DIAGNOSTIC_ACTIONS)
+
+    assert harness.repository.record_action_result.call_args_list == [
+        call(
+            execution_id,
+            action_index=index,
+            result=make_action_result(action),
+        )
+        for index, action in enumerate(DIAGNOSTIC_ACTIONS)
+    ]
+
+    harness.repository.finish.assert_called_once_with(
+        execution_id,
+        status="succeeded",
+        finished_at=NOW,
+        error_code=None,
+        verification_result=None,
+    )
+
+    assert len(harness.sessions) == 4
+
+    assert harness.repository_constructor.call_count == 4
+
+    for session in harness.sessions:
+        session.commit.assert_called_once()
+        session.close.assert_called_once()
+        session.rollback.assert_not_called()
+
+
+def test_execution_service_locks_reviewed_records(
+    harness,
+):
+    run_execution(harness)
+
+    inputs = harness.inputs
+
+    session = harness.sessions[0]
+
+    assert session.get.call_args_list == [
+        call(
+            RemediationAttempt,
+            inputs.attempt.id,
+            with_for_update=True,
+            populate_existing=True,
+        ),
+        call(
+            Investigation,
+            inputs.investigation.id,
+            with_for_update=True,
+            populate_existing=True,
+        ),
+        call(
+            Incident,
+            inputs.incident.id,
+            with_for_update=True,
+            populate_existing=True,
+        ),
+    ]
+
+    session.scalar.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "missing_record",
+    [
+        "attempt",
+        "investigation",
+        "incident",
+    ],
+)
+def test_execution_service_rejects_missing_records(
+    harness,
+    missing_record,
+):
+    attempt_id = harness.inputs.attempt.id
+
+    setattr(
+        harness.inputs,
+        missing_record,
+        None,
+    )
+
+    with pytest.raises(LookupError):
+        harness.service.run(
+            attempt_id=attempt_id,
+            request=harness.inputs.request,
+            operator_id=OPERATOR_ID,
+        )
+
+    harness.repository.reserve.assert_not_called()
+    harness.repository.claim.assert_not_called()
+    harness.dispatcher.execute.assert_not_called()
+
+    harness.sessions[0].commit.assert_not_called()
+    harness.sessions[0].rollback.assert_called_once()
+    harness.sessions[0].close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error_code"),
+    [
+        (
+            "resolved_incident",
+            "incident_not_active",
+        ),
+        (
+            "modified_plan",
+            "review_fingerprint_mismatch",
+        ),
+        (
+            "invalid_fingerprint",
+            "review_fingerprint_mismatch",
+        ),
+    ],
+)
+def test_execution_service_enforces_eligibility(
+    harness,
+    scenario,
+    error_code,
+):
+    inputs = harness.inputs
+
+    if scenario == "resolved_incident":
+        inputs.incident.status = "resolved"
+
+    elif scenario == "modified_plan":
+        inputs.attempt.plan["summary"] = "Modified operational proposal"
+
+    else:
+        inputs.request = ExecutionRequest(
+            review_fingerprint="b" * 64,
+        )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        run_execution(harness)
+
+    assert captured.value.code == error_code
+
+    harness.repository.reserve.assert_not_called()
+    harness.repository.claim.assert_not_called()
+    harness.dispatcher.execute.assert_not_called()
+
+    harness.sessions[0].commit.assert_not_called()
+
+
+def test_execution_service_blocks_state_change_until_enabled(
+    harness,
+):
+    inputs = harness.inputs
+    attempt = inputs.attempt
+
+    attempt.plan["actions"].append(
+        {
+            "action": "reset_demo_fault",
+            "target_service": "demo-api",
+            "reason": "Restore the sandbox",
+            "evidence_ids": ["E1"],
+        }
+    )
+
+    attempt.risk_level = "medium"
+    attempt.changes_state = True
+    attempt.requires_approval = True
+
+    fingerprint = compute_review_fingerprint(
+        attempt=attempt,
+        investigation=inputs.investigation,
+    )
+
+    inputs.request = ExecutionRequest(
+        review_fingerprint=fingerprint,
+    )
+
+    inputs.approval = RemediationApproval(
+        id=uuid4(),
+        remediation_attempt_id=attempt.id,
+        reviewer_id=OPERATOR_ID,
+        decision="approved",
+        reason="Synthetic sandbox recovery approval",
+        review_fingerprint=fingerprint,
+        fingerprint_version=1,
+        decided_at=OBSERVED_AT + timedelta(seconds=15),
+    )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        run_execution(harness)
+
+    assert captured.value.code == ("state_change_execution_unavailable")
+
+    harness.repository.reserve.assert_not_called()
+    harness.repository.claim.assert_not_called()
+    harness.dispatcher.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failed_operation",
+    [
+        "reserve",
+        "claim",
+    ],
+)
+def test_execution_service_stops_on_execution_conflict(
+    harness,
+    failed_operation,
+):
+    operation = getattr(
+        harness.repository,
+        failed_operation,
+    )
+
+    operation.side_effect = ExecutionConflictError("Synthetic execution conflict")
+
+    with pytest.raises(ExecutionConflictError):
+        run_execution(harness)
+
+    assert len(harness.sessions) == 1
+
+    harness.sessions[0].commit.assert_not_called()
+    harness.sessions[0].rollback.assert_called_once()
+    harness.sessions[0].close.assert_called_once()
+
+    harness.dispatcher.execute.assert_not_called()
+
+    harness.repository.record_action_result.assert_not_called()
+
+    harness.repository.finish.assert_not_called()
+
+
+def test_execution_service_never_dispatches_before_claim_commit(
+    harness,
+):
+    harness.commit_failures.add(0)
+
+    with pytest.raises(SQLAlchemyError):
+        run_execution(harness)
+
+    harness.repository.reserve.assert_called_once()
+    harness.repository.claim.assert_called_once()
+
+    harness.sessions[0].commit.assert_called_once()
+    harness.sessions[0].rollback.assert_called_once()
+    harness.sessions[0].close.assert_called_once()
+
+    harness.dispatcher.execute.assert_not_called()
+
+    harness.repository.finish.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "failed",
+        "blocked",
+        "indeterminate",
+    ],
+)
+def test_execution_service_stops_after_unsuccessful_action(
+    harness,
+    status,
+):
+    result = make_action_result(
+        DIAGNOSTIC_ACTIONS[0],
+        status=status,
+    )
+
+    harness.dispatcher.execute.side_effect = None
+
+    harness.dispatcher.execute.return_value = result
+
+    execution_id = run_execution(harness)
+
+    assert execution_id == harness.inputs.execution_id
+
+    harness.dispatcher.execute.assert_called_once()
+
+    harness.repository.record_action_result.assert_called_once_with(
+        execution_id,
+        action_index=0,
+        result=result,
+    )
+
+    harness.repository.finish.assert_called_once_with(
+        execution_id,
+        status=status,
+        finished_at=NOW,
+        error_code="synthetic_action_error",
+        verification_result=None,
+    )
+
+    assert len(harness.sessions) == 3
+
+    for session in harness.sessions:
+        session.commit.assert_called_once()
+        session.close.assert_called_once()
+
+
+def test_execution_service_stops_if_action_persistence_fails(
+    harness,
+):
+    harness.commit_failures.add(1)
+
+    with pytest.raises(SQLAlchemyError):
+        run_execution(harness)
+
+    harness.dispatcher.execute.assert_called_once()
+
+    harness.repository.record_action_result.assert_called_once()
+
+    harness.repository.finish.assert_not_called()
+
+    assert len(harness.sessions) == 2
+
+    harness.sessions[1].rollback.assert_called_once()
+    harness.sessions[1].close.assert_called_once()
+
+
+def test_execution_service_does_not_retry_unexpected_dispatch_failure(
+    harness,
+):
+    harness.dispatcher.execute.side_effect = RuntimeError(
+        "Unexpected diagnostic handler failure"
+    )
+
+    with pytest.raises(RuntimeError):
+        run_execution(harness)
+
+    harness.dispatcher.execute.assert_called_once()
+
+    harness.repository.record_action_result.assert_not_called()
+
+    harness.repository.finish.assert_not_called()
+
+    assert len(harness.sessions) == 1
+
+    harness.sessions[0].commit.assert_called_once()
+    harness.sessions[0].close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        [],
+        {
+            "action": "reset_demo_fault",
+            "status": "succeeded",
+        },
+        {
+            "action": "check_service_health",
+            "status": "unknown",
+        },
+        {
+            "action": "check_service_health",
+            "status": "succeeded",
+            "error_code": "unexpected_error",
+        },
+        {
+            "action": "check_service_health",
+            "status": "failed",
+        },
+        {
+            "action": "check_service_health",
+            "status": "failed",
+            "error_code": "   ",
+        },
+    ],
+)
+def test_execution_service_rejects_invalid_action_result(
+    harness,
+    result,
+):
+    harness.dispatcher.execute.side_effect = None
+
+    harness.dispatcher.execute.return_value = result
+
+    with pytest.raises(ValueError):
+        run_execution(harness)
+
+    harness.dispatcher.execute.assert_called_once()
+
+    harness.repository.record_action_result.assert_not_called()
+
+    harness.repository.finish.assert_not_called()
+
+    assert len(harness.sessions) == 1
+
+    harness.sessions[0].commit.assert_called_once()
+
+    harness.sessions[0].close.assert_called_once()
