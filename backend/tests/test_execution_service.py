@@ -24,6 +24,7 @@ from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import FaultState, FaultStateError
 from app.remediation.integrity import compute_review_fingerprint
+from app.remediation.reset_evidence import ResetEvidence
 
 NOW = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
 
@@ -469,11 +470,22 @@ def test_execution_service_blocks_reset_dispatch_until_enabled(
         inputs.investigation.incident_context["fault_state"],
     )
 
+    harness.dispatcher.collect_reset_evidence.return_value = Mock(
+        spec=ResetEvidence,
+    )
+
     execution_id = run_execution(harness)
 
     assert execution_id == inputs.execution_id
 
     harness.dispatcher.get_fault_state.assert_called_once_with()
+
+    harness.dispatcher.collect_reset_evidence.assert_called_once_with(
+        authorized_fault=FaultState.model_validate(
+            inputs.investigation.incident_context["fault_state"],
+        ),
+        evaluation_time=NOW,
+    )
 
     harness.repository.reserve.assert_called_once_with(
         attempt=attempt,
@@ -820,6 +832,8 @@ def test_execution_service_approved_reset_stops_after_failed_diagnostic(
 
     harness.dispatcher.get_fault_state.assert_not_called()
 
+    harness.dispatcher.collect_reset_evidence.assert_not_called()
+
     harness.repository.record_action_result.assert_called_once_with(
         execution_id,
         action_index=0,
@@ -990,6 +1004,8 @@ def test_execution_service_blocks_unauthorized_live_fault(
 
     harness.dispatcher.get_fault_state.assert_called_once_with()
 
+    harness.dispatcher.collect_reset_evidence.assert_not_called()
+
     assert [
         invocation.args[0].action
         for invocation in (harness.dispatcher.execute.call_args_list)
@@ -1029,6 +1045,140 @@ def test_execution_service_blocks_unauthorized_live_fault(
         error_code=expected_error,
         verification_result=None,
     )
+
+    assert len(harness.sessions) == 5
+
+    for session in harness.sessions:
+        session.commit.assert_called_once()
+        session.close.assert_called_once()
+        session.rollback.assert_not_called()
+
+
+def test_execution_service_blocks_reset_when_evidence_collection_fails(
+    harness,
+):
+    inputs = harness.inputs
+    attempt = inputs.attempt
+
+    reviewed_fault = FaultState(
+        instance_id=uuid4(),
+        generation=7,
+        mode="error_rate",
+        changed_at=OBSERVED_AT - timedelta(seconds=30),
+    )
+
+    inputs.investigation.incident_context["fault_state"] = reviewed_fault.model_dump(
+        mode="json"
+    )
+
+    attempt.plan["actions"].append(
+        {
+            "action": "reset_demo_fault",
+            "target_service": "demo-api",
+            "reason": "Restore the sandbox",
+            "evidence_ids": ["E1"],
+        }
+    )
+
+    attempt.plan["limitations"] = [
+        "Recovery requires independent verification",
+    ]
+
+    attempt.risk_level = "medium"
+    attempt.changes_state = True
+    attempt.requires_approval = True
+
+    fingerprint = compute_review_fingerprint(
+        attempt=attempt,
+        investigation=inputs.investigation,
+    )
+
+    inputs.request = ExecutionRequest(
+        review_fingerprint=fingerprint,
+    )
+
+    inputs.approval = RemediationApproval(
+        id=uuid4(),
+        remediation_attempt_id=attempt.id,
+        reviewer_id=OPERATOR_ID,
+        decision="approved",
+        reason="Synthetic sandbox recovery approval",
+        review_fingerprint=fingerprint,
+        fingerprint_version=1,
+        decided_at=OBSERVED_AT + timedelta(seconds=15),
+    )
+
+    harness.dispatcher.get_fault_state.return_value = reviewed_fault
+
+    def collect_evidence(*, authorized_fault, evaluation_time):
+        assert authorized_fault == reviewed_fault
+        assert evaluation_time == NOW
+
+        harness.dispatcher.get_fault_state.assert_called_once_with()
+
+        assert harness.dispatcher.execute.call_count == 2
+        assert harness.repository.record_action_result.call_count == 2
+
+        assert len(harness.sessions) == 3
+
+        for session in harness.sessions:
+            session.commit.assert_called_once()
+            session.close.assert_called_once()
+
+        raise ExecutionSafetyError("scrape_not_fresh")
+
+    harness.dispatcher.collect_reset_evidence = Mock(
+        side_effect=collect_evidence,
+    )
+
+    execution_id = run_execution(harness)
+
+    assert execution_id == inputs.execution_id
+
+    harness.repository.finish.assert_called_once_with(
+        execution_id,
+        status="blocked",
+        finished_at=NOW,
+        error_code="scrape_not_fresh",
+        verification_result=None,
+    )
+
+    harness.dispatcher.collect_reset_evidence.assert_called_once_with(
+        authorized_fault=reviewed_fault,
+        evaluation_time=NOW,
+    )
+
+    assert [
+        invocation.args[0].action
+        for invocation in (harness.dispatcher.execute.call_args_list)
+    ] == list(DIAGNOSTIC_ACTIONS)
+
+    blocked_result = {
+        "action": "reset_demo_fault",
+        "status": "blocked",
+        "error_code": "scrape_not_fresh",
+        "details": {
+            "service_name": "demo-api",
+        },
+    }
+
+    assert harness.repository.record_action_result.call_args_list == [
+        call(
+            execution_id,
+            action_index=0,
+            result=make_action_result("check_service_health"),
+        ),
+        call(
+            execution_id,
+            action_index=1,
+            result=make_action_result("inspect_service_metrics"),
+        ),
+        call(
+            execution_id,
+            action_index=2,
+            result=blocked_result,
+        ),
+    ]
 
     assert len(harness.sessions) == 5
 

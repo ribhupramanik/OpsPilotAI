@@ -8,13 +8,16 @@ import pytest
 
 from app.agents.tools import InvestigationTools
 from app.observability.metrics import MetricsCollector
+from app.observability.prometheus import PrometheusClient
 from app.remediation import action_dispatcher
 from app.remediation.action_dispatcher import ActionDispatcher
+from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.fault_client import (
     FaultControlClient,
     FaultState,
     FaultStateError,
 )
+from app.remediation.reset_evidence import ResetEvidence
 from app.remediation.schemas import RemediationAction
 
 BASE_URL = "http://127.0.0.1:8002"
@@ -452,6 +455,7 @@ def dispatcher_dependencies():
         "metrics_collector": Mock(spec=MetricsCollector),
         "investigation_tools": Mock(spec=InvestigationTools),
         "fault_client": Mock(spec=FaultControlClient),
+        "prometheus_client": Mock(spec=PrometheusClient),
     }
 
 
@@ -642,3 +646,70 @@ def test_dispatcher_get_fault_state_preserves_client_error(
 
     fault_client.get_state.assert_called_once_with()
     fault_client.reset_demo_fault.assert_not_called()
+
+
+def test_dispatcher_collect_reset_evidence_delegates_to_collector(
+    monkeypatch,
+    dispatcher,
+    dispatcher_dependencies,
+    fault_state,
+):
+    evidence = Mock(spec=ResetEvidence)
+
+    collector = Mock(return_value=evidence)
+
+    monkeypatch.setattr(
+        action_dispatcher,
+        "collect_reset_evidence",
+        collector,
+    )
+
+    result = dispatcher.collect_reset_evidence(
+        authorized_fault=fault_state,
+        evaluation_time=EVALUATION_TIME,
+    )
+
+    assert result is evidence
+
+    collector.assert_called_once_with(
+        authorized_fault=fault_state,
+        metrics_collector=dispatcher_dependencies["metrics_collector"],
+        prometheus_client=dispatcher_dependencies["prometheus_client"],
+        evaluation_time=EVALUATION_TIME,
+    )
+
+    dispatcher_dependencies["fault_client"].reset_demo_fault.assert_not_called()
+
+
+def test_dispatcher_collect_reset_evidence_preserves_safety_error(
+    monkeypatch,
+    dispatcher,
+    dispatcher_dependencies,
+    fault_state,
+):
+    collector = Mock(
+        side_effect=ExecutionSafetyError("scrape_not_fresh"),
+    )
+
+    monkeypatch.setattr(
+        action_dispatcher,
+        "collect_reset_evidence",
+        collector,
+    )
+
+    with pytest.raises(ExecutionSafetyError) as captured:
+        dispatcher.collect_reset_evidence(
+            authorized_fault=fault_state,
+            evaluation_time=EVALUATION_TIME,
+        )
+
+    assert captured.value.code == "scrape_not_fresh"
+
+    collector.assert_called_once_with(
+        authorized_fault=fault_state,
+        metrics_collector=dispatcher_dependencies["metrics_collector"],
+        prometheus_client=dispatcher_dependencies["prometheus_client"],
+        evaluation_time=EVALUATION_TIME,
+    )
+
+    dispatcher_dependencies["fault_client"].reset_demo_fault.assert_not_called()
