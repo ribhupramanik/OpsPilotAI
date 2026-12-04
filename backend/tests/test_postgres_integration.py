@@ -5613,6 +5613,11 @@ def test_concurrent_reset_intent_reservation(
             True,
         ),
         (
+            "post_commit_resolved_incident",
+            "incident_not_active",
+            True,
+        ),
+        (
             "resolved_incident",
             "incident_not_active",
             False,
@@ -5670,6 +5675,13 @@ def test_execution_service_persists_reset_intent(
     investigation_id = uuid4()
     attempt_id = uuid4()
     approval_id = uuid4()
+
+    authorization_rows = (
+        (RemediationAttempt, attempt_id),
+        (Investigation, investigation_id),
+        (Incident, incident_id),
+        (RemediationApproval, approval_id),
+    )
 
     operator_id = "integration-operator"
 
@@ -5915,6 +5927,59 @@ def test_execution_service_persists_reset_intent(
 
         dispatcher.collect_reset_evidence.side_effect = collect_evidence
 
+        if scenario == "post_commit_resolved_incident":
+            original_record_intent = ResetIntentRepository.record_intent
+
+            def record_intent_then_schedule_change(
+                repository,
+                execution_id,
+                *,
+                evidence,
+                intended_at,
+            ):
+                result = original_record_intent(
+                    repository,
+                    execution_id,
+                    evidence=evidence,
+                    intended_at=intended_at,
+                )
+
+                def resolve_incident_after_commit():
+                    clock.side_effect = None
+
+                    with session_scope(factory) as observer:
+                        intent = observer.get(
+                            RemediationResetIntent,
+                            execution_id,
+                        )
+
+                        assert intent is not None
+
+                        persisted_incident = observer.get(
+                            Incident,
+                            incident_id,
+                            with_for_update={"nowait": True},
+                        )
+
+                        assert persisted_incident is not None
+                        assert persisted_incident.status == "open"
+
+                        persisted_incident.status = "resolved"
+
+                        observer.commit()
+
+                    return clock.return_value
+
+                clock.side_effect = resolve_incident_after_commit
+
+                return result
+
+            monkeypatch.setattr(
+                ResetIntentRepository,
+                "record_intent",
+                record_intent_then_schedule_change,
+            )
+
         def execute_action(
             action,
             *,
@@ -5967,6 +6032,19 @@ def test_execution_service_persists_reset_intent(
                 assert intent.evidence_evaluated_at == evidence.evaluation_time
                 assert intent.scraped_at == evidence.scraped_at
 
+            for model, identity in authorization_rows:
+                with pytest.raises(DBAPIError) as captured:
+                    with session_scope(factory) as lock_probe:
+                        locked_record = lock_probe.scalar(
+                            select(model)
+                            .where(model.id == identity)
+                            .with_for_update(nowait=True)
+                        )
+
+                        assert locked_record is not None
+
+                assert captured.value.orig.sqlstate == "55P03"
+
             if scenario == "reset_acknowledged":
                 recovered_fault = fault.model_copy(
                     update={
@@ -6002,6 +6080,18 @@ def test_execution_service_persists_reset_intent(
             ),
             operator_id=operator_id,
         )
+
+        with session_scope(factory) as lock_probe:
+            for model, identity in authorization_rows:
+                unlocked_record = lock_probe.scalar(
+                    select(model)
+                    .where(model.id == identity)
+                    .with_for_update(nowait=True)
+                )
+
+                assert unlocked_record is not None
+
+            lock_probe.commit()
 
         dispatcher.get_fault_state.assert_called_once_with()
 
@@ -6057,6 +6147,15 @@ def test_execution_service_persists_reset_intent(
             assert execution.finished_at == clock.return_value
             assert execution.error_code == expected_error
             assert execution.verification_result is None
+
+            if scenario == "post_commit_resolved_incident":
+                persisted_incident = observer.get(
+                    Incident,
+                    incident_id,
+                )
+
+                assert persisted_incident is not None
+                assert persisted_incident.status == "resolved"
 
             if dispatch_expected:
                 expected_reset_result = reset_result
