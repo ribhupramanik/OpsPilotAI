@@ -14,8 +14,13 @@ from app.models import (
 )
 from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_repository import ExecutionRepository
-from app.remediation.execution_safety import validate_execution_eligibility
+from app.remediation.execution_safety import (
+    ExecutionSafetyError,
+    validate_execution_eligibility,
+    validate_fault_authorization,
+)
 from app.remediation.execution_schemas import ExecutionRequest
+from app.remediation.fault_client import FaultStateError
 
 
 class ExecutionService:
@@ -106,10 +111,28 @@ class ExecutionService:
 
         for index, action in enumerate(plan.actions):
             if action.action == "reset_demo_fault":
+                error_code = "state_change_execution_unavailable"
+
+                try:
+                    current_fault = self._dispatcher.get_fault_state()
+
+                    validate_fault_authorization(
+                        incident=incident,
+                        investigation=investigation,
+                        attempt=attempt,
+                        approval=approval,
+                        review_fingerprint=request.review_fingerprint,
+                        current_fault=current_fault,
+                        evaluation_time=self._clock(),
+                    )
+
+                except (ExecutionSafetyError, FaultStateError) as exc:
+                    error_code = exc.code
+
                 result = {
                     "action": action.action,
                     "status": "blocked",
-                    "error_code": "state_change_execution_unavailable",
+                    "error_code": error_code,
                     "details": {
                         "service_name": action.target_service,
                     },

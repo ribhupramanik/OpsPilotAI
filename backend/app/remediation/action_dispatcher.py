@@ -30,6 +30,9 @@ class ActionDispatcher:
         self._investigation_tools = investigation_tools
         self._fault_client = fault_client
 
+    def get_fault_state(self) -> FaultState:
+        return self._fault_client.get_state()
+
     def execute(
         self,
         action: RemediationAction,
