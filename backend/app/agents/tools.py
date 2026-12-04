@@ -138,9 +138,24 @@ class InvestigationTools:
         self,
         context: IncidentContext,
     ) -> ToolResult:
-        self._validate_service(context)
+        return self.get_logs_at(
+            target_service=context.service_name,
+            evaluation_time=context.last_observed_at,
+        )
 
-        end_ns = (context.last_observed_at - EPOCH) // timedelta(microseconds=1) * 1000
+    def get_logs_at(
+        self,
+        *,
+        target_service: str,
+        evaluation_time: datetime,
+    ) -> ToolResult:
+        if target_service != SUPPORTED_SERVICE:
+            raise ValueError("Unsupported investigation service")
+
+        if evaluation_time.tzinfo is None or evaluation_time.utcoffset() is None:
+            raise ValueError("Invalid investigation observation timestamp")
+
+        end_ns = (evaluation_time - EPOCH) // timedelta(microseconds=1) * 1000
 
         if end_ns <= 0:
             raise ValueError("Invalid investigation observation timestamp")
@@ -224,7 +239,7 @@ class InvestigationTools:
 
         observation = EvidenceObservation(
             source="loki",
-            observed_at=context.last_observed_at,
+            observed_at=evaluation_time,
             summary=summary,
         )
 
