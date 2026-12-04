@@ -22,6 +22,7 @@ from app.remediation.execution_repository import (
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.execution_service import ExecutionService
+from app.remediation.fault_client import FaultState
 from app.remediation.integrity import compute_review_fingerprint
 
 NOW = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
@@ -464,9 +465,15 @@ def test_execution_service_blocks_reset_dispatch_until_enabled(
         decided_at=OBSERVED_AT + timedelta(seconds=15),
     )
 
+    harness.dispatcher.get_fault_state.return_value = FaultState.model_validate(
+        inputs.investigation.incident_context["fault_state"],
+    )
+
     execution_id = run_execution(harness)
 
     assert execution_id == inputs.execution_id
+
+    harness.dispatcher.get_fault_state.assert_called_once_with()
 
     harness.repository.reserve.assert_called_once_with(
         attempt=attempt,
@@ -811,6 +818,8 @@ def test_execution_service_approved_reset_stops_after_failed_diagnostic(
 
     harness.dispatcher.execute.assert_called_once()
 
+    harness.dispatcher.get_fault_state.assert_not_called()
+
     harness.repository.record_action_result.assert_called_once_with(
         execution_id,
         action_index=0,
@@ -831,3 +840,109 @@ def test_execution_service_approved_reset_stops_after_failed_diagnostic(
         session.commit.assert_called_once()
         session.close.assert_called_once()
         session.rollback.assert_not_called()
+
+
+def test_execution_service_blocks_mismatched_live_fault_generation(
+    harness,
+):
+    inputs = harness.inputs
+    attempt = inputs.attempt
+
+    reviewed_fault = FaultState(
+        instance_id=uuid4(),
+        generation=7,
+        mode="error_rate",
+        changed_at=OBSERVED_AT - timedelta(seconds=30),
+    )
+
+    live_fault = FaultState(
+        instance_id=reviewed_fault.instance_id,
+        generation=8,
+        mode=reviewed_fault.mode,
+        changed_at=OBSERVED_AT + timedelta(seconds=20),
+    )
+
+    inputs.investigation.incident_context["fault_state"] = reviewed_fault.model_dump(
+        mode="json"
+    )
+
+    attempt.plan["actions"].append(
+        {
+            "action": "reset_demo_fault",
+            "target_service": "demo-api",
+            "reason": "Restore the sandbox",
+            "evidence_ids": ["E1"],
+        }
+    )
+
+    attempt.plan["limitations"] = [
+        "Recovery requires independent verification",
+    ]
+
+    attempt.risk_level = "medium"
+    attempt.changes_state = True
+    attempt.requires_approval = True
+
+    fingerprint = compute_review_fingerprint(
+        attempt=attempt,
+        investigation=inputs.investigation,
+    )
+
+    inputs.request = ExecutionRequest(
+        review_fingerprint=fingerprint,
+    )
+
+    inputs.approval = RemediationApproval(
+        id=uuid4(),
+        remediation_attempt_id=attempt.id,
+        reviewer_id=OPERATOR_ID,
+        decision="approved",
+        reason="Synthetic sandbox recovery approval",
+        review_fingerprint=fingerprint,
+        fingerprint_version=1,
+        decided_at=OBSERVED_AT + timedelta(seconds=15),
+    )
+
+    def get_fault_state():
+        assert harness.dispatcher.execute.call_count == 2
+        assert harness.repository.record_action_result.call_count == 2
+
+        for session in harness.sessions[:3]:
+            session.commit.assert_called_once()
+            session.close.assert_called_once()
+
+        return live_fault
+
+    harness.dispatcher.get_fault_state = Mock(
+        side_effect=get_fault_state,
+    )
+
+    execution_id = run_execution(harness)
+
+    assert execution_id == inputs.execution_id
+
+    harness.repository.finish.assert_called_once_with(
+        execution_id,
+        status="blocked",
+        finished_at=NOW,
+        error_code="fault_episode_mismatch",
+        verification_result=None,
+    )
+
+    harness.dispatcher.get_fault_state.assert_called_once_with()
+
+    assert [
+        invocation.args[0].action
+        for invocation in (harness.dispatcher.execute.call_args_list)
+    ] == list(DIAGNOSTIC_ACTIONS)
+
+    reset_result = harness.repository.record_action_result.call_args
+
+    assert reset_result.args == (execution_id,)
+    assert reset_result.kwargs["action_index"] == 2
+
+    result = reset_result.kwargs["result"]
+
+    assert result["action"] == "reset_demo_fault"
+    assert result["status"] == "blocked"
+    assert result["error_code"] == "fault_episode_mismatch"

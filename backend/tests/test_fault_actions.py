@@ -607,3 +607,38 @@ def test_dispatcher_rejects_tampered_action(
     dispatcher_dependencies["investigation_tools"].get_logs_at.assert_not_called()
 
     dispatcher_dependencies["fault_client"].reset_demo_fault.assert_not_called()
+
+
+def test_dispatcher_get_fault_state_delegates_to_fault_client(
+    dispatcher,
+    dispatcher_dependencies,
+    fault_state,
+):
+    fault_client = dispatcher_dependencies["fault_client"]
+    fault_client.get_state.return_value = fault_state
+
+    result = dispatcher.get_fault_state()
+
+    assert result == fault_state
+
+    fault_client.get_state.assert_called_once_with()
+    fault_client.reset_demo_fault.assert_not_called()
+
+
+def test_dispatcher_get_fault_state_preserves_client_error(
+    dispatcher,
+    dispatcher_dependencies,
+):
+    fault_client = dispatcher_dependencies["fault_client"]
+
+    fault_client.get_state.side_effect = FaultStateError(
+        "fault_state_request_failed",
+    )
+
+    with pytest.raises(FaultStateError) as captured:
+        dispatcher.get_fault_state()
+
+    assert captured.value.code == "fault_state_request_failed"
+
+    fault_client.get_state.assert_called_once_with()
+    fault_client.reset_demo_fault.assert_not_called()
