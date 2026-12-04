@@ -195,6 +195,16 @@ class ExecutionService:
                             "invalid_evidence_timestamp",
                         )
 
+                    validate_fault_authorization(
+                        incident=refreshed_incident,
+                        investigation=refreshed_investigation,
+                        attempt=refreshed_attempt,
+                        approval=refreshed_approval,
+                        review_fingerprint=request.review_fingerprint,
+                        current_fault=authorized_fault,
+                        evaluation_time=post_commit_at,
+                    )
+
                 except (ExecutionSafetyError, FaultStateError) as exc:
                     error_code = exc.code
 

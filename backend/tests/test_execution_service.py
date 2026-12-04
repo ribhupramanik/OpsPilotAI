@@ -501,6 +501,10 @@ def test_execution_service_enforces_eligibility(
         ("post_commit_boundary", "state_change_execution_unavailable"),
         ("expired_during_commit", "reset_evidence_expired"),
         ("post_commit_clock_regression", "invalid_evidence_timestamp"),
+        ("post_commit_approval_boundary", "state_change_execution_unavailable"),
+        ("post_commit_approval_expired", "approval_expired"),
+        ("post_commit_investigation_boundary", "state_change_execution_unavailable"),
+        ("post_commit_investigation_expired", "investigation_expired"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -511,11 +515,43 @@ def test_execution_service_validates_reset_evidence_binding(
     inputs = harness.inputs
     attempt = inputs.attempt
 
+    observed_at = OBSERVED_AT
+    approval_decided_at = OBSERVED_AT + timedelta(seconds=15)
+
+    if scenario in (
+        "post_commit_approval_boundary",
+        "post_commit_approval_expired",
+    ):
+        observed_at = NOW - timedelta(minutes=11)
+
+        approval_decided_at = NOW - timedelta(minutes=10) + timedelta(seconds=3)
+
+    elif scenario in (
+        "post_commit_investigation_boundary",
+        "post_commit_investigation_expired",
+    ):
+        observed_at = NOW - timedelta(minutes=15) + timedelta(seconds=3)
+
+        approval_decided_at = NOW - timedelta(minutes=1)
+
+    inputs.incident.first_observed_at = observed_at
+    inputs.incident.last_observed_at = observed_at
+
+    inputs.investigation.incident_context["first_observed_at"] = observed_at.isoformat()
+
+    inputs.investigation.incident_context["last_observed_at"] = observed_at.isoformat()
+
+    inputs.investigation.evidence[0]["observed_at"] = observed_at.isoformat()
+
+    inputs.investigation.created_at = observed_at + timedelta(seconds=5)
+
+    attempt.created_at = observed_at + timedelta(seconds=10)
+
     inputs.investigation.incident_context["fault_state"] = {
         "instance_id": str(uuid4()),
         "generation": 7,
         "mode": "error_rate",
-        "changed_at": (OBSERVED_AT - timedelta(seconds=30)).isoformat(),
+        "changed_at": (observed_at - timedelta(seconds=30)).isoformat(),
     }
 
     attempt.plan["actions"].append(
@@ -548,7 +584,7 @@ def test_execution_service_validates_reset_evidence_binding(
         reason="Synthetic sandbox recovery approval",
         review_fingerprint=fingerprint,
         fingerprint_version=1,
-        decided_at=OBSERVED_AT + timedelta(seconds=15),
+        decided_at=approval_decided_at,
     )
 
     harness.dispatcher.get_fault_state.return_value = FaultState.model_validate(
@@ -679,6 +715,18 @@ def test_execution_service_validates_reset_evidence_binding(
         post_commit_at = NOW + timedelta(seconds=11)
 
     elif scenario == "post_commit_clock_regression":
+        post_commit_at = NOW + timedelta(seconds=4)
+
+    elif scenario in (
+        "post_commit_approval_boundary",
+        "post_commit_investigation_boundary",
+    ):
+        post_commit_at = NOW + timedelta(seconds=3)
+
+    elif scenario in (
+        "post_commit_approval_expired",
+        "post_commit_investigation_expired",
+    ):
         post_commit_at = NOW + timedelta(seconds=4)
 
     def complete_authorization_lock():
@@ -879,6 +927,10 @@ def test_execution_service_validates_reset_evidence_binding(
         "post_commit_boundary",
         "expired_during_commit",
         "post_commit_clock_regression",
+        "post_commit_approval_boundary",
+        "post_commit_approval_expired",
+        "post_commit_investigation_boundary",
+        "post_commit_investigation_expired",
     )
 
     if scenario in committed_intent_scenarios:
