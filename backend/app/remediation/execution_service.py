@@ -214,11 +214,76 @@ class ExecutionService:
                     }
 
                 else:
-                    result = self._dispatcher.execute(
-                        action,
-                        evaluation_time=post_commit_at,
-                        expected_fault=authorized_fault,
-                    )
+                    with session_scope(
+                        self._session_factory,
+                    ) as session:
+                        try:
+                            try:
+                                (
+                                    dispatch_attempt,
+                                    dispatch_investigation,
+                                    dispatch_incident,
+                                    dispatch_approval,
+                                ) = self._load_authorization_records(
+                                    session,
+                                    attempt_id,
+                                )
+
+                            except LookupError:
+                                raise ExecutionSafetyError(
+                                    "authorization_record_missing",
+                                ) from None
+
+                            dispatch_at = self._clock()
+
+                            validate_reset_evidence_freshness(
+                                evidence,
+                                evaluation_time=dispatch_at,
+                            )
+
+                            if dispatch_at < post_commit_at:
+                                raise ExecutionSafetyError(
+                                    "invalid_evidence_timestamp",
+                                )
+
+                            validate_fault_authorization(
+                                incident=dispatch_incident,
+                                investigation=dispatch_investigation,
+                                attempt=dispatch_attempt,
+                                approval=dispatch_approval,
+                                review_fingerprint=request.review_fingerprint,
+                                current_fault=authorized_fault,
+                                evaluation_time=dispatch_at,
+                            )
+
+                            if (
+                                dispatch_approval is None
+                                or dispatch_approval.id != reserved_approval_id
+                            ):
+                                raise ExecutionSafetyError(
+                                    "approval_identity_mismatch",
+                                )
+
+                        except (ExecutionSafetyError, FaultStateError) as exc:
+                            session.rollback()
+
+                            result = {
+                                "action": action.action,
+                                "status": "blocked",
+                                "error_code": exc.code,
+                                "details": {
+                                    "service_name": action.target_service,
+                                },
+                            }
+
+                        else:
+                            result = self._dispatcher.execute(
+                                action,
+                                evaluation_time=dispatch_at,
+                                expected_fault=authorized_fault,
+                            )
+
+                            session.commit()
 
             else:
                 result = self._dispatcher.execute(

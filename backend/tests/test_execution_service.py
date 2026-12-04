@@ -198,6 +198,8 @@ def harness(
     authorization_overrides = {}
     authorization_lock_hook = Mock()
     authorization_commit_hook = Mock()
+    dispatch_overrides = {}
+    dispatch_lock_hook = Mock()
 
     def create_session():
         session = Mock(spec=Session)
@@ -214,6 +216,9 @@ def harness(
             if session_index == 3:
                 records.update(authorization_overrides)
 
+            elif session_index == 4:
+                records.update(dispatch_overrides)
+
             record = records.get(model)
 
             if record is None or record.id != identity:
@@ -226,6 +231,14 @@ def harness(
                 authorization_lock_hook()
 
                 return authorization_overrides.get(
+                    RemediationApproval,
+                    inputs.approval,
+                )
+
+            if session_index == 4:
+                dispatch_lock_hook()
+
+                return dispatch_overrides.get(
                     RemediationApproval,
                     inputs.approval,
                 )
@@ -283,6 +296,8 @@ def harness(
         authorization_overrides=authorization_overrides,
         authorization_lock_hook=authorization_lock_hook,
         authorization_commit_hook=authorization_commit_hook,
+        dispatch_overrides=dispatch_overrides,
+        dispatch_lock_hook=dispatch_lock_hook,
         intent_repository=intent_repository,
         intent_repository_constructor=intent_repository_constructor,
     )
@@ -506,6 +521,18 @@ def test_execution_service_enforces_eligibility(
         ("post_commit_investigation_boundary", "fault_state_changed"),
         ("post_commit_investigation_expired", "investigation_expired"),
         ("reset_acknowledged", "recovery_unverified"),
+        ("dispatch_incident_resolved", "incident_not_active"),
+        ("dispatch_plan_modified", "review_fingerprint_mismatch"),
+        ("dispatch_incident_missing", "authorization_record_missing"),
+        ("dispatch_approval_missing", "approval_required"),
+        ("dispatch_approval_rejected", "approval_not_granted"),
+        ("dispatch_approval_replaced", "approval_identity_mismatch"),
+        ("dispatch_evidence_expired", "reset_evidence_expired"),
+        ("dispatch_clock_regression", "invalid_evidence_timestamp"),
+        ("dispatch_approval_boundary", "fault_state_changed"),
+        ("dispatch_approval_expired", "approval_expired"),
+        ("dispatch_investigation_boundary", "fault_state_changed"),
+        ("dispatch_investigation_expired", "investigation_expired"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -522,6 +549,8 @@ def test_execution_service_validates_reset_evidence_binding(
     if scenario in (
         "post_commit_approval_boundary",
         "post_commit_approval_expired",
+        "dispatch_approval_boundary",
+        "dispatch_approval_expired",
     ):
         observed_at = NOW - timedelta(minutes=11)
 
@@ -530,6 +559,8 @@ def test_execution_service_validates_reset_evidence_binding(
     elif scenario in (
         "post_commit_investigation_boundary",
         "post_commit_investigation_expired",
+        "dispatch_investigation_boundary",
+        "dispatch_investigation_expired",
     ):
         observed_at = NOW - timedelta(minutes=15) + timedelta(seconds=3)
 
@@ -706,7 +737,10 @@ def test_execution_service_validates_reset_evidence_binding(
 
     post_commit_at = finished_at
 
-    if scenario == "post_commit_fresh":
+    if scenario in (
+        "post_commit_fresh",
+        "dispatch_clock_regression",
+    ):
         post_commit_at = NOW + timedelta(seconds=3)
 
     elif scenario == "post_commit_boundary":
@@ -752,6 +786,83 @@ def test_execution_service_validates_reset_evidence_binding(
         harness.clock.side_effect = read_post_commit_clock
 
     harness.authorization_commit_hook.side_effect = complete_authorization_commit
+
+    dispatch_blocked_scenarios = (
+        "dispatch_incident_resolved",
+        "dispatch_plan_modified",
+        "dispatch_incident_missing",
+        "dispatch_approval_missing",
+        "dispatch_approval_rejected",
+        "dispatch_approval_replaced",
+        "dispatch_evidence_expired",
+        "dispatch_clock_regression",
+        "dispatch_approval_expired",
+        "dispatch_investigation_expired",
+    )
+
+    dispatch_at = post_commit_at
+
+    if scenario == "dispatch_incident_resolved":
+        updated_incident = deepcopy(inputs.incident)
+        updated_incident.status = "resolved"
+
+        harness.dispatch_overrides[Incident] = updated_incident
+
+    elif scenario == "dispatch_plan_modified":
+        updated_attempt = deepcopy(inputs.attempt)
+        updated_attempt.plan["summary"] = "Modified after intent commit"
+
+        harness.dispatch_overrides[RemediationAttempt] = updated_attempt
+
+    elif scenario == "dispatch_incident_missing":
+        harness.dispatch_overrides[Incident] = None
+
+    elif scenario == "dispatch_approval_missing":
+        harness.dispatch_overrides[RemediationApproval] = None
+
+    elif scenario == "dispatch_approval_rejected":
+        updated_approval = deepcopy(inputs.approval)
+        updated_approval.decision = "rejected"
+
+        harness.dispatch_overrides[RemediationApproval] = updated_approval
+
+    elif scenario == "dispatch_approval_replaced":
+        updated_approval = deepcopy(inputs.approval)
+        updated_approval.id = uuid4()
+
+        harness.dispatch_overrides[RemediationApproval] = updated_approval
+
+    elif scenario == "dispatch_evidence_expired":
+        dispatch_at = NOW + timedelta(seconds=11)
+
+    elif scenario == "dispatch_clock_regression":
+        dispatch_at = post_commit_at - timedelta(seconds=1)
+
+    elif scenario in (
+        "dispatch_approval_boundary",
+        "dispatch_investigation_boundary",
+    ):
+        dispatch_at = NOW + timedelta(seconds=3)
+
+    elif scenario in (
+        "dispatch_approval_expired",
+        "dispatch_investigation_expired",
+    ):
+        dispatch_at = NOW + timedelta(seconds=4)
+
+    def complete_dispatch_lock():
+        harness.sessions[3].commit.assert_called_once()
+        harness.sessions[3].close.assert_called_once()
+
+        if scenario == "dispatch_clock_regression":
+            assert post_commit_at == NOW + timedelta(seconds=3)
+            assert dispatch_at == NOW + timedelta(seconds=2)
+            assert dispatch_at < post_commit_at
+
+        harness.clock.side_effect = None
+        harness.clock.return_value = dispatch_at
+
+    harness.dispatch_lock_hook.side_effect = complete_dispatch_lock
 
     def record_intent(execution_id, *, evidence, intended_at):
         assert execution_id == inputs.execution_id
@@ -804,6 +915,8 @@ def test_execution_service_validates_reset_evidence_binding(
         "post_commit_approval_boundary",
         "post_commit_investigation_boundary",
         "reset_acknowledged",
+        "dispatch_approval_boundary",
+        "dispatch_investigation_boundary",
     )
 
     dispatch_expected = scenario in dispatch_scenarios
@@ -856,14 +969,24 @@ def test_execution_service_validates_reset_evidence_binding(
 
         assert dispatch_expected
         assert expected_fault == reviewed_fault
-        assert evaluation_time == post_commit_at
+        assert evaluation_time == dispatch_at
 
-        assert len(harness.sessions) == 4
+        assert len(harness.sessions) == 5
 
-        for session in harness.sessions:
+        for session in harness.sessions[:4]:
             session.commit.assert_called_once()
             session.close.assert_called_once()
             session.rollback.assert_not_called()
+
+        dispatch_session = harness.sessions[4]
+
+        dispatch_session.get.assert_called()
+        dispatch_session.scalar.assert_called_once()
+        dispatch_session.commit.assert_not_called()
+        dispatch_session.rollback.assert_not_called()
+        dispatch_session.close.assert_not_called()
+
+        harness.dispatch_lock_hook.assert_called_once()
 
         harness.authorization_commit_hook.assert_called_once()
 
@@ -982,7 +1105,7 @@ def test_execution_service_validates_reset_evidence_binding(
         reset_invocation = harness.dispatcher.execute.call_args_list[-1]
 
         assert reset_invocation.kwargs == {
-            "evaluation_time": post_commit_at,
+            "evaluation_time": dispatch_at,
             "expected_fault": reviewed_fault,
         }
 
@@ -1024,7 +1147,7 @@ def test_execution_service_validates_reset_evidence_binding(
     harness.repository.finish.assert_called_once_with(
         execution_id,
         status=expected_execution_status,
-        finished_at=post_commit_at,
+        finished_at=dispatch_at,
         error_code=expected_error,
         verification_result=None,
     )
@@ -1042,10 +1165,17 @@ def test_execution_service_validates_reset_evidence_binding(
         "post_commit_investigation_boundary",
         "post_commit_investigation_expired",
         "reset_acknowledged",
+        "dispatch_approval_boundary",
+        "dispatch_investigation_boundary",
+        *dispatch_blocked_scenarios,
+    )
+
+    final_authorization_expected = (
+        dispatch_expected or scenario in dispatch_blocked_scenarios
     )
 
     if scenario in committed_intent_scenarios:
-        assert len(harness.sessions) == 6
+        assert len(harness.sessions) == (7 if final_authorization_expected else 6)
 
         authorization_session = harness.sessions[3]
 
@@ -1107,6 +1237,52 @@ def test_execution_service_validates_reset_evidence_binding(
         authorization_session.commit.assert_called_once()
         authorization_session.close.assert_called_once()
         harness.authorization_commit_hook.assert_called_once()
+        if final_authorization_expected:
+            dispatch_session = harness.sessions[4]
+
+            assert dispatch_session.get.call_args_list == [
+                call(
+                    RemediationAttempt,
+                    attempt.id,
+                    with_for_update=True,
+                    populate_existing=True,
+                ),
+                call(
+                    Investigation,
+                    inputs.investigation.id,
+                    with_for_update=True,
+                    populate_existing=True,
+                ),
+                call(
+                    Incident,
+                    inputs.incident.id,
+                    with_for_update=True,
+                    populate_existing=True,
+                ),
+            ]
+
+            if scenario == "dispatch_incident_missing":
+                dispatch_session.scalar.assert_not_called()
+                harness.dispatch_lock_hook.assert_not_called()
+
+            else:
+                dispatch_session.scalar.assert_called_once()
+                harness.dispatch_lock_hook.assert_called_once()
+
+                dispatch_statement = dispatch_session.scalar.call_args.args[0]
+
+                assert "FOR UPDATE" in str(
+                    dispatch_statement.compile(
+                        dialect=postgresql.dialect(),
+                    )
+                )
+
+                assert (
+                    dispatch_statement.get_execution_options().get(
+                        "populate_existing",
+                    )
+                    is True
+                )
 
     elif harness.authorization_overrides or scenario in (
         "expired_during_lock",
@@ -1136,6 +1312,11 @@ def test_execution_service_validates_reset_evidence_binding(
         ):
             session.commit.assert_not_called()
             session.rollback.assert_called_once()
+
+        elif index == 4 and scenario in dispatch_blocked_scenarios:
+            session.commit.assert_not_called()
+            session.rollback.assert_called_once()
+
         else:
             session.commit.assert_called_once()
             session.rollback.assert_not_called()
