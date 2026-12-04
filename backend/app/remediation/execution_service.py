@@ -183,6 +183,18 @@ class ExecutionService:
 
                         session.commit()
 
+                    post_commit_at = self._clock()
+
+                    validate_reset_evidence_freshness(
+                        evidence,
+                        evaluation_time=post_commit_at,
+                    )
+
+                    if post_commit_at < intended_at:
+                        raise ExecutionSafetyError(
+                            "invalid_evidence_timestamp",
+                        )
+
                 except (ExecutionSafetyError, FaultStateError) as exc:
                     error_code = exc.code
 

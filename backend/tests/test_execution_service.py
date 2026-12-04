@@ -197,6 +197,7 @@ def harness(
     commit_failures = set()
     authorization_overrides = {}
     authorization_lock_hook = Mock()
+    authorization_commit_hook = Mock()
 
     def create_session():
         session = Mock(spec=Session)
@@ -234,6 +235,9 @@ def harness(
         def commit():
             if session_index in commit_failures:
                 raise SQLAlchemyError("Sensitive database failure")
+
+            if session_index == 3 and session.scalar.called:
+                authorization_commit_hook()
 
         session.get.side_effect = get_record
         session.scalar.side_effect = get_approval
@@ -278,6 +282,7 @@ def harness(
         clock=clock,
         authorization_overrides=authorization_overrides,
         authorization_lock_hook=authorization_lock_hook,
+        authorization_commit_hook=authorization_commit_hook,
         intent_repository=intent_repository,
         intent_repository_constructor=intent_repository_constructor,
     )
@@ -492,6 +497,10 @@ def test_execution_service_enforces_eligibility(
         ("intent_missing_execution", "Execution not found"),
         ("intent_insert_failure", "Synthetic intent insert failure"),
         ("intent_commit_failure", "Sensitive database failure"),
+        ("post_commit_fresh", "state_change_execution_unavailable"),
+        ("post_commit_boundary", "state_change_execution_unavailable"),
+        ("expired_during_commit", "reset_evidence_expired"),
+        ("post_commit_clock_regression", "invalid_evidence_timestamp"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -655,10 +664,45 @@ def test_execution_service_validates_reset_evidence_binding(
     elif scenario == "expired_during_lock":
         finished_at = NOW + timedelta(seconds=11)
 
+    elif scenario == "post_commit_clock_regression":
+        finished_at = NOW + timedelta(seconds=5)
+
+    post_commit_at = finished_at
+
+    if scenario == "post_commit_fresh":
+        post_commit_at = NOW + timedelta(seconds=3)
+
+    elif scenario == "post_commit_boundary":
+        post_commit_at = NOW + timedelta(seconds=10)
+
+    elif scenario == "expired_during_commit":
+        post_commit_at = NOW + timedelta(seconds=11)
+
+    elif scenario == "post_commit_clock_regression":
+        post_commit_at = NOW + timedelta(seconds=4)
+
     def complete_authorization_lock():
         harness.clock.return_value = finished_at
 
     harness.authorization_lock_hook.side_effect = complete_authorization_lock
+
+    def complete_authorization_commit():
+        harness.intent_repository.record_intent.assert_called_once_with(
+            inputs.execution_id,
+            evidence=evidence,
+            intended_at=finished_at,
+        )
+
+        def read_post_commit_clock():
+            harness.sessions[3].commit.assert_called_once()
+            harness.sessions[3].close.assert_called_once()
+
+            return post_commit_at
+
+        harness.clock.return_value = post_commit_at
+        harness.clock.side_effect = read_post_commit_clock
+
+    harness.authorization_commit_hook.side_effect = complete_authorization_commit
 
     def record_intent(execution_id, *, evidence, intended_at):
         assert execution_id == inputs.execution_id
@@ -756,6 +800,7 @@ def test_execution_service_validates_reset_evidence_binding(
         ]
 
         harness.repository.finish.assert_not_called()
+        harness.authorization_commit_hook.assert_not_called()
 
         return
 
@@ -821,16 +866,22 @@ def test_execution_service_validates_reset_evidence_binding(
     harness.repository.finish.assert_called_once_with(
         execution_id,
         status="blocked",
-        finished_at=finished_at,
+        finished_at=post_commit_at,
         error_code=expected_error,
         verification_result=None,
     )
 
-    if scenario in (
+    committed_intent_scenarios = (
         "matching",
         "freshness_boundary",
         "lock_freshness_boundary",
-    ):
+        "post_commit_fresh",
+        "post_commit_boundary",
+        "expired_during_commit",
+        "post_commit_clock_regression",
+    )
+
+    if scenario in committed_intent_scenarios:
         assert len(harness.sessions) == 6
 
         authorization_session = harness.sessions[3]
@@ -892,6 +943,7 @@ def test_execution_service_validates_reset_evidence_binding(
 
         authorization_session.commit.assert_called_once()
         authorization_session.close.assert_called_once()
+        harness.authorization_commit_hook.assert_called_once()
 
     elif harness.authorization_overrides or scenario in (
         "expired_during_lock",
@@ -941,13 +993,12 @@ def test_execution_service_validates_reset_evidence_binding(
             intended_at=finished_at,
         )
 
-    elif scenario not in (
-        "matching",
-        "freshness_boundary",
-        "lock_freshness_boundary",
-    ):
+    elif scenario not in committed_intent_scenarios:
         harness.intent_repository_constructor.assert_not_called()
         harness.intent_repository.record_intent.assert_not_called()
+
+    if scenario not in committed_intent_scenarios:
+        harness.authorization_commit_hook.assert_not_called()
 
 
 @pytest.mark.parametrize(
