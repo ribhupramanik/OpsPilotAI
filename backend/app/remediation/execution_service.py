@@ -70,9 +70,11 @@ class ExecutionService:
             )
             repository = ExecutionRepository(session)
 
+            reserved_approval_id = approval.id if approval is not None else None
+
             execution_id = repository.reserve(
                 attempt=attempt,
-                approval_id=approval.id if approval is not None else None,
+                approval_id=reserved_approval_id,
                 operator_id=operator_id,
                 review_fingerprint=request.review_fingerprint,
             )
@@ -128,10 +130,33 @@ class ExecutionService:
                         with session_scope(
                             self._session_factory,
                         ) as session:
-                            self._load_authorization_records(
+                            (
+                                refreshed_attempt,
+                                refreshed_investigation,
+                                refreshed_incident,
+                                refreshed_approval,
+                            ) = self._load_authorization_records(
                                 session,
                                 attempt_id,
                             )
+
+                            validate_fault_authorization(
+                                incident=refreshed_incident,
+                                investigation=refreshed_investigation,
+                                attempt=refreshed_attempt,
+                                approval=refreshed_approval,
+                                review_fingerprint=request.review_fingerprint,
+                                current_fault=authorized_fault,
+                                evaluation_time=self._clock(),
+                            )
+
+                            if (
+                                refreshed_approval is None
+                                or refreshed_approval.id != reserved_approval_id
+                            ):
+                                raise ExecutionSafetyError(
+                                    "approval_identity_mismatch",
+                                )
 
                             session.commit()
 

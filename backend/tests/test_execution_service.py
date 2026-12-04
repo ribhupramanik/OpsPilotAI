@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -179,6 +180,7 @@ def harness(
 
     sessions = []
     commit_failures = set()
+    authorization_overrides = {}
 
     def create_session():
         session = Mock(spec=Session)
@@ -192,6 +194,9 @@ def harness(
                 Incident: inputs.incident,
             }
 
+            if session_index == 3:
+                records.update(authorization_overrides)
+
             record = records.get(model)
 
             if record is None or record.id != identity:
@@ -199,12 +204,21 @@ def harness(
 
             return record
 
+        def get_approval(*args, **kwargs):
+            if session_index == 3:
+                return authorization_overrides.get(
+                    RemediationApproval,
+                    inputs.approval,
+                )
+
+            return inputs.approval
+
         def commit():
             if session_index in commit_failures:
                 raise SQLAlchemyError("Sensitive database failure")
 
         session.get.side_effect = get_record
-        session.scalar.side_effect = lambda *args, **kwargs: inputs.approval
+        session.scalar.side_effect = get_approval
         session.commit.side_effect = commit
 
         sessions.append(session)
@@ -244,6 +258,7 @@ def harness(
         sessions=sessions,
         commit_failures=commit_failures,
         clock=clock,
+        authorization_overrides=authorization_overrides,
     )
 
 
@@ -436,6 +451,15 @@ def test_execution_service_enforces_eligibility(
         ("freshness_boundary", "state_change_execution_unavailable"),
         ("expired_after_collection", "reset_evidence_expired"),
         ("future_evaluation", "invalid_evidence_timestamp"),
+        ("missing_attempt", "authorization_record_missing"),
+        ("missing_investigation", "authorization_record_missing"),
+        ("missing_incident", "authorization_record_missing"),
+        ("resolved_incident", "incident_not_active"),
+        ("modified_plan", "review_fingerprint_mismatch"),
+        ("ineligible_investigation", "investigation_not_eligible"),
+        ("missing_approval", "approval_required"),
+        ("rejected_approval", "approval_not_granted"),
+        ("replaced_approval", "approval_identity_mismatch"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -547,6 +571,45 @@ def test_execution_service_validates_reset_evidence_binding(
         assert evaluation_time == NOW
 
         harness.clock.return_value = completed_at
+
+        overrides = harness.authorization_overrides
+
+        if scenario == "missing_attempt":
+            overrides[RemediationAttempt] = None
+
+        elif scenario == "missing_investigation":
+            overrides[Investigation] = None
+
+        elif scenario == "missing_incident":
+            overrides[Incident] = None
+
+        elif scenario == "resolved_incident":
+            updated_incident = deepcopy(inputs.incident)
+            updated_incident.status = "resolved"
+            overrides[Incident] = updated_incident
+
+        elif scenario == "modified_plan":
+            updated_attempt = deepcopy(inputs.attempt)
+            updated_attempt.plan["summary"] = "Modified after execution authorization"
+            overrides[RemediationAttempt] = updated_attempt
+
+        elif scenario == "ineligible_investigation":
+            updated_investigation = deepcopy(inputs.investigation)
+            updated_investigation.status = "failed"
+            overrides[Investigation] = updated_investigation
+
+        elif scenario == "missing_approval":
+            overrides[RemediationApproval] = None
+
+        elif scenario == "rejected_approval":
+            updated_approval = deepcopy(inputs.approval)
+            updated_approval.decision = "rejected"
+            overrides[RemediationApproval] = updated_approval
+
+        elif scenario == "replaced_approval":
+            updated_approval = deepcopy(inputs.approval)
+            updated_approval.id = uuid4()
+            overrides[RemediationApproval] = updated_approval
 
         return None if scenario == "missing_evidence" else evidence
 
@@ -667,13 +730,27 @@ def test_execution_service_validates_reset_evidence_binding(
         authorization_session.commit.assert_called_once()
         authorization_session.close.assert_called_once()
 
+    elif harness.authorization_overrides:
+        assert len(harness.sessions) == 6
+
+        authorization_session = harness.sessions[3]
+
+        authorization_session.commit.assert_not_called()
+        authorization_session.rollback.assert_called_once()
+        authorization_session.close.assert_called_once()
+
     else:
         assert len(harness.sessions) == 5
 
-    for session in harness.sessions:
-        session.commit.assert_called_once()
+    for index, session in enumerate(harness.sessions):
+        if index == 3 and harness.authorization_overrides:
+            session.commit.assert_not_called()
+            session.rollback.assert_called_once()
+        else:
+            session.commit.assert_called_once()
+            session.rollback.assert_not_called()
+
         session.close.assert_called_once()
-        session.rollback.assert_not_called()
 
 
 @pytest.mark.parametrize(
