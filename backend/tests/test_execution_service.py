@@ -471,13 +471,13 @@ def test_execution_service_enforces_eligibility(
 @pytest.mark.parametrize(
     ("scenario", "expected_error"),
     [
-        ("matching", "state_change_execution_unavailable"),
+        ("matching", "fault_state_changed"),
         ("generation", "reset_evidence_fault_mismatch"),
         ("instance", "reset_evidence_fault_mismatch"),
         ("mode", "reset_evidence_fault_mismatch"),
         ("changed_at", "reset_evidence_fault_mismatch"),
         ("missing_evidence", "invalid_reset_evidence"),
-        ("freshness_boundary", "state_change_execution_unavailable"),
+        ("freshness_boundary", "fault_state_changed"),
         ("expired_after_collection", "reset_evidence_expired"),
         ("future_evaluation", "invalid_evidence_timestamp"),
         ("missing_attempt", "authorization_record_missing"),
@@ -489,7 +489,7 @@ def test_execution_service_enforces_eligibility(
         ("missing_approval", "approval_required"),
         ("rejected_approval", "approval_not_granted"),
         ("replaced_approval", "approval_identity_mismatch"),
-        ("lock_freshness_boundary", "state_change_execution_unavailable"),
+        ("lock_freshness_boundary", "fault_state_changed"),
         ("expired_during_lock", "reset_evidence_expired"),
         ("intent_not_ready", "execution_not_ready_for_reset"),
         ("intent_invalid_evidence", "invalid_reset_intent_evidence"),
@@ -497,14 +497,15 @@ def test_execution_service_enforces_eligibility(
         ("intent_missing_execution", "Execution not found"),
         ("intent_insert_failure", "Synthetic intent insert failure"),
         ("intent_commit_failure", "Sensitive database failure"),
-        ("post_commit_fresh", "state_change_execution_unavailable"),
-        ("post_commit_boundary", "state_change_execution_unavailable"),
+        ("post_commit_fresh", "fault_state_changed"),
+        ("post_commit_boundary", "fault_state_changed"),
         ("expired_during_commit", "reset_evidence_expired"),
         ("post_commit_clock_regression", "invalid_evidence_timestamp"),
-        ("post_commit_approval_boundary", "state_change_execution_unavailable"),
+        ("post_commit_approval_boundary", "fault_state_changed"),
         ("post_commit_approval_expired", "approval_expired"),
-        ("post_commit_investigation_boundary", "state_change_execution_unavailable"),
+        ("post_commit_investigation_boundary", "fault_state_changed"),
         ("post_commit_investigation_expired", "investigation_expired"),
+        ("reset_acknowledged", "recovery_unverified"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -794,6 +795,92 @@ def test_execution_service_validates_reset_evidence_binding(
 
     harness.intent_repository.record_intent.side_effect = record_intent
 
+    dispatch_scenarios = (
+        "matching",
+        "freshness_boundary",
+        "lock_freshness_boundary",
+        "post_commit_fresh",
+        "post_commit_boundary",
+        "post_commit_approval_boundary",
+        "post_commit_investigation_boundary",
+        "reset_acknowledged",
+    )
+
+    dispatch_expected = scenario in dispatch_scenarios
+
+    reset_result = {
+        "action": "reset_demo_fault",
+        "status": "blocked",
+        "error_code": "fault_state_changed",
+        "details": {
+            "service_name": "demo-api",
+            "before": reviewed_fault.model_dump(mode="json"),
+            "http_status": 409,
+        },
+    }
+
+    if scenario == "reset_acknowledged":
+        recovered_fault = reviewed_fault.model_copy(
+            update={
+                "generation": reviewed_fault.generation + 1,
+                "mode": "normal",
+                "changed_at": post_commit_at,
+            },
+        )
+
+        reset_result = {
+            "action": "reset_demo_fault",
+            "status": "succeeded",
+            "details": {
+                "service_name": "demo-api",
+                "before": reviewed_fault.model_dump(mode="json"),
+                "after": recovered_fault.model_dump(mode="json"),
+            },
+        }
+
+    execute_diagnostic = harness.dispatcher.execute.side_effect
+
+    def execute_action(
+        action,
+        *,
+        evaluation_time,
+        expected_fault=None,
+    ):
+        if action.action != "reset_demo_fault":
+            assert expected_fault is None
+
+            return execute_diagnostic(
+                action,
+                evaluation_time=evaluation_time,
+            )
+
+        assert dispatch_expected
+        assert expected_fault == reviewed_fault
+        assert evaluation_time == post_commit_at
+
+        assert len(harness.sessions) == 4
+
+        for session in harness.sessions:
+            session.commit.assert_called_once()
+            session.close.assert_called_once()
+            session.rollback.assert_not_called()
+
+        harness.authorization_commit_hook.assert_called_once()
+
+        harness.intent_repository.record_intent.assert_called_once_with(
+            inputs.execution_id,
+            evidence=evidence,
+            intended_at=finished_at,
+        )
+
+        assert harness.repository.record_action_result.call_count == 2
+
+        harness.repository.finish.assert_not_called()
+
+        return reset_result
+
+    harness.dispatcher.execute.side_effect = execute_action
+
     if scenario == "intent_commit_failure":
         harness.commit_failures.add(3)
 
@@ -877,21 +964,40 @@ def test_execution_service_validates_reset_evidence_binding(
         started_at=NOW,
     )
 
-    assert harness.dispatcher.execute.call_count == 2
+    expected_actions = list(DIAGNOSTIC_ACTIONS)
+
+    if dispatch_expected:
+        expected_actions.append("reset_demo_fault")
+
+    assert harness.dispatcher.execute.call_count == len(
+        expected_actions,
+    )
 
     assert [
         invocation.args[0].action
-        for invocation in (harness.dispatcher.execute.call_args_list)
-    ] == list(DIAGNOSTIC_ACTIONS)
+        for invocation in harness.dispatcher.execute.call_args_list
+    ] == expected_actions
 
-    blocked_result = {
-        "action": "reset_demo_fault",
-        "status": "blocked",
-        "error_code": expected_error,
-        "details": {
-            "service_name": "demo-api",
-        },
-    }
+    if dispatch_expected:
+        reset_invocation = harness.dispatcher.execute.call_args_list[-1]
+
+        assert reset_invocation.kwargs == {
+            "evaluation_time": post_commit_at,
+            "expected_fault": reviewed_fault,
+        }
+
+    if dispatch_expected:
+        expected_reset_result = reset_result
+
+    else:
+        expected_reset_result = {
+            "action": "reset_demo_fault",
+            "status": "blocked",
+            "error_code": expected_error,
+            "details": {
+                "service_name": "demo-api",
+            },
+        }
 
     assert harness.repository.record_action_result.call_args_list == [
         call(
@@ -907,13 +1013,17 @@ def test_execution_service_validates_reset_evidence_binding(
         call(
             execution_id,
             action_index=2,
-            result=blocked_result,
+            result=expected_reset_result,
         ),
     ]
 
+    expected_execution_status = (
+        "indeterminate" if scenario == "reset_acknowledged" else "blocked"
+    )
+
     harness.repository.finish.assert_called_once_with(
         execution_id,
-        status="blocked",
+        status=expected_execution_status,
         finished_at=post_commit_at,
         error_code=expected_error,
         verification_result=None,
@@ -931,6 +1041,7 @@ def test_execution_service_validates_reset_evidence_binding(
         "post_commit_approval_expired",
         "post_commit_investigation_boundary",
         "post_commit_investigation_expired",
+        "reset_acknowledged",
     )
 
     if scenario in committed_intent_scenarios:

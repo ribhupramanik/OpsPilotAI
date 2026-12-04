@@ -92,8 +92,6 @@ class ExecutionService:
 
         for index, action in enumerate(plan.actions):
             if action.action == "reset_demo_fault":
-                error_code = "state_change_execution_unavailable"
-
                 try:
                     current_fault = self._dispatcher.get_fault_state()
 
@@ -206,16 +204,21 @@ class ExecutionService:
                     )
 
                 except (ExecutionSafetyError, FaultStateError) as exc:
-                    error_code = exc.code
+                    result = {
+                        "action": action.action,
+                        "status": "blocked",
+                        "error_code": exc.code,
+                        "details": {
+                            "service_name": action.target_service,
+                        },
+                    }
 
-                result = {
-                    "action": action.action,
-                    "status": "blocked",
-                    "error_code": error_code,
-                    "details": {
-                        "service_name": action.target_service,
-                    },
-                }
+                else:
+                    result = self._dispatcher.execute(
+                        action,
+                        evaluation_time=post_commit_at,
+                        expected_fault=authorized_fault,
+                    )
 
             else:
                 result = self._dispatcher.execute(
@@ -242,6 +245,12 @@ class ExecutionService:
             if result["status"] != "succeeded":
                 final_status = result["status"]
                 final_error_code = result["error_code"]
+
+                break
+
+            if action.action == "reset_demo_fault":
+                final_status = "indeterminate"
+                final_error_code = "recovery_unverified"
 
                 break
 
