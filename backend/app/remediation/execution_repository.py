@@ -1,0 +1,244 @@
+from copy import deepcopy
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from app.models.remediation import RemediationAttempt
+from app.models.remediation_execution import RemediationExecution
+from app.remediation.execution_schemas import (
+    ExecutionRequest,
+    validate_execution_transition,
+)
+from app.remediation.integrity import FINGERPRINT_VERSION
+from app.remediation.schemas import RemediationPlan
+
+TERMINAL_EXECUTION_STATUSES = (
+    "succeeded",
+    "failed",
+    "blocked",
+    "indeterminate",
+)
+
+
+class ExecutionConflictError(RuntimeError):
+    pass
+
+
+class ExecutionRepository:
+    def __init__(
+        self,
+        session: Session,
+    ) -> None:
+        self._session = session
+
+    def _get_for_update(
+        self,
+        execution_id: UUID,
+    ) -> RemediationExecution:
+        execution = self._session.get(
+            RemediationExecution,
+            execution_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        if execution is None:
+            raise LookupError("Execution not found")
+
+        return execution
+
+    def reserve(
+        self,
+        *,
+        attempt: RemediationAttempt,
+        approval_id: UUID | None,
+        operator_id: str,
+        review_fingerprint: str,
+    ) -> UUID:
+        if attempt.status != "planned" or attempt.plan is None:
+            raise ValueError("Remediation attempt is not eligible for execution")
+
+        if (
+            type(attempt.changes_state) is not bool
+            or type(attempt.requires_approval) is not bool
+            or (attempt.changes_state and not attempt.requires_approval)
+        ):
+            raise ValueError("Invalid execution policy metadata")
+
+        if attempt.requires_approval != (approval_id is not None):
+            raise ValueError("Invalid execution approval reference")
+
+        if (
+            not isinstance(operator_id, str)
+            or not operator_id.strip()
+            or operator_id != operator_id.strip()
+            or len(operator_id) > 255
+            or not operator_id.isprintable()
+        ):
+            raise ValueError("Invalid execution operator identity")
+
+        request = ExecutionRequest(
+            review_fingerprint=review_fingerprint,
+        )
+
+        RemediationPlan.model_validate(attempt.plan)
+
+        statement = (
+            insert(RemediationExecution)
+            .values(
+                id=uuid4(),
+                remediation_attempt_id=attempt.id,
+                approval_id=approval_id,
+                operator_id=operator_id,
+                review_fingerprint=request.review_fingerprint,
+                fingerprint_version=FINGERPRINT_VERSION,
+                status="pending",
+                plan_snapshot=deepcopy(attempt.plan),
+                changes_state=attempt.changes_state,
+                requires_approval=attempt.requires_approval,
+                action_results=[],
+            )
+            .on_conflict_do_nothing(
+                index_elements=["remediation_attempt_id"],
+            )
+            .returning(RemediationExecution.id)
+        )
+
+        execution_id = self._session.execute(statement).scalar_one_or_none()
+
+        if execution_id is None:
+            raise ExecutionConflictError("Remediation attempt already has an execution")
+
+        return execution_id
+
+    def claim(
+        self,
+        execution_id: UUID,
+        *,
+        started_at: datetime,
+    ) -> RemediationExecution:
+        execution = self._get_for_update(execution_id)
+
+        if execution.status != "pending":
+            raise ExecutionConflictError("Execution is not pending")
+
+        validate_execution_transition(
+            execution.status,
+            "running",
+        )
+
+        execution.status = "running"
+        execution.started_at = started_at
+
+        self._session.flush()
+
+        return execution
+
+    def record_action_result(
+        self,
+        execution_id: UUID,
+        *,
+        action_index: int,
+        result: dict,
+    ) -> None:
+        execution = self._get_for_update(execution_id)
+
+        if execution.status != "running":
+            raise ExecutionConflictError("Execution is not running")
+
+        actions = execution.plan_snapshot["actions"]
+        results = execution.action_results
+
+        if (
+            type(action_index) is not int
+            or action_index != len(results)
+            or action_index >= len(actions)
+        ):
+            raise ExecutionConflictError("Unexpected execution action index")
+
+        if any(previous["status"] != "succeeded" for previous in results):
+            raise ExecutionConflictError("Previous execution action did not succeed")
+
+        if (
+            not isinstance(result, dict)
+            or result.get("action") != actions[action_index]["action"]
+            or result.get("status") not in TERMINAL_EXECUTION_STATUSES
+        ):
+            raise ValueError("Invalid execution action result")
+
+        execution.action_results = [
+            *results,
+            deepcopy(result),
+        ]
+
+        self._session.flush()
+
+    def finish(
+        self,
+        execution_id: UUID,
+        *,
+        status: str,
+        finished_at: datetime,
+        error_code: str | None = None,
+        verification_result: dict | None = None,
+    ) -> None:
+        if status not in TERMINAL_EXECUTION_STATUSES:
+            raise ValueError("Execution destination must be terminal")
+
+        execution = self._get_for_update(execution_id)
+
+        try:
+            validate_execution_transition(
+                execution.status,
+                status,
+            )
+
+        except ValueError as error:
+            raise ExecutionConflictError(
+                "Invalid execution state transition"
+            ) from error
+
+        if verification_result is not None and not isinstance(
+            verification_result, dict
+        ):
+            raise ValueError("Invalid execution verification result")
+
+        if execution.status == "pending" and verification_result is not None:
+            raise ValueError("Pending execution cannot contain verification results")
+
+        if status == "succeeded":
+            actions = execution.plan_snapshot["actions"]
+            results = execution.action_results
+
+            if (
+                error_code is not None
+                or len(results) != len(actions)
+                or any(result["status"] != "succeeded" for result in results)
+            ):
+                raise ValueError("Execution has not completed successfully")
+
+            if execution.changes_state and (
+                verification_result is None
+                or verification_result.get("status") != "verified"
+            ):
+                raise ValueError(
+                    "State-changing execution requires recovery verification"
+                )
+
+        elif (
+            not isinstance(error_code, str)
+            or not error_code.strip()
+            or error_code != error_code.strip()
+            or len(error_code) > 50
+            or not error_code.isprintable()
+        ):
+            raise ValueError("Unsuccessful execution requires a valid error code")
+
+        execution.status = status
+        execution.finished_at = finished_at
+        execution.error_code = error_code
+        execution.verification_result = deepcopy(verification_result)
+
+        self._session.flush()
