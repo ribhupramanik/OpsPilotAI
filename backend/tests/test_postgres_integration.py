@@ -3,7 +3,7 @@ import secrets
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from queue import Queue
 from threading import Barrier, Event
 from time import monotonic, sleep
@@ -54,7 +54,7 @@ from app.core.operator_config import (
 from app.incidents.detector import IncidentDetector
 from app.incidents.repository import IncidentRepository
 from app.main import create_app
-from app.models import Incident
+from app.models import Incident, RemediationExecution
 from app.models.investigation import Investigation
 from app.models.remediation import RemediationAttempt
 from app.models.remediation_approval import RemediationApproval
@@ -1287,7 +1287,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0005_remediation_approvals"
+                == "0006_remediation_executions"
             )
 
         factory = create_session_factory(app_engine)
@@ -1535,7 +1535,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0005_remediation_approvals"
+                == "0006_remediation_executions"
             )
 
     finally:
@@ -1638,7 +1638,7 @@ try:
                 "SELECT version_num "
                 "FROM opspilot_migrations.alembic_version"
             )
-         ).scalar_one() == "0005_remediation_approvals"
+         ).scalar_one() == "0006_remediation_executions"
 finally:
     engine.dispose()
 
@@ -3871,6 +3871,697 @@ def test_authenticated_remediation_approval_api_workflow(
             assert investigation.report == report
             assert investigation.evidence == evidence
             assert investigation.incident_context == context
+
+    finally:
+        engine.dispose()
+
+
+def test_remediation_execution_migration_lifecycle(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    table = RemediationExecution.__table__
+
+    observed_at = datetime.now(UTC)
+    started_at = observed_at + timedelta(seconds=1)
+    finished_at = observed_at + timedelta(seconds=2)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+
+    try:
+        with session_scope(factory) as session:
+            incident = Incident(
+                id=incident_id,
+                title="Synthetic execution incident",
+                description="Execution migration verification",
+                service_name="demo-api",
+                severity="critical",
+                status="resolved",
+                incident_kind="elevated_error_rate",
+                first_observed_at=observed_at,
+                last_observed_at=observed_at,
+            )
+
+            session.add(incident)
+            session.flush()
+
+            investigation = Investigation(
+                id=investigation_id,
+                incident_id=incident_id,
+                model_name="openai/gpt-oss-20b",
+                status="completed",
+                incident_context={
+                    "incident_id": str(incident_id),
+                    "service_name": "demo-api",
+                    "incident_kind": "elevated_error_rate",
+                    "severity": "critical",
+                    "title": incident.title,
+                    "first_observed_at": observed_at.isoformat(),
+                    "last_observed_at": observed_at.isoformat(),
+                },
+                report={
+                    "status": "completed",
+                    "summary": "Synthetic operational failure",
+                    "hypotheses": [
+                        {
+                            "statement": "Requests are failing",
+                            "confidence": "high",
+                            "evidence_ids": ["E1"],
+                        }
+                    ],
+                    "recommended_actions": [
+                        "Inspect operational metrics",
+                    ],
+                    "limitations": [
+                        "Root cause remains unconfirmed",
+                    ],
+                },
+                evidence=[
+                    {
+                        "evidence_id": "E1",
+                        "source": "prometheus",
+                        "observed_at": observed_at.isoformat(),
+                        "summary": "error_rate_percent=100%",
+                    }
+                ],
+                tool_calls_used=1,
+                error_code=None,
+                error_stage=None,
+            )
+
+            session.add(investigation)
+            session.flush()
+
+            def make_reservation(*, changes_state=False):
+                actions = [
+                    "check_service_health",
+                    "inspect_service_metrics",
+                ]
+
+                if changes_state:
+                    actions.append("reset_demo_fault")
+
+                plan = {
+                    "summary": "Synthetic execution proposal",
+                    "actions": [
+                        {
+                            "action": action,
+                            "target_service": "demo-api",
+                            "reason": "Inspect synthetic failure",
+                            "evidence_ids": ["E1"],
+                        }
+                        for action in actions
+                    ],
+                    "limitations": [
+                        "Sandbox verification only",
+                    ],
+                }
+
+                attempt = RemediationAttempt(
+                    id=uuid4(),
+                    investigation_id=investigation_id,
+                    model_name="openai/gpt-oss-20b",
+                    status="planned",
+                    plan=plan,
+                    abstention=None,
+                    risk_level=("medium" if changes_state else "low"),
+                    changes_state=changes_state,
+                    requires_approval=changes_state,
+                    error_code=None,
+                )
+
+                session.add(attempt)
+                session.flush()
+
+                fingerprint = compute_review_fingerprint(
+                    attempt=attempt,
+                    investigation=investigation,
+                )
+
+                approval_id = None
+
+                if changes_state:
+                    approval_id = uuid4()
+
+                    session.add(
+                        RemediationApproval(
+                            id=approval_id,
+                            remediation_attempt_id=attempt.id,
+                            reviewer_id="integration-reviewer",
+                            decision="approved",
+                            reason="Synthetic sandbox approval",
+                            review_fingerprint=fingerprint,
+                            fingerprint_version=1,
+                        )
+                    )
+
+                    session.flush()
+
+                return {
+                    "id": uuid4(),
+                    "remediation_attempt_id": attempt.id,
+                    "approval_id": approval_id,
+                    "operator_id": "integration-operator",
+                    "review_fingerprint": fingerprint,
+                    "fingerprint_version": 1,
+                    "plan_snapshot": plan,
+                    "changes_state": changes_state,
+                    "requires_approval": changes_state,
+                    "created_at": observed_at,
+                }
+
+            def assert_rejected(statement, *sqlstates):
+                with pytest.raises(DBAPIError) as captured:
+                    with session.begin_nested():
+                        session.execute(statement)
+
+                assert captured.value.orig.sqlstate in sqlstates
+
+            def insert_execution(values):
+                session.execute(table.insert().values(**values))
+
+            def update_execution(execution_id, **values):
+                return table.update().where(table.c.id == execution_id).values(**values)
+
+            def load_execution(execution_id):
+                return (
+                    session.execute(select(table).where(table.c.id == execution_id))
+                    .mappings()
+                    .one()
+                )
+
+            reservation = make_reservation()
+            execution_id = reservation["id"]
+
+            approved_reservation = make_reservation(
+                changes_state=True,
+            )
+
+            invalid_insert_cases = [
+                ({"status": "running"}, "55000"),
+                ({"status": "succeeded"}, "55000"),
+                ({"status": "unknown"}, "55000"),
+                ({"operator_id": "   "}, "23514"),
+                ({"operator_id": None}, "23502"),
+                ({"review_fingerprint": "invalid"}, "23514"),
+                ({"review_fingerprint": "A" * 64}, "23514"),
+                ({"fingerprint_version": 2}, "23514"),
+                ({"plan_snapshot": []}, "23514"),
+                ({"action_results": {}}, "23514"),
+                ({"action_results": [{"unexpected": True}]}, "23514"),
+                ({"verification_result": {}}, "23514"),
+                ({"changes_state": True}, "23514"),
+                ({"requires_approval": True}, "23514"),
+                ({"started_at": started_at}, "23514"),
+                ({"finished_at": finished_at}, "23514"),
+                ({"error_code": "unexpected"}, "23514"),
+                (
+                    {"remediation_attempt_id": uuid4()},
+                    "23503",
+                ),
+            ]
+
+            for overrides, sqlstate in invalid_insert_cases:
+                assert_rejected(
+                    table.insert().values(
+                        **{
+                            **reservation,
+                            **overrides,
+                        }
+                    ),
+                    sqlstate,
+                )
+
+            assert_rejected(
+                table.insert().values(
+                    **{
+                        **approved_reservation,
+                        "approval_id": uuid4(),
+                    }
+                ),
+                "23503",
+            )
+
+            insert_execution(reservation)
+            insert_execution(approved_reservation)
+
+            pending = load_execution(execution_id)
+
+            assert pending["status"] == "pending"
+            assert pending["action_results"] == []
+            assert pending["verification_result"] is None
+            assert pending["started_at"] is None
+            assert pending["finished_at"] is None
+
+            assert_rejected(
+                table.insert().values(
+                    **{
+                        **reservation,
+                        "id": uuid4(),
+                    }
+                ),
+                "23505",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    status="succeeded",
+                    started_at=started_at,
+                    finished_at=finished_at,
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    status="running",
+                    started_at=started_at,
+                    action_results=[{"unexpected": True}],
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    status="running",
+                    started_at=started_at,
+                    operator_id="another-operator",
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    status="running",
+                    started_at=started_at,
+                    plan_snapshot={
+                        **reservation["plan_snapshot"],
+                        "summary": "Modified reserved plan",
+                    },
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    status="running",
+                    started_at=observed_at - timedelta(seconds=1),
+                ),
+                "23514",
+            )
+
+            session.execute(
+                update_execution(
+                    execution_id,
+                    status="running",
+                    started_at=started_at,
+                )
+            )
+
+            running = load_execution(execution_id)
+
+            assert running["status"] == "running"
+            assert running["started_at"] == started_at
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    status="pending",
+                    started_at=None,
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    started_at=finished_at,
+                ),
+                "55000",
+            )
+
+            first_result = {
+                "action": "check_service_health",
+                "status": "succeeded",
+            }
+
+            second_result = {
+                "action": "inspect_service_metrics",
+                "status": "succeeded",
+            }
+
+            session.execute(
+                update_execution(
+                    execution_id,
+                    action_results=[first_result],
+                )
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    action_results=[],
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    action_results=[
+                        {
+                            **first_result,
+                            "status": "failed",
+                        }
+                    ],
+                ),
+                "55000",
+            )
+
+            session.execute(
+                update_execution(
+                    execution_id,
+                    action_results=[
+                        first_result,
+                        second_result,
+                    ],
+                )
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    action_results=[
+                        second_result,
+                        first_result,
+                    ],
+                ),
+                "55000",
+            )
+
+            verification = {
+                "status": "verified",
+            }
+
+            session.execute(
+                update_execution(
+                    execution_id,
+                    verification_result=verification,
+                )
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    verification_result=None,
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    verification_result={
+                        "status": "modified",
+                    },
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    status="succeeded",
+                    finished_at=observed_at,
+                ),
+                "23514",
+            )
+
+            session.execute(
+                update_execution(
+                    execution_id,
+                    status="succeeded",
+                    finished_at=finished_at,
+                )
+            )
+
+            completed = load_execution(execution_id)
+
+            assert completed["status"] == "succeeded"
+
+            assert completed["action_results"] == [
+                first_result,
+                second_result,
+            ]
+
+            assert completed["verification_result"] == verification
+
+            assert completed["plan_snapshot"] == reservation["plan_snapshot"]
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    status="running",
+                    finished_at=None,
+                ),
+                "55000",
+            )
+
+            assert_rejected(
+                update_execution(
+                    execution_id,
+                    action_results=[
+                        first_result,
+                        second_result,
+                        {"unexpected": True},
+                    ],
+                ),
+                "55000",
+            )
+
+            approved_execution_id = approved_reservation["id"]
+
+            assert_rejected(
+                update_execution(
+                    approved_execution_id,
+                    status="blocked",
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    error_code="safety_gate_blocked",
+                ),
+                "55000",
+            )
+
+            session.execute(
+                update_execution(
+                    approved_execution_id,
+                    status="blocked",
+                    finished_at=finished_at,
+                    error_code="safety_gate_blocked",
+                )
+            )
+
+            blocked = load_execution(approved_execution_id)
+
+            assert blocked["status"] == "blocked"
+            assert blocked["started_at"] is None
+            assert blocked["action_results"] == []
+
+            for terminal_status in (
+                "failed",
+                "blocked",
+                "indeterminate",
+            ):
+                values = make_reservation()
+
+                terminal_id = values["id"]
+
+                insert_execution(values)
+
+                session.execute(
+                    update_execution(
+                        terminal_id,
+                        status="running",
+                        started_at=started_at,
+                    )
+                )
+
+                assert_rejected(
+                    update_execution(
+                        terminal_id,
+                        status=terminal_status,
+                        finished_at=finished_at,
+                    ),
+                    "23514",
+                )
+
+                session.execute(
+                    update_execution(
+                        terminal_id,
+                        status=terminal_status,
+                        finished_at=finished_at,
+                        error_code="synthetic_execution_error",
+                    )
+                )
+
+                terminal = load_execution(terminal_id)
+
+                assert terminal["status"] == terminal_status
+
+                assert terminal["error_code"] == ("synthetic_execution_error")
+
+                assert_rejected(
+                    update_execution(
+                        terminal_id,
+                        status="running",
+                        finished_at=None,
+                        error_code=None,
+                    ),
+                    "55000",
+                )
+
+            assert_rejected(
+                table.delete().where(table.c.id == execution_id),
+                "55000",
+            )
+
+            assert_rejected(
+                text("TRUNCATE TABLE opspilot.remediation_executions"),
+                "55000",
+                "42501",
+            )
+
+            session.commit()
+
+        with session_scope(factory) as session:
+            persisted = session.get(
+                RemediationExecution,
+                execution_id,
+            )
+
+            assert persisted is not None
+            assert persisted.status == "succeeded"
+
+            assert persisted.action_results == [
+                first_result,
+                second_result,
+            ]
+
+            assert persisted.verification_result == verification
+
+            persisted_approval = session.get(
+                RemediationApproval,
+                approved_reservation["approval_id"],
+            )
+
+            assert persisted_approval is not None
+            assert persisted_approval.decision == "approved"
+
+        command.downgrade(
+            config,
+            "0005_remediation_approvals",
+        )
+
+        with session_scope(factory) as session:
+            assert (
+                session.execute(
+                    text("SELECT to_regclass('opspilot.remediation_executions')")
+                ).scalar_one()
+                is None
+            )
+
+            assert (
+                session.get(
+                    Incident,
+                    incident_id,
+                )
+                is not None
+            )
+
+            assert (
+                session.get(
+                    Investigation,
+                    investigation_id,
+                )
+                is not None
+            )
+
+            assert (
+                session.get(
+                    RemediationAttempt,
+                    reservation["remediation_attempt_id"],
+                )
+                is not None
+            )
+
+            assert (
+                session.get(
+                    RemediationApproval,
+                    approved_reservation["approval_id"],
+                )
+                is not None
+            )
+
+        command.upgrade(config, "head")
+
+        with session_scope(factory) as session:
+            assert session.execute(select(table.c.id)).all() == []
+
+            trigger_names = set(
+                session.execute(
+                    text(
+                        "SELECT tgname "
+                        "FROM pg_trigger "
+                        "WHERE tgrelid = "
+                        "'opspilot.remediation_executions'::regclass "
+                        "AND NOT tgisinternal "
+                        "AND tgenabled = 'O'"
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+            assert {
+                "remediation_executions_lifecycle",
+                "remediation_executions_no_removal",
+            }.issubset(trigger_names)
 
     finally:
         engine.dispose()
