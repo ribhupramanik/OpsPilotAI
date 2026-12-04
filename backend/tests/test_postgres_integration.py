@@ -64,6 +64,10 @@ from app.remediation.approval_service import (
     ApprovalConflictError,
     ApprovalService,
 )
+from app.remediation.execution_repository import (
+    ExecutionConflictError,
+    ExecutionRepository,
+)
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.planner import RemediationPlanner
 from app.remediation.schemas import RemediationProposal
@@ -4562,6 +4566,427 @@ def test_remediation_execution_migration_lifecycle(
                 "remediation_executions_lifecycle",
                 "remediation_executions_no_removal",
             }.issubset(trigger_names)
+
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["reserve", "claim"],
+)
+@pytest.mark.parametrize(
+    "first_commits",
+    [True, False],
+)
+def test_concurrent_execution_repository_operations(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+    operation,
+    first_commits,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+
+    factory = create_session_factory(engine)
+
+    incident_id = uuid4()
+    investigation_id = uuid4()
+    attempt_id = uuid4()
+
+    observed_at = datetime.now(UTC)
+
+    plan = {
+        "summary": "Inspect synthetic sandbox failure",
+        "actions": [
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Inspect operational evidence",
+                "evidence_ids": ["E1"],
+            }
+            for action in (
+                "check_service_health",
+                "inspect_service_metrics",
+            )
+        ],
+        "limitations": [
+            "Synthetic concurrency verification",
+        ],
+    }
+
+    first_ready = Event()
+    second_ready = Event()
+    release_first = Event()
+
+    backend_pids = {}
+
+    try:
+        with session_scope(factory) as session:
+            incident = Incident(
+                id=incident_id,
+                title="Synthetic concurrency incident",
+                description="Execution reservation verification",
+                service_name="demo-api",
+                severity="critical",
+                status="resolved",
+                incident_kind="elevated_error_rate",
+                first_observed_at=observed_at,
+                last_observed_at=observed_at,
+            )
+
+            session.add(incident)
+            session.flush()
+
+            investigation = Investigation(
+                id=investigation_id,
+                incident_id=incident_id,
+                model_name="openai/gpt-oss-20b",
+                status="completed",
+                incident_context={
+                    "incident_id": str(incident_id),
+                    "service_name": "demo-api",
+                    "incident_kind": "elevated_error_rate",
+                    "severity": "critical",
+                    "title": incident.title,
+                    "first_observed_at": observed_at.isoformat(),
+                    "last_observed_at": observed_at.isoformat(),
+                },
+                report={
+                    "status": "completed",
+                    "summary": "Synthetic operational failure",
+                    "hypotheses": [
+                        {
+                            "statement": "Requests are failing",
+                            "confidence": "high",
+                            "evidence_ids": ["E1"],
+                        }
+                    ],
+                    "recommended_actions": [
+                        "Inspect operational metrics",
+                    ],
+                    "limitations": [
+                        "Root cause remains unconfirmed",
+                    ],
+                },
+                evidence=[
+                    {
+                        "evidence_id": "E1",
+                        "source": "prometheus",
+                        "observed_at": observed_at.isoformat(),
+                        "summary": "error_rate_percent=100%",
+                    }
+                ],
+                tool_calls_used=1,
+                error_code=None,
+                error_stage=None,
+            )
+
+            session.add(investigation)
+            session.flush()
+
+            attempt = RemediationAttempt(
+                id=attempt_id,
+                investigation_id=investigation_id,
+                model_name="openai/gpt-oss-20b",
+                status="planned",
+                plan=plan,
+                abstention=None,
+                risk_level="low",
+                changes_state=False,
+                requires_approval=False,
+                error_code=None,
+            )
+
+            session.add(attempt)
+            session.flush()
+
+            fingerprint = compute_review_fingerprint(
+                attempt=attempt,
+                investigation=investigation,
+            )
+
+            reserved_execution_id = None
+            first_started_at = observed_at
+
+            if operation == "claim":
+                reserved_execution_id = ExecutionRepository(session).reserve(
+                    attempt=attempt,
+                    approval_id=None,
+                    operator_id="concurrency-operator",
+                    review_fingerprint=fingerprint,
+                )
+
+                execution = session.get(
+                    RemediationExecution,
+                    reserved_execution_id,
+                )
+
+                assert execution is not None
+
+                first_started_at = execution.created_at + timedelta(seconds=1)
+
+            second_started_at = first_started_at + timedelta(seconds=1)
+
+            session.commit()
+
+        def perform_operation(session, started_at):
+            repository = ExecutionRepository(session)
+
+            if operation == "reserve":
+                attempt = session.get(
+                    RemediationAttempt,
+                    attempt_id,
+                )
+
+                assert attempt is not None
+
+                return repository.reserve(
+                    attempt=attempt,
+                    approval_id=None,
+                    operator_id="concurrency-operator",
+                    review_fingerprint=fingerprint,
+                )
+
+            execution = repository.claim(
+                reserved_execution_id,
+                started_at=started_at,
+            )
+
+            return execution.id
+
+        def first_worker():
+            with session_scope(factory) as session:
+                backend_pids["first"] = session.scalar(text("SELECT pg_backend_pid()"))
+
+                execution_id = perform_operation(
+                    session,
+                    first_started_at,
+                )
+
+                first_ready.set()
+
+                assert release_first.wait(timeout=25)
+
+                if first_commits:
+                    session.commit()
+
+                else:
+                    session.rollback()
+
+                return execution_id
+
+        def second_worker():
+            with session_scope(factory) as session:
+                session.execute(text("SET LOCAL statement_timeout = '20s'"))
+
+                backend_pids["second"] = session.scalar(text("SELECT pg_backend_pid()"))
+
+                second_ready.set()
+
+                try:
+                    execution_id = perform_operation(
+                        session,
+                        second_started_at,
+                    )
+
+                except ExecutionConflictError as error:
+                    assert session.scalar(text("SELECT 1")) == 1
+
+                    return ("conflict", str(error))
+
+                session.commit()
+
+                return ("succeeded", execution_id)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first_future = executor.submit(first_worker)
+
+            try:
+                assert first_ready.wait(timeout=10)
+
+                second_future = executor.submit(second_worker)
+
+                assert second_ready.wait(timeout=10)
+
+                assert backend_pids["first"] != backend_pids["second"]
+
+                blocked = False
+
+                deadline = monotonic() + 8
+
+                with session_scope(factory) as observer:
+                    while monotonic() < deadline:
+                        blocked = observer.scalar(
+                            text(
+                                "SELECT :first_pid = ANY(pg_blocking_pids(:second_pid))"
+                            ),
+                            {
+                                "first_pid": backend_pids["first"],
+                                "second_pid": backend_pids["second"],
+                            },
+                        )
+
+                        if blocked:
+                            break
+
+                        sleep(0.05)
+
+                assert blocked, (
+                    "Second transaction never blocked on the first transaction"
+                )
+
+                assert not second_future.done()
+
+            finally:
+                release_first.set()
+
+            first_result = first_future.result(timeout=25)
+
+            second_outcome, second_result = second_future.result(timeout=25)
+
+        if first_commits:
+            assert second_outcome == "conflict"
+
+            expected_error = (
+                "Remediation attempt already has an execution"
+                if operation == "reserve"
+                else "Execution is not pending"
+            )
+
+            assert second_result == expected_error
+
+            winning_execution_id = first_result
+
+        else:
+            assert second_outcome == "succeeded"
+
+            winning_execution_id = second_result
+
+            if operation == "reserve":
+                assert second_result != first_result
+
+            else:
+                assert second_result == first_result
+
+        with session_scope(factory) as session:
+            executions = session.scalars(
+                select(RemediationExecution).where(
+                    RemediationExecution.remediation_attempt_id == attempt_id
+                )
+            ).all()
+
+            assert len(executions) == 1
+
+            persisted = executions[0]
+
+            assert persisted.id == winning_execution_id
+            assert persisted.remediation_attempt_id == attempt_id
+
+            assert persisted.plan_snapshot == plan
+            assert persisted.review_fingerprint == fingerprint
+            assert persisted.fingerprint_version == 1
+            assert persisted.operator_id == "concurrency-operator"
+            assert persisted.approval_id is None
+            assert persisted.changes_state is False
+            assert persisted.requires_approval is False
+            assert persisted.action_results == []
+            assert persisted.finished_at is None
+            assert persisted.error_code is None
+
+            if operation == "reserve":
+                assert persisted.status == "pending"
+                assert persisted.started_at is None
+
+            else:
+                assert persisted.status == "running"
+
+                expected_started_at = (
+                    first_started_at if first_commits else second_started_at
+                )
+
+                assert persisted.started_at == expected_started_at
+
+        if operation == "claim":
+            results = [
+                {
+                    "action": "check_service_health",
+                    "status": "succeeded",
+                    "details": {
+                        "reachable": True,
+                    },
+                },
+                {
+                    "action": "inspect_service_metrics",
+                    "status": "succeeded",
+                    "details": {
+                        "error_rate_percent": 100.0,
+                    },
+                },
+            ]
+
+            for index, result in enumerate(results):
+                with session_scope(factory) as session:
+                    ExecutionRepository(session).record_action_result(
+                        winning_execution_id,
+                        action_index=index,
+                        result=result,
+                    )
+
+                    session.commit()
+
+            with session_scope(factory) as session:
+                ExecutionRepository(session).finish(
+                    winning_execution_id,
+                    status="succeeded",
+                    finished_at=(second_started_at + timedelta(seconds=1)),
+                )
+
+                session.commit()
+
+            with session_scope(factory) as session:
+                completed = session.get(
+                    RemediationExecution,
+                    winning_execution_id,
+                )
+
+                assert completed is not None
+
+                assert completed.status == "succeeded"
+
+                assert completed.action_results == results
+
+                assert completed.plan_snapshot == plan
+
+                assert completed.finished_at is not None
+
+                assert completed.error_code is None
 
     finally:
         engine.dispose()
