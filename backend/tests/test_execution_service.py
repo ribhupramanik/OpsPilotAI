@@ -27,6 +27,7 @@ from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import FaultState, FaultStateError
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.reset_evidence import ResetEvidence
+from app.remediation.reset_intent_repository import ResetIntentRepository
 
 NOW = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
 
@@ -178,9 +179,24 @@ def harness(
         repository_constructor,
     )
 
+    intent_repository = Mock(spec=ResetIntentRepository)
+    intent_repository.record_intent.return_value = inputs.execution_id
+
+    intent_repository_constructor = Mock(
+        return_value=intent_repository,
+    )
+
+    monkeypatch.setattr(
+        execution_service,
+        "ResetIntentRepository",
+        intent_repository_constructor,
+        raising=False,
+    )
+
     sessions = []
     commit_failures = set()
     authorization_overrides = {}
+    authorization_lock_hook = Mock()
 
     def create_session():
         session = Mock(spec=Session)
@@ -206,6 +222,8 @@ def harness(
 
         def get_approval(*args, **kwargs):
             if session_index == 3:
+                authorization_lock_hook()
+
                 return authorization_overrides.get(
                     RemediationApproval,
                     inputs.approval,
@@ -259,6 +277,9 @@ def harness(
         commit_failures=commit_failures,
         clock=clock,
         authorization_overrides=authorization_overrides,
+        authorization_lock_hook=authorization_lock_hook,
+        intent_repository=intent_repository,
+        intent_repository_constructor=intent_repository_constructor,
     )
 
 
@@ -321,6 +342,9 @@ def test_execution_service_runs_diagnostics_in_plan_order(
         session.commit.assert_called_once()
         session.close.assert_called_once()
         session.rollback.assert_not_called()
+
+    harness.intent_repository_constructor.assert_not_called()
+    harness.intent_repository.record_intent.assert_not_called()
 
 
 def test_execution_service_locks_reviewed_records(
@@ -460,6 +484,8 @@ def test_execution_service_enforces_eligibility(
         ("missing_approval", "approval_required"),
         ("rejected_approval", "approval_not_granted"),
         ("replaced_approval", "approval_identity_mismatch"),
+        ("lock_freshness_boundary", "state_change_execution_unavailable"),
+        ("expired_during_lock", "reset_evidence_expired"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -615,6 +641,46 @@ def test_execution_service_validates_reset_evidence_binding(
 
     harness.dispatcher.collect_reset_evidence.side_effect = collect_evidence
 
+    finished_at = completed_at
+
+    if scenario == "lock_freshness_boundary":
+        finished_at = NOW + timedelta(seconds=10)
+
+    elif scenario == "expired_during_lock":
+        finished_at = NOW + timedelta(seconds=11)
+
+    def complete_authorization_lock():
+        harness.clock.return_value = finished_at
+
+    harness.authorization_lock_hook.side_effect = complete_authorization_lock
+
+    def record_intent(execution_id, *, evidence, intended_at):
+        assert execution_id == inputs.execution_id
+        assert evidence.fault == reviewed_fault
+        assert intended_at == finished_at
+
+        assert len(harness.sessions) == 4
+
+        for session in harness.sessions[:3]:
+            session.commit.assert_called_once()
+            session.close.assert_called_once()
+
+        authorization_session = harness.sessions[3]
+
+        authorization_session.scalar.assert_called_once()
+        authorization_session.commit.assert_not_called()
+        authorization_session.close.assert_not_called()
+        authorization_session.rollback.assert_not_called()
+
+        assert harness.repository.record_action_result.call_count == 2
+        assert harness.dispatcher.execute.call_count == 2
+
+        harness.repository.finish.assert_not_called()
+
+        return execution_id
+
+    harness.intent_repository.record_intent.side_effect = record_intent
+
     execution_id = run_execution(harness)
 
     assert execution_id == inputs.execution_id
@@ -677,15 +743,34 @@ def test_execution_service_validates_reset_evidence_binding(
     harness.repository.finish.assert_called_once_with(
         execution_id,
         status="blocked",
-        finished_at=completed_at,
+        finished_at=finished_at,
         error_code=expected_error,
         verification_result=None,
     )
 
-    if scenario in ("matching", "freshness_boundary"):
+    if scenario in (
+        "matching",
+        "freshness_boundary",
+        "lock_freshness_boundary",
+    ):
         assert len(harness.sessions) == 6
 
         authorization_session = harness.sessions[3]
+
+        harness.intent_repository_constructor.assert_called_once_with(
+            authorization_session,
+        )
+
+        harness.intent_repository.record_intent.assert_called_once_with(
+            execution_id,
+            evidence=evidence,
+            intended_at=finished_at,
+        )
+
+        assert (
+            harness.intent_repository.record_intent.call_args.kwargs["evidence"]
+            is evidence
+        )
 
         assert authorization_session.get.call_args_list == [
             call(
@@ -730,7 +815,7 @@ def test_execution_service_validates_reset_evidence_binding(
         authorization_session.commit.assert_called_once()
         authorization_session.close.assert_called_once()
 
-    elif harness.authorization_overrides:
+    elif harness.authorization_overrides or scenario == "expired_during_lock":
         assert len(harness.sessions) == 6
 
         authorization_session = harness.sessions[3]
@@ -743,7 +828,9 @@ def test_execution_service_validates_reset_evidence_binding(
         assert len(harness.sessions) == 5
 
     for index, session in enumerate(harness.sessions):
-        if index == 3 and harness.authorization_overrides:
+        if index == 3 and (
+            harness.authorization_overrides or scenario == "expired_during_lock"
+        ):
             session.commit.assert_not_called()
             session.rollback.assert_called_once()
         else:
@@ -751,6 +838,14 @@ def test_execution_service_validates_reset_evidence_binding(
             session.rollback.assert_not_called()
 
         session.close.assert_called_once()
+
+    if scenario not in (
+        "matching",
+        "freshness_boundary",
+        "lock_freshness_boundary",
+    ):
+        harness.intent_repository_constructor.assert_not_called()
+        harness.intent_repository.record_intent.assert_not_called()
 
 
 @pytest.mark.parametrize(

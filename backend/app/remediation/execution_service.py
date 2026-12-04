@@ -158,6 +158,11 @@ class ExecutionService:
                                     "approval_identity_mismatch",
                                 )
 
+                            validate_reset_evidence_freshness(
+                                evidence,
+                                evaluation_time=self._clock(),
+                            )
+
                             session.commit()
 
                     except LookupError:
