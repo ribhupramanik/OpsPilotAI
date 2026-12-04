@@ -8,6 +8,11 @@ from app.agents.graph import (
 )
 from app.agents.repository import InvestigationRepository
 from app.core.database import session_scope
+from app.remediation.fault_binding import (
+    capture_fault_state,
+    select_stable_fault,
+)
+from app.remediation.fault_client import FaultControlClient
 
 
 class InvestigationService:
@@ -17,10 +22,12 @@ class InvestigationService:
         agent: InvestigationAgent,
         session_factory: sessionmaker[Session],
         model_name: str,
+        fault_client: FaultControlClient | None = None,
     ) -> None:
         self._agent = agent
         self._session_factory = session_factory
         self._model_name = model_name
+        self._fault_client = fault_client
 
     def run(
         self,
@@ -30,6 +37,14 @@ class InvestigationService:
             repository = InvestigationRepository(session)
 
             context = repository.load_context(incident_id)
+
+        fault_client = (
+            self._fault_client if context.service_name == "demo-api" else None
+        )
+
+        before = capture_fault_state(
+            fault_client=fault_client,
+        )
 
         try:
             state = self._agent.investigate(context)
@@ -47,6 +62,31 @@ class InvestigationService:
                 session.commit()
 
         else:
+            after = capture_fault_state(
+                fault_client=fault_client,
+            )
+
+            stable_fault = select_stable_fault(
+                context=context,
+                before=before,
+                after=after,
+            )
+
+            if stable_fault is not None and state["status"] == "completed":
+                if state["incident_context"] != context:
+                    raise ValueError("Invalid investigation result")
+
+                context = context.model_copy(
+                    update={
+                        "fault_state": stable_fault,
+                    },
+                )
+
+                state = {
+                    **state,
+                    "incident_context": context,
+                }
+
             with session_scope(self._session_factory) as session:
                 repository = InvestigationRepository(session)
 

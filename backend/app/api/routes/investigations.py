@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from contextlib import ExitStack
 from typing import Annotated
 from uuid import UUID
 
@@ -26,6 +27,8 @@ from app.monitoring.runtime import MonitoringSettings
 from app.observability.loki import LokiClient
 from app.observability.metrics import MetricsCollector
 from app.observability.prometheus import PrometheusClient
+from app.remediation.fault_client import FaultControlClient
+from app.remediation.fault_config import FaultCaptureSettings
 from app.schemas.investigation import (
     InvestigationCreatedResponse,
     InvestigationResponse,
@@ -75,6 +78,7 @@ def get_investigation_service(
     try:
         llm_settings = LLMSettings()
         monitoring_settings = MonitoringSettings()
+        fault_settings = FaultCaptureSettings()
 
     except ValidationError:
         raise HTTPException(
@@ -93,7 +97,25 @@ def get_investigation_service(
             timeout=monitoring_settings.http_timeout_seconds,
             trust_env=False,
         ) as loki_http,
+        ExitStack() as stack,
     ):
+        fault_client = None
+
+        if fault_settings.fault_token is not None:
+            demo_http = stack.enter_context(
+                HTTPClient(
+                    base_url="http://127.0.0.1:8002",
+                    timeout=monitoring_settings.http_timeout_seconds,
+                    trust_env=False,
+                    follow_redirects=False,
+                )
+            )
+
+            fault_client = FaultControlClient(
+                demo_http=demo_http,
+                fault_token=(fault_settings.fault_token.get_secret_value()),
+            )
+
         model = create_llm(llm_settings)
 
         tools = InvestigationTools(
@@ -110,6 +132,7 @@ def get_investigation_service(
             agent=agent,
             session_factory=factory,
             model_name=llm_settings.model,
+            fault_client=fault_client,
         )
 
 
