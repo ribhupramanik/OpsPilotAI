@@ -14,10 +14,7 @@ from app.models import (
 )
 from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_repository import ExecutionRepository
-from app.remediation.execution_safety import (
-    ExecutionSafetyError,
-    validate_execution_eligibility,
-)
+from app.remediation.execution_safety import validate_execution_eligibility
 from app.remediation.execution_schemas import ExecutionRequest
 
 
@@ -88,15 +85,11 @@ class ExecutionService:
                 approval=approval,
                 review_fingerprint=request.review_fingerprint,
             )
-
-            if attempt.changes_state:
-                raise ExecutionSafetyError("state_change_execution_unavailable")
-
             repository = ExecutionRepository(session)
 
             execution_id = repository.reserve(
                 attempt=attempt,
-                approval_id=None,
+                approval_id=approval.id if approval is not None else None,
                 operator_id=operator_id,
                 review_fingerprint=request.review_fingerprint,
             )
@@ -112,10 +105,20 @@ class ExecutionService:
         final_error_code = None
 
         for index, action in enumerate(plan.actions):
-            result = self._dispatcher.execute(
-                action,
-                evaluation_time=self._clock(),
-            )
+            if action.action == "reset_demo_fault":
+                result = {
+                    "action": action.action,
+                    "status": "blocked",
+                    "error_code": "state_change_execution_unavailable",
+                    "details": {
+                        "service_name": action.target_service,
+                    },
+                }
+            else:
+                result = self._dispatcher.execute(
+                    action,
+                    evaluation_time=self._clock(),
+                )
 
             self._validate_action_result(
                 result=result,
