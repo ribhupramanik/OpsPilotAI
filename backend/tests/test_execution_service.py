@@ -4,6 +4,7 @@ from unittest.mock import Mock, call
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -618,7 +619,56 @@ def test_execution_service_validates_reset_evidence_binding(
         verification_result=None,
     )
 
-    assert len(harness.sessions) == 5
+    if scenario in ("matching", "freshness_boundary"):
+        assert len(harness.sessions) == 6
+
+        authorization_session = harness.sessions[3]
+
+        assert authorization_session.get.call_args_list == [
+            call(
+                RemediationAttempt,
+                attempt.id,
+                with_for_update=True,
+                populate_existing=True,
+            ),
+            call(
+                Investigation,
+                inputs.investigation.id,
+                with_for_update=True,
+                populate_existing=True,
+            ),
+            call(
+                Incident,
+                inputs.incident.id,
+                with_for_update=True,
+                populate_existing=True,
+            ),
+        ]
+
+        authorization_session.scalar.assert_called_once()
+
+        approval_statement = authorization_session.scalar.call_args.args[0]
+
+        compiled_statement = str(
+            approval_statement.compile(
+                dialect=postgresql.dialect(),
+            ),
+        )
+
+        assert "FOR UPDATE" in compiled_statement
+
+        assert (
+            approval_statement.get_execution_options().get(
+                "populate_existing",
+            )
+            is True
+        )
+
+        authorization_session.commit.assert_called_once()
+        authorization_session.close.assert_called_once()
+
+    else:
+        assert len(harness.sessions) == 5
 
     for session in harness.sessions:
         session.commit.assert_called_once()

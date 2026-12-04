@@ -51,40 +51,14 @@ class ExecutionService:
         )
 
         with session_scope(self._session_factory) as session:
-            attempt = session.get(
-                RemediationAttempt,
+            (
+                attempt,
+                investigation,
+                incident,
+                approval,
+            ) = self._load_authorization_records(
+                session,
                 attempt_id,
-                with_for_update=True,
-                populate_existing=True,
-            )
-
-            if attempt is None:
-                raise LookupError("Remediation attempt not found")
-
-            investigation = session.get(
-                Investigation,
-                attempt.investigation_id,
-                with_for_update=True,
-                populate_existing=True,
-            )
-
-            if investigation is None:
-                raise LookupError("Investigation not found")
-
-            incident = session.get(
-                Incident,
-                investigation.incident_id,
-                with_for_update=True,
-                populate_existing=True,
-            )
-
-            if incident is None:
-                raise LookupError("Incident not found")
-
-            approval = session.scalar(
-                select(RemediationApproval).where(
-                    RemediationApproval.remediation_attempt_id == attempt.id
-                )
             )
 
             plan = validate_execution_eligibility(
@@ -150,6 +124,22 @@ class ExecutionService:
                         evaluation_time=self._clock(),
                     )
 
+                    try:
+                        with session_scope(
+                            self._session_factory,
+                        ) as session:
+                            self._load_authorization_records(
+                                session,
+                                attempt_id,
+                            )
+
+                            session.commit()
+
+                    except LookupError:
+                        raise ExecutionSafetyError(
+                            "authorization_record_missing",
+                        ) from None
+
                 except (ExecutionSafetyError, FaultStateError) as exc:
                     error_code = exc.code
 
@@ -204,6 +194,55 @@ class ExecutionService:
             session.commit()
 
         return execution_id
+
+    @staticmethod
+    def _load_authorization_records(
+        session: Session,
+        attempt_id: UUID,
+    ) -> tuple[
+        RemediationAttempt,
+        Investigation,
+        Incident,
+        RemediationApproval | None,
+    ]:
+        attempt = session.get(
+            RemediationAttempt,
+            attempt_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        if attempt is None:
+            raise LookupError("Remediation attempt not found")
+
+        investigation = session.get(
+            Investigation,
+            attempt.investigation_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        if investigation is None:
+            raise LookupError("Investigation not found")
+
+        incident = session.get(
+            Incident,
+            investigation.incident_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+
+        if incident is None:
+            raise LookupError("Incident not found")
+
+        approval = session.scalar(
+            select(RemediationApproval)
+            .where(RemediationApproval.remediation_attempt_id == attempt.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+        return attempt, investigation, incident, approval
 
     @staticmethod
     def _validate_action_result(
