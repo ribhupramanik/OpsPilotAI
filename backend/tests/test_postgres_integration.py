@@ -5,6 +5,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from importlib import import_module
 from queue import Queue
 from threading import Barrier, Event
@@ -85,6 +86,7 @@ from app.remediation.planner import RemediationPlanner
 from app.remediation.recovery_context import (
     reconstruct_recovery_context,
 )
+from app.remediation.recovery_evidence import RecoveryEvidence
 from app.remediation.reset_evidence import ResetEvidence
 from app.remediation.reset_intent_repository import ResetIntentRepository
 from app.remediation.schemas import RemediationProposal
@@ -7161,6 +7163,179 @@ def test_execution_service_persists_reset_intent(
 
             dispatcher.verify_recovery.assert_not_called()
 
+            recovery_clock.reset_mock()
+            recovery_clock.return_value = first_query_at - timedelta(microseconds=1)
+
+            with pytest.raises(
+                ExecutionSafetyError,
+                match="recovery_window_incomplete",
+            ):
+                recovery_service.verify_recovery(
+                    execution_id=execution_identity,
+                )
+
+            recovery_clock.assert_called_once_with()
+
+            assert recovery_dispatcher.mock_calls == []
+
+            assert_pending_context_unchanged()
+
+            verified_evidence = RecoveryEvidence(
+                fault=context.acknowledged_fault,
+                evaluation_time=first_query_at,
+                scraped_at=(first_query_at - timedelta(seconds=5)),
+                target_instance=(context.reset_evidence.target_instance),
+                minimum_sample_count=12,
+                health_endpoint_ok=True,
+                availability=1.0,
+                request_rate=5.0,
+                error_rate_percent=0.0,
+                p95_latency_seconds=0.12,
+            )
+
+            verification_scenarios = (
+                (
+                    "verified",
+                    verified_evidence,
+                    None,
+                ),
+                (
+                    "fault_changed",
+                    None,
+                    "recovery_fault_state_changed",
+                ),
+                (
+                    "unhealthy_metrics",
+                    replace(
+                        verified_evidence,
+                        error_rate_percent=10.0,
+                    ),
+                    "recovery_error_rate_elevated",
+                ),
+                (
+                    "expired_evidence",
+                    verified_evidence,
+                    "recovery_evidence_expired",
+                ),
+                (
+                    "verified_again",
+                    verified_evidence,
+                    None,
+                ),
+            )
+
+            def verify_independently(
+                *,
+                verification_scenario,
+                returned_evidence,
+                **kwargs,
+            ):
+                assert engine.pool.checkedout() == 0
+
+                assert kwargs == {
+                    "reset_evidence": (context.reset_evidence),
+                    "acknowledged_fault": (context.acknowledged_fault),
+                    "acknowledgement_received_at": (
+                        context.acknowledgement_received_at
+                    ),
+                    "clock": recovery_clock,
+                }
+
+                assert_pending_context_unchanged()
+
+                if verification_scenario == "fault_changed":
+                    raise ExecutionSafetyError(
+                        "recovery_fault_state_changed",
+                    )
+
+                if verification_scenario == "expired_evidence":
+                    recovery_clock.return_value = (
+                        verified_evidence.scraped_at + timedelta(seconds=16)
+                    )
+
+                else:
+                    recovery_clock.return_value = first_query_at + timedelta(seconds=2)
+
+                return returned_evidence
+
+            for (
+                verification_scenario,
+                returned_evidence,
+                verification_error,
+            ) in verification_scenarios:
+                recovery_dispatcher.reset_mock()
+
+                recovery_clock.reset_mock()
+                recovery_clock.return_value = first_query_at
+
+                recovery_dispatcher.verify_recovery.side_effect = partial(
+                    verify_independently,
+                    verification_scenario=verification_scenario,
+                    returned_evidence=returned_evidence,
+                )
+
+                if verification_error is None:
+                    result = recovery_service.verify_recovery(
+                        execution_id=execution_identity,
+                    )
+
+                    assert result == verified_evidence
+
+                    assert isinstance(
+                        result,
+                        RecoveryEvidence,
+                    )
+
+                else:
+                    with pytest.raises(
+                        ExecutionSafetyError,
+                        match=verification_error,
+                    ) as captured:
+                        recovery_service.verify_recovery(
+                            execution_id=execution_identity,
+                        )
+
+                    assert captured.value.code == (verification_error)
+
+                recovery_dispatcher.verify_recovery.assert_called_once_with(
+                    reset_evidence=context.reset_evidence,
+                    acknowledged_fault=context.acknowledged_fault,
+                    acknowledgement_received_at=(context.acknowledgement_received_at),
+                    clock=recovery_clock,
+                )
+
+                assert len(recovery_dispatcher.mock_calls) == 1
+
+                assert recovery_clock.call_count == (
+                    1 if verification_scenario == "fault_changed" else 2
+                )
+
+                assert engine.pool.checkedout() == 0
+
+                assert_pending_context_unchanged()
+
+            recovery_dispatcher.reset_mock()
+
+            recovery_clock.reset_mock()
+
+            with pytest.raises(
+                LookupError,
+                match="Execution not found",
+            ):
+                recovery_service.verify_recovery(
+                    execution_id=uuid4(),
+                )
+
+            recovery_clock.assert_not_called()
+
+            assert recovery_dispatcher.mock_calls == []
+
+            assert engine.pool.checkedout() == 0
+
+            assert dispatcher.execute.call_count == 3
+
+            dispatcher.verify_recovery.assert_not_called()
+
             return context
 
         def assert_recovery_not_eligible(
@@ -7185,6 +7360,22 @@ def test_execution_service_persists_reset_intent(
                 match="execution_not_pending_recovery",
             ) as captured:
                 recovery_service.prepare_recovery(
+                    execution_id=execution_identity,
+                )
+
+            assert captured.value.code == ("execution_not_pending_recovery")
+
+            recovery_clock.assert_not_called()
+
+            assert recovery_dispatcher.mock_calls == []
+
+            assert engine.pool.checkedout() == 0
+
+            with pytest.raises(
+                ExecutionSafetyError,
+                match="execution_not_pending_recovery",
+            ) as captured:
+                recovery_service.verify_recovery(
                     execution_id=execution_identity,
                 )
 
