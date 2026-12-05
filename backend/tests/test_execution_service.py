@@ -525,7 +525,10 @@ def test_execution_service_enforces_eligibility(
         ("post_commit_approval_expired", "approval_expired"),
         ("post_commit_investigation_boundary", "fault_state_changed"),
         ("post_commit_investigation_expired", "investigation_expired"),
-        ("reset_acknowledged", "recovery_unverified"),
+        ("reset_acknowledged", None),
+        ("missing_receipt_time", "invalid_reset_acknowledgement_timestamp"),
+        ("naive_receipt_time", "invalid_reset_acknowledgement_timestamp"),
+        ("receipt_clock_regression", "invalid_reset_acknowledgement_timestamp"),
         ("dispatch_incident_resolved", "incident_not_active"),
         ("dispatch_plan_modified", "review_fingerprint_mismatch"),
         ("dispatch_incident_missing", "authorization_record_missing"),
@@ -936,10 +939,20 @@ def test_execution_service_validates_reset_evidence_binding(
         fault_token="synthetic-reset-token",
     )
 
+    invalid_receipt_times = {
+        "missing_receipt_time": None,
+        "naive_receipt_time": dispatch_at.replace(tzinfo=None),
+        "receipt_clock_regression": dispatch_at - timedelta(seconds=1),
+    }
+
     dispatch_failure_scenarios = {
         "unexpected_reset_exception": RuntimeError,
         "reset_fault_state_exception": FaultStateError,
         "dispatch_commit_failure": SQLAlchemyError,
+        **dict.fromkeys(
+            invalid_receipt_times,
+            ExecutionSafetyError,
+        ),
     }
 
     persistence_failure_scenarios = (
@@ -978,10 +991,18 @@ def test_execution_service_validates_reset_evidence_binding(
         },
     }
 
-    if scenario in (
+    acknowledgement_scenarios = (
         "reset_acknowledged",
+        "reset_result_write_failure",
+        "reset_result_commit_failure",
+    )
+
+    received_at = dispatch_at + timedelta(seconds=2)
+
+    if scenario in (
+        *acknowledgement_scenarios,
         "dispatch_commit_failure",
-        *persistence_failure_scenarios,
+        *invalid_receipt_times,
     ):
         recovered_fault = reviewed_fault.model_copy(
             update={
@@ -1088,6 +1109,21 @@ def test_execution_service_validates_reset_evidence_binding(
                 expected_state=expected_fault,
             )
 
+        if scenario in invalid_receipt_times:
+            harness.clock.return_value = invalid_receipt_times[scenario]
+
+        elif scenario in acknowledgement_scenarios:
+            harness.clock.return_value = received_at
+
+            original_commit = dispatch_session.commit.side_effect
+
+            def complete_dispatch_commit():
+                original_commit()
+
+                harness.clock.return_value = received_at + timedelta(seconds=5)
+
+            dispatch_session.commit.side_effect = complete_dispatch_commit
+
         return reset_result
 
     harness.dispatcher.execute.side_effect = execute_action
@@ -1099,17 +1135,9 @@ def test_execution_service_validates_reset_evidence_binding(
         harness.commit_failures.add(4)
 
     if scenario == "reset_result_write_failure":
-
-        def fail_reset_result_write(
-            execution_id,
-            *,
-            action_index,
-            result,
-        ):
-            if action_index == 2:
-                raise SQLAlchemyError(expected_error)
-
-        harness.repository.record_action_result.side_effect = fail_reset_result_write
+        harness.repository.record_reset_acknowledgement.side_effect = SQLAlchemyError(
+            expected_error
+        )
 
     elif scenario == "reset_result_commit_failure":
         harness.commit_failures.add(5)
@@ -1183,6 +1211,10 @@ def test_execution_service_validates_reset_evidence_binding(
             match=expected_error,
         ):
             run_execution(harness)
+
+        harness.repository.record_reset_acknowledgement.assert_not_called()
+
+        harness.dispatcher.verify_recovery.assert_not_called()
 
         assert len(harness.sessions) == 5
 
@@ -1311,35 +1343,49 @@ def test_execution_service_validates_reset_evidence_binding(
             "expected_fault": reviewed_fault,
         }
 
-        assert harness.repository.record_action_result.call_args_list == [
+        expected_results = [
             call(
                 inputs.execution_id,
-                action_index=0,
-                result=make_action_result("check_service_health"),
-            ),
-            call(
-                inputs.execution_id,
-                action_index=1,
-                result=make_action_result("inspect_service_metrics"),
-            ),
-            call(
-                inputs.execution_id,
-                action_index=2,
-                result=reset_result,
-            ),
+                action_index=index,
+                result=make_action_result(action),
+            )
+            for index, action in enumerate(DIAGNOSTIC_ACTIONS)
         ]
 
         if finalization_expected:
+            expected_results.append(
+                call(
+                    inputs.execution_id,
+                    action_index=2,
+                    result=reset_result,
+                )
+            )
+
+            harness.repository.record_reset_acknowledgement.assert_not_called()
+
             harness.repository.finish.assert_called_once_with(
                 inputs.execution_id,
-                status="indeterminate",
+                status="blocked",
                 finished_at=dispatch_at,
-                error_code="recovery_unverified",
+                error_code="fault_state_changed",
                 verification_result=None,
             )
 
         else:
+            harness.repository.record_reset_acknowledgement.assert_called_once_with(
+                inputs.execution_id,
+                action_index=2,
+                result=reset_result,
+                acknowledgement_received_at=received_at,
+            )
+
             harness.repository.finish.assert_not_called()
+
+        assert (
+            harness.repository.record_action_result.call_args_list == expected_results
+        )
+
+        harness.dispatcher.verify_recovery.assert_not_called()
 
         return
 
@@ -1419,40 +1465,55 @@ def test_execution_service_validates_reset_evidence_binding(
             },
         }
 
-    assert harness.repository.record_action_result.call_args_list == [
+    expected_results = [
         call(
             execution_id,
-            action_index=0,
-            result=make_action_result("check_service_health"),
-        ),
-        call(
-            execution_id,
-            action_index=1,
-            result=make_action_result("inspect_service_metrics"),
-        ),
-        call(
-            execution_id,
-            action_index=2,
-            result=expected_reset_result,
-        ),
+            action_index=index,
+            result=make_action_result(action),
+        )
+        for index, action in enumerate(DIAGNOSTIC_ACTIONS)
     ]
 
     if scenario == "reset_acknowledged":
-        expected_execution_status = "indeterminate"
+        harness.repository.record_reset_acknowledgement.assert_called_once_with(
+            execution_id,
+            action_index=2,
+            result=reset_result,
+            acknowledgement_received_at=received_at,
+        )
 
-    elif scenario in reset_outcomes:
-        expected_execution_status = reset_outcomes[scenario][0]
+        harness.repository.finish.assert_not_called()
+
+        assert len(harness.sessions) == 6
+
+        assert harness.repository_constructor.call_args == call(harness.sessions[5])
 
     else:
-        expected_execution_status = "blocked"
+        expected_results.append(
+            call(
+                execution_id,
+                action_index=2,
+                result=expected_reset_result,
+            )
+        )
 
-    harness.repository.finish.assert_called_once_with(
-        execution_id,
-        status=expected_execution_status,
-        finished_at=dispatch_at,
-        error_code=expected_error,
-        verification_result=None,
-    )
+        harness.repository.record_reset_acknowledgement.assert_not_called()
+
+        expected_execution_status = (
+            reset_outcomes[scenario][0] if scenario in reset_outcomes else "blocked"
+        )
+
+        harness.repository.finish.assert_called_once_with(
+            execution_id,
+            status=expected_execution_status,
+            finished_at=dispatch_at,
+            error_code=expected_error,
+            verification_result=None,
+        )
+
+    assert harness.repository.record_action_result.call_args_list == expected_results
+
+    harness.dispatcher.verify_recovery.assert_not_called()
 
     committed_intent_scenarios = (
         "matching",
@@ -1478,7 +1539,13 @@ def test_execution_service_validates_reset_evidence_binding(
     )
 
     if scenario in committed_intent_scenarios:
-        assert len(harness.sessions) == (7 if final_authorization_expected else 6)
+        expected_session_count = (
+            6
+            if scenario == "reset_acknowledged"
+            else (7 if final_authorization_expected else 6)
+        )
+
+        assert len(harness.sessions) == expected_session_count
 
         authorization_session = harness.sessions[3]
 

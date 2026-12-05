@@ -91,6 +91,8 @@ class ExecutionService:
         final_error_code = None
 
         for index, action in enumerate(plan.actions):
+            acknowledgement_received_at = None
+
             if action.action == "reset_demo_fault":
                 try:
                     current_fault = self._dispatcher.get_fault_state()
@@ -283,6 +285,24 @@ class ExecutionService:
                                 expected_fault=authorized_fault,
                             )
 
+                            if (
+                                isinstance(result, dict)
+                                and result.get("status") == "succeeded"
+                            ):
+                                acknowledgement_received_at = self._clock()
+
+                                if (
+                                    not isinstance(
+                                        acknowledgement_received_at,
+                                        datetime,
+                                    )
+                                    or acknowledgement_received_at.utcoffset() is None
+                                    or acknowledgement_received_at < dispatch_at
+                                ):
+                                    raise ExecutionSafetyError(
+                                        "invalid_reset_acknowledgement_timestamp",
+                                    )
+
                             session.commit()
 
             else:
@@ -299,6 +319,21 @@ class ExecutionService:
             with session_scope(self._session_factory) as session:
                 repository = ExecutionRepository(session)
 
+                if (
+                    action.action == "reset_demo_fault"
+                    and result["status"] == "succeeded"
+                ):
+                    repository.record_reset_acknowledgement(
+                        execution_id,
+                        action_index=index,
+                        result=result,
+                        acknowledgement_received_at=(acknowledgement_received_at),
+                    )
+
+                    session.commit()
+
+                    return execution_id
+
                 repository.record_action_result(
                     execution_id,
                     action_index=index,
@@ -310,12 +345,6 @@ class ExecutionService:
             if result["status"] != "succeeded":
                 final_status = result["status"]
                 final_error_code = result["error_code"]
-
-                break
-
-            if action.action == "reset_demo_fault":
-                final_status = "indeterminate"
-                final_error_code = "recovery_unverified"
 
                 break
 
