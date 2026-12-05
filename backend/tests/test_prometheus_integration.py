@@ -4,19 +4,23 @@ import secrets
 import subprocess
 from datetime import UTC, datetime, timedelta
 from time import monotonic, sleep
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from app.agents.tools import InvestigationTools
 from app.core.config import PROJECT_ROOT
+from app.observability.metrics import MetricsCollector
 from app.observability.prometheus import PrometheusClient
+from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.fault_client import (
     FaultControlClient,
     FaultState,
 )
-from app.remediation.recovery_metrics import collect_recovery_metrics
+from app.remediation.recovery_evidence import RecoveryEvidence
 
 pytestmark = pytest.mark.skipif(
     os.getenv("OPSPILOT_RUN_PROMETHEUS_INTEGRATION") != "1",
@@ -259,7 +263,10 @@ def test_prometheus_incident_observability():
 
             print("PASS: Elevated latency detected")
 
-            dependency, _ = observe_mode("dependency_failure")
+            dependency, _ = observe_mode(
+                "dependency_failure",
+                duration=80,
+            )
 
             assert dependency["error_rate"] >= 95
             assert dependency["dependency_error_rate"] >= 95
@@ -287,9 +294,44 @@ def test_prometheus_incident_observability():
                     prometheus_http,
                 )
 
+                metrics_collector = MetricsCollector(
+                    prometheus_client,
+                )
+
+                investigation_tools = Mock(
+                    spec=InvestigationTools,
+                )
+
+                dispatcher = ActionDispatcher(
+                    demo_http=demo_http,
+                    metrics_collector=metrics_collector,
+                    investigation_tools=investigation_tools,
+                    fault_client=fault_client,
+                    prometheus_client=prometheus_client,
+                )
+
                 fault_before_reset = fault_client.get_state()
 
                 assert fault_before_reset.mode == "dependency_failure"
+
+                reset_evidence = dispatcher.collect_reset_evidence(
+                    authorized_fault=fault_before_reset,
+                    evaluation_time=datetime.now(UTC),
+                )
+
+                assert reset_evidence.fault == fault_before_reset
+
+                assert reset_evidence.target_instance == "demo-api:8000"
+
+                assert reset_evidence.minimum_sample_count >= 8
+
+                assert reset_evidence.availability == 1.0
+
+                assert reset_evidence.request_rate >= 0.2
+
+                assert reset_evidence.error_rate_percent >= 95.0
+
+                print("PASS: Live pre-reset evidence collected")
 
                 reset_result = fault_client.reset_demo_fault(
                     expected_state=fault_before_reset,
@@ -318,15 +360,21 @@ def test_prometheus_incident_observability():
 
                 print("PASS: Conditional reset acknowledged")
 
+                verification_arguments = {
+                    "reset_evidence": reset_evidence,
+                    "acknowledged_fault": acknowledged_fault,
+                    "acknowledgement_received_at": acknowledgement_received_at,
+                    "clock": lambda: datetime.now(UTC),
+                }
+
                 with pytest.raises(ExecutionSafetyError) as captured:
-                    collect_recovery_metrics(
-                        target_instance="demo-api:8000",
-                        recovery_started_at=recovery_started_at,
-                        evaluation_time=recovery_started_at,
-                        prometheus_client=prometheus_client,
+                    dispatcher.verify_recovery(
+                        **verification_arguments,
                     )
 
                 assert captured.value.code == "recovery_window_incomplete"
+
+                assert fault_client.get_state() == acknowledged_fault
 
                 print("PASS: Premature recovery verification rejected")
 
@@ -340,50 +388,84 @@ def test_prometheus_incident_observability():
 
                 assert recovery["p95_latency"] < 0.25
 
-                recovery_metrics = collect_recovery_metrics(
-                    target_instance="demo-api:8000",
-                    recovery_started_at=recovery_started_at,
-                    evaluation_time=datetime.now(UTC),
-                    prometheus_client=prometheus_client,
+                recovery_evidence = dispatcher.verify_recovery(
+                    **verification_arguments,
                 )
 
-                assert recovery_metrics.target_instance == "demo-api:8000"
+                assert isinstance(
+                    recovery_evidence,
+                    RecoveryEvidence,
+                )
 
-                assert recovery_metrics.minimum_sample_count >= 8
+                assert recovery_evidence.fault == acknowledged_fault
 
-                assert recovery_metrics.availability == 1.0
-
-                assert recovery_metrics.request_rate >= 0.2
-
-                assert recovery_metrics.error_rate_percent == pytest.approx(0)
-
-                assert recovery_metrics.p95_latency_seconds < 0.5
+                assert recovery_evidence.health_endpoint_ok is True
 
                 assert (
-                    recovery_metrics.evaluation_time - recovery_started_at
+                    recovery_evidence.target_instance == reset_evidence.target_instance
+                )
+
+                assert recovery_evidence.minimum_sample_count >= 8
+
+                assert recovery_evidence.availability == 1.0
+
+                assert recovery_evidence.request_rate >= 0.2
+
+                assert recovery_evidence.error_rate_percent == pytest.approx(0)
+
+                assert recovery_evidence.p95_latency_seconds < 0.5
+
+                assert (
+                    recovery_evidence.evaluation_time - recovery_started_at
                     >= timedelta(seconds=75)
                 )
 
                 assert (
                     timedelta(0)
-                    <= recovery_metrics.evaluation_time - recovery_metrics.scraped_at
+                    <= recovery_evidence.evaluation_time - recovery_evidence.scraped_at
                     <= timedelta(seconds=15)
                 )
 
                 assert fault_client.get_state() == acknowledged_fault
 
+                investigation_tools.get_logs_at.assert_not_called()
+
                 print(
-                    "Recovery metrics: "
-                    f"availability={recovery_metrics.availability}, "
-                    f"request_rate={recovery_metrics.request_rate:.3f}, "
-                    f"error_rate={recovery_metrics.error_rate_percent:.3f}%, "
-                    f"p95={recovery_metrics.p95_latency_seconds:.4f}s, "
-                    f"samples={recovery_metrics.minimum_sample_count}"
+                    "Verified recovery: "
+                    f"health={recovery_evidence.health_endpoint_ok}, "
+                    f"availability={recovery_evidence.availability}, "
+                    f"request_rate={recovery_evidence.request_rate:.3f}, "
+                    f"error_rate={recovery_evidence.error_rate_percent:.3f}%, "
+                    f"p95={recovery_evidence.p95_latency_seconds:.4f}s, "
+                    f"samples={recovery_evidence.minimum_sample_count}"
                 )
 
+                print("PASS: Independent health check verified")
                 print("PASS: Independent recovery metrics collected")
                 print("PASS: Recovery fault identity preserved")
+                print("PASS: Dispatcher recovery verification succeeded")
                 print("PASS: Operational recovery detected")
+
+                set_mode("normal")
+
+                changed_fault = fault_client.get_state()
+
+                assert changed_fault.mode == "normal"
+
+                assert changed_fault.instance_id == acknowledged_fault.instance_id
+
+                assert changed_fault.generation == acknowledged_fault.generation + 1
+
+                with pytest.raises(ExecutionSafetyError) as captured:
+                    dispatcher.verify_recovery(
+                        **verification_arguments,
+                    )
+
+                assert captured.value.code == "recovery_fault_state_changed"
+
+                assert fault_client.get_state() == changed_fault
+
+                print("PASS: Superseded recovery context rejected")
 
             historical_count = measure(
                 TOTAL_REQUESTS,
