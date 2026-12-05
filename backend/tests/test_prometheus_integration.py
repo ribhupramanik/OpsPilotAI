@@ -2,6 +2,7 @@ import math
 import os
 import secrets
 import subprocess
+from datetime import UTC, datetime, timedelta
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -9,6 +10,13 @@ import httpx
 import pytest
 
 from app.core.config import PROJECT_ROOT
+from app.observability.prometheus import PrometheusClient
+from app.remediation.execution_safety import ExecutionSafetyError
+from app.remediation.fault_client import (
+    FaultControlClient,
+    FaultState,
+)
+from app.remediation.recovery_metrics import collect_recovery_metrics
 
 pytestmark = pytest.mark.skipif(
     os.getenv("OPSPILOT_RUN_PROMETHEUS_INTEGRATION") != "1",
@@ -169,10 +177,16 @@ def test_prometheus_incident_observability():
 
                 return response.status_code
 
-            def observe_mode(mode):
-                set_mode(mode)
+            def observe_mode(
+                mode,
+                *,
+                configure=True,
+                duration=27,
+            ):
+                if configure:
+                    set_mode(mode)
 
-                deadline = monotonic() + 27
+                deadline = monotonic() + duration
                 request_count = 0
 
                 while monotonic() < deadline:
@@ -252,12 +266,124 @@ def test_prometheus_incident_observability():
 
             print("PASS: Dependency failure detected")
 
-            recovery, historical_timestamp = observe_mode("normal")
+            with (
+                httpx.Client(
+                    base_url="http://127.0.0.1:8002",
+                    timeout=10,
+                    trust_env=False,
+                ) as demo_http,
+                httpx.Client(
+                    base_url="http://127.0.0.1:9090",
+                    timeout=10,
+                    trust_env=False,
+                ) as prometheus_http,
+            ):
+                fault_client = FaultControlClient(
+                    demo_http=demo_http,
+                    fault_token=token,
+                )
 
-            assert recovery["error_rate"] == pytest.approx(0)
-            assert recovery["p95_latency"] < 0.25
+                prometheus_client = PrometheusClient(
+                    prometheus_http,
+                )
 
-            print("PASS: Operational recovery detected")
+                fault_before_reset = fault_client.get_state()
+
+                assert fault_before_reset.mode == "dependency_failure"
+
+                reset_result = fault_client.reset_demo_fault(
+                    expected_state=fault_before_reset,
+                )
+
+                acknowledgement_received_at = datetime.now(UTC)
+
+                assert reset_result["status"] == "succeeded"
+
+                acknowledged_fault = FaultState.model_validate(
+                    reset_result["details"]["after"],
+                )
+
+                assert acknowledged_fault.mode == "normal"
+
+                assert acknowledged_fault.instance_id == fault_before_reset.instance_id
+
+                assert (
+                    acknowledged_fault.generation == fault_before_reset.generation + 1
+                )
+
+                recovery_started_at = max(
+                    acknowledged_fault.changed_at,
+                    acknowledgement_received_at,
+                )
+
+                print("PASS: Conditional reset acknowledged")
+
+                with pytest.raises(ExecutionSafetyError) as captured:
+                    collect_recovery_metrics(
+                        target_instance="demo-api:8000",
+                        recovery_started_at=recovery_started_at,
+                        evaluation_time=recovery_started_at,
+                        prometheus_client=prometheus_client,
+                    )
+
+                assert captured.value.code == "recovery_window_incomplete"
+
+                print("PASS: Premature recovery verification rejected")
+
+                recovery, historical_timestamp = observe_mode(
+                    "normal",
+                    configure=False,
+                    duration=80,
+                )
+
+                assert recovery["error_rate"] == pytest.approx(0)
+
+                assert recovery["p95_latency"] < 0.25
+
+                recovery_metrics = collect_recovery_metrics(
+                    target_instance="demo-api:8000",
+                    recovery_started_at=recovery_started_at,
+                    evaluation_time=datetime.now(UTC),
+                    prometheus_client=prometheus_client,
+                )
+
+                assert recovery_metrics.target_instance == "demo-api:8000"
+
+                assert recovery_metrics.minimum_sample_count >= 8
+
+                assert recovery_metrics.availability == 1.0
+
+                assert recovery_metrics.request_rate >= 0.2
+
+                assert recovery_metrics.error_rate_percent == pytest.approx(0)
+
+                assert recovery_metrics.p95_latency_seconds < 0.5
+
+                assert (
+                    recovery_metrics.evaluation_time - recovery_started_at
+                    >= timedelta(seconds=75)
+                )
+
+                assert (
+                    timedelta(0)
+                    <= recovery_metrics.evaluation_time - recovery_metrics.scraped_at
+                    <= timedelta(seconds=15)
+                )
+
+                assert fault_client.get_state() == acknowledged_fault
+
+                print(
+                    "Recovery metrics: "
+                    f"availability={recovery_metrics.availability}, "
+                    f"request_rate={recovery_metrics.request_rate:.3f}, "
+                    f"error_rate={recovery_metrics.error_rate_percent:.3f}%, "
+                    f"p95={recovery_metrics.p95_latency_seconds:.4f}s, "
+                    f"samples={recovery_metrics.minimum_sample_count}"
+                )
+
+                print("PASS: Independent recovery metrics collected")
+                print("PASS: Recovery fault identity preserved")
+                print("PASS: Operational recovery detected")
 
             historical_count = measure(
                 TOTAL_REQUESTS,
