@@ -1,5 +1,5 @@
 from copy import deepcopy
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -21,6 +21,7 @@ from app.remediation.recovery_context import (
     RecoveryContext,
     reconstruct_recovery_context,
 )
+from app.remediation.recovery_evidence import RecoveryEvidence
 from app.remediation.reset_evidence import ResetEvidence
 
 NOW = datetime(2026, 12, 5, 7, 30, tzinfo=UTC)
@@ -1204,3 +1205,640 @@ def test_recovery_eligibility_propagates_clock_failure(
 
     harness.clock.assert_called_once_with()
     harness.session.rollback.assert_not_called()
+
+
+VERIFICATION_AT = RECEIVED_AT + timedelta(seconds=75)
+
+VERIFICATION_COMPLETED_AT = VERIFICATION_AT + timedelta(seconds=2)
+
+
+@pytest.fixture
+def verified_recovery_evidence(
+    acknowledged_fault,
+):
+    return RecoveryEvidence(
+        fault=acknowledged_fault,
+        evaluation_time=VERIFICATION_AT,
+        scraped_at=VERIFICATION_AT - timedelta(seconds=5),
+        target_instance="demo-api:8000",
+        minimum_sample_count=12,
+        health_endpoint_ok=True,
+        availability=1.0,
+        request_rate=5.0,
+        error_rate_percent=0.0,
+        p95_latency_seconds=0.12,
+    )
+
+
+@pytest.fixture
+def recovery_verification_harness(
+    recovery_service_harness,
+    verified_recovery_evidence,
+):
+    harness = recovery_service_harness
+
+    harness.clock.return_value = VERIFICATION_AT
+
+    harness.context = reconstruct(
+        harness.execution,
+        harness.intent,
+    )
+
+    harness.recovery_evidence = verified_recovery_evidence
+
+    harness.verification_completed_at = VERIFICATION_COMPLETED_AT
+
+    def verify_independently(**kwargs):
+        harness.session.close.assert_called_once_with()
+
+        harness.session.commit.assert_not_called()
+
+        assert kwargs == {
+            "reset_evidence": harness.context.reset_evidence,
+            "acknowledged_fault": (harness.context.acknowledged_fault),
+            "acknowledgement_received_at": (
+                harness.context.acknowledgement_received_at
+            ),
+            "clock": harness.clock,
+        }
+
+        harness.clock.return_value = harness.verification_completed_at
+
+        return harness.recovery_evidence
+
+    harness.dispatcher.verify_recovery.side_effect = verify_independently
+
+    return harness
+
+
+def verify_recovery(harness):
+    return harness.service.verify_recovery(
+        execution_id=harness.execution.id,
+    )
+
+
+def assert_verification_did_not_mutate(
+    harness,
+    original_execution,
+    original_intent,
+):
+    assert (
+        snapshot_record(
+            harness.execution,
+        )
+        == original_execution
+    )
+
+    assert (
+        snapshot_record(
+            harness.intent,
+        )
+        == original_intent
+    )
+
+    harness.factory.assert_called_once_with()
+
+    harness.session.close.assert_called_once_with()
+
+    harness.session.commit.assert_not_called()
+    harness.session.flush.assert_not_called()
+    harness.session.add.assert_not_called()
+    harness.session.delete.assert_not_called()
+    harness.session.execute.assert_not_called()
+
+    harness.dispatcher.execute.assert_not_called()
+
+    harness.dispatcher.get_fault_state.assert_not_called()
+
+    harness.dispatcher.collect_reset_evidence.assert_not_called()
+
+
+def assert_independent_verifier_called(harness):
+    assert harness.dispatcher.mock_calls == [
+        call.verify_recovery(
+            reset_evidence=harness.context.reset_evidence,
+            acknowledged_fault=(harness.context.acknowledged_fault),
+            acknowledgement_received_at=(harness.context.acknowledgement_received_at),
+            clock=harness.clock,
+        ),
+    ]
+
+
+def test_recovery_orchestration_returns_validated_evidence(
+    recovery_verification_harness,
+):
+    harness = recovery_verification_harness
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    result = verify_recovery(harness)
+
+    assert result == harness.recovery_evidence
+
+    assert isinstance(result, RecoveryEvidence)
+
+    assert harness.execution.status == "pending_recovery"
+
+    assert harness.execution.finished_at is None
+
+    assert harness.execution.verification_result is None
+
+    assert_recovery_records_loaded(harness)
+
+    assert_independent_verifier_called(harness)
+
+    assert_verification_did_not_mutate(
+        harness,
+        original_execution,
+        original_intent,
+    )
+
+    assert harness.clock.call_count == 2
+
+    harness.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        (
+            "nonpending_execution",
+            "execution_not_pending_recovery",
+        ),
+        (
+            "missing_intent",
+            "invalid_recovery_context",
+        ),
+        (
+            "invalid_context",
+            "invalid_recovery_context",
+        ),
+        (
+            "premature_verification",
+            "recovery_window_incomplete",
+        ),
+        (
+            "invalid_clock",
+            "invalid_recovery_timestamp",
+        ),
+    ],
+)
+def test_recovery_orchestration_rejects_ineligible_execution(
+    recovery_verification_harness,
+    scenario,
+    expected_error,
+):
+    harness = recovery_verification_harness
+
+    if scenario == "nonpending_execution":
+        harness.execution.status = "running"
+
+    elif scenario == "missing_intent":
+        harness.session.get.side_effect = [
+            harness.execution,
+            None,
+        ]
+
+    elif scenario == "invalid_context":
+        harness.intent.evidence_snapshot["minimum_sample_count"] = 0
+
+    elif scenario == "premature_verification":
+        harness.clock.return_value = VERIFICATION_AT - timedelta(microseconds=1)
+
+    else:
+        harness.clock.return_value = None
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match=expected_error,
+    ) as captured:
+        verify_recovery(harness)
+
+    assert captured.value.code == expected_error
+
+    assert harness.dispatcher.mock_calls == []
+
+    assert_verification_did_not_mutate(
+        harness,
+        original_execution,
+        original_intent,
+    )
+
+
+def test_recovery_orchestration_rejects_missing_execution(
+    recovery_verification_harness,
+):
+    harness = recovery_verification_harness
+
+    harness.session.get.side_effect = None
+
+    harness.session.get.return_value = None
+
+    with pytest.raises(
+        LookupError,
+        match="Execution not found",
+    ):
+        verify_recovery(harness)
+
+    assert_read_only_recovery(harness)
+
+    harness.clock.assert_not_called()
+
+    harness.session.rollback.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        "recovery_fault_state_unavailable",
+        "recovery_fault_state_changed",
+        "recovery_health_check_failed",
+        "recovery_latency_elevated",
+    ],
+)
+def test_recovery_orchestration_propagates_verification_failure(
+    recovery_verification_harness,
+    error_code,
+):
+    harness = recovery_verification_harness
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    error = ExecutionSafetyError(error_code)
+
+    def fail_verification(**kwargs):
+        harness.session.close.assert_called_once_with()
+
+        raise error
+
+    harness.dispatcher.verify_recovery.side_effect = fail_verification
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match=error_code,
+    ) as captured:
+        verify_recovery(harness)
+
+    assert captured.value is error
+
+    assert harness.execution.status == "pending_recovery"
+
+    assert_independent_verifier_called(harness)
+
+    assert_verification_did_not_mutate(
+        harness,
+        original_execution,
+        original_intent,
+    )
+
+    harness.clock.assert_called_once_with()
+
+    harness.session.rollback.assert_not_called()
+
+
+def test_recovery_orchestration_propagates_unexpected_failure(
+    recovery_verification_harness,
+):
+    harness = recovery_verification_harness
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    error = RuntimeError("Synthetic independent verification failure")
+
+    harness.dispatcher.verify_recovery.side_effect = error
+
+    with pytest.raises(
+        RuntimeError,
+        match="Synthetic independent verification failure",
+    ) as captured:
+        verify_recovery(harness)
+
+    assert captured.value is error
+
+    assert_independent_verifier_called(harness)
+
+    assert_verification_did_not_mutate(
+        harness,
+        original_execution,
+        original_intent,
+    )
+
+    harness.clock.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        {},
+        "verified",
+        True,
+    ],
+)
+def test_recovery_orchestration_rejects_invalid_evidence_type(
+    recovery_verification_harness,
+    result,
+):
+    harness = recovery_verification_harness
+
+    harness.recovery_evidence = result
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="invalid_recovery_evidence",
+    ):
+        verify_recovery(harness)
+
+    assert_independent_verifier_called(harness)
+
+    harness.session.commit.assert_not_called()
+
+    harness.dispatcher.execute.assert_not_called()
+
+    assert harness.execution.status == "pending_recovery"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_error"),
+    [
+        (
+            "target_instance",
+            "different-target:8000",
+            "recovery_target_mismatch",
+        ),
+        (
+            "minimum_sample_count",
+            7,
+            "recovery_window_incomplete",
+        ),
+        (
+            "health_endpoint_ok",
+            False,
+            "recovery_health_check_failed",
+        ),
+        (
+            "availability",
+            0.0,
+            "recovery_target_unavailable",
+        ),
+        (
+            "request_rate",
+            0.19,
+            "insufficient_recovery_traffic",
+        ),
+        (
+            "error_rate_percent",
+            10.0,
+            "recovery_error_rate_elevated",
+        ),
+        (
+            "p95_latency_seconds",
+            0.5,
+            "recovery_latency_elevated",
+        ),
+        (
+            "availability",
+            True,
+            "invalid_recovery_metrics",
+        ),
+        (
+            "request_rate",
+            float("inf"),
+            "invalid_recovery_metrics",
+        ),
+        (
+            "error_rate_percent",
+            -1.0,
+            "invalid_recovery_metrics",
+        ),
+        (
+            "p95_latency_seconds",
+            -0.1,
+            "invalid_recovery_metrics",
+        ),
+        (
+            "evaluation_time",
+            VERIFICATION_AT.replace(tzinfo=None),
+            "invalid_recovery_timestamp",
+        ),
+        (
+            "evaluation_time",
+            VERIFICATION_COMPLETED_AT + timedelta(seconds=1),
+            "invalid_recovery_timestamp",
+        ),
+        (
+            "scraped_at",
+            VERIFICATION_AT + timedelta(seconds=1),
+            "invalid_recovery_timestamp",
+        ),
+        (
+            "scraped_at",
+            VERIFICATION_COMPLETED_AT - timedelta(seconds=16),
+            "recovery_evidence_expired",
+        ),
+    ],
+)
+def test_recovery_orchestration_revalidates_returned_evidence(
+    recovery_verification_harness,
+    field,
+    value,
+    expected_error,
+):
+    harness = recovery_verification_harness
+
+    harness.recovery_evidence = replace(
+        harness.recovery_evidence,
+        **{field: value},
+    )
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match=expected_error,
+    ) as captured:
+        verify_recovery(harness)
+
+    assert captured.value.code == expected_error
+
+    assert_independent_verifier_called(harness)
+
+    assert_verification_did_not_mutate(
+        harness,
+        original_execution,
+        original_intent,
+    )
+
+    assert harness.execution.status == "pending_recovery"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "instance_id",
+        "generation",
+        "mode",
+        "changed_at",
+    ],
+)
+def test_recovery_orchestration_rejects_changed_fault_identity(
+    recovery_verification_harness,
+    field,
+):
+    harness = recovery_verification_harness
+
+    fault = harness.recovery_evidence.fault
+
+    changes = {
+        "instance_id": uuid4(),
+        "generation": fault.generation + 1,
+        "mode": "dependency_failure",
+        "changed_at": fault.changed_at + timedelta(seconds=1),
+    }
+
+    changed_fault = fault.model_copy(
+        update={
+            field: changes[field],
+        },
+    )
+
+    harness.recovery_evidence = replace(
+        harness.recovery_evidence,
+        fault=changed_fault,
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="recovery_fault_state_changed",
+    ):
+        verify_recovery(harness)
+
+    assert_independent_verifier_called(harness)
+
+    harness.session.commit.assert_not_called()
+
+    harness.dispatcher.execute.assert_not_called()
+
+    assert harness.execution.status == "pending_recovery"
+
+
+def test_recovery_orchestration_enforces_local_receipt_window(
+    recovery_verification_harness,
+):
+    harness = recovery_verification_harness
+
+    early_evaluation_at = VERIFICATION_AT - timedelta(milliseconds=500)
+
+    assert (
+        early_evaluation_at - harness.context.acknowledged_fault.changed_at
+    ) >= timedelta(seconds=75)
+
+    assert early_evaluation_at < harness.context.earliest_verification_at
+
+    harness.recovery_evidence = replace(
+        harness.recovery_evidence,
+        evaluation_time=early_evaluation_at,
+        scraped_at=(early_evaluation_at - timedelta(seconds=5)),
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="recovery_window_incomplete",
+    ):
+        verify_recovery(harness)
+
+    assert_independent_verifier_called(harness)
+
+    harness.session.commit.assert_not_called()
+
+    harness.dispatcher.execute.assert_not_called()
+
+    assert harness.execution.status == "pending_recovery"
+
+
+@pytest.mark.parametrize(
+    "completed_at",
+    [
+        None,
+        "2026-12-05T07:31:20Z",
+        VERIFICATION_COMPLETED_AT.replace(tzinfo=None),
+        VERIFICATION_AT - timedelta(microseconds=1),
+    ],
+)
+def test_recovery_orchestration_rejects_invalid_completion_clock(
+    recovery_verification_harness,
+    completed_at,
+):
+    harness = recovery_verification_harness
+
+    harness.verification_completed_at = completed_at
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="invalid_recovery_timestamp",
+    ):
+        verify_recovery(harness)
+
+    assert_independent_verifier_called(harness)
+
+    harness.session.commit.assert_not_called()
+
+    harness.dispatcher.execute.assert_not_called()
+
+    assert harness.execution.status == "pending_recovery"
+
+    assert harness.clock.call_count == 2
+
+
+def test_recovery_orchestration_accepts_exact_freshness_boundary(
+    recovery_verification_harness,
+):
+    harness = recovery_verification_harness
+
+    harness.verification_completed_at = (
+        harness.recovery_evidence.scraped_at + timedelta(seconds=15)
+    )
+
+    result = verify_recovery(harness)
+
+    assert result == harness.recovery_evidence
+
+    assert_independent_verifier_called(harness)
+
+    harness.session.commit.assert_not_called()
+
+    harness.dispatcher.execute.assert_not_called()
+
+    assert harness.execution.status == "pending_recovery"

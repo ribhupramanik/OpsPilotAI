@@ -27,6 +27,10 @@ from app.remediation.recovery_context import (
     RecoveryContext,
     reconstruct_recovery_context,
 )
+from app.remediation.recovery_evidence import (
+    RecoveryEvidence,
+    validate_recovery_evidence,
+)
 from app.remediation.reset_evidence import (
     ResetEvidence,
     validate_reset_evidence_freshness,
@@ -100,6 +104,38 @@ class ExecutionService:
             )
 
         return context
+
+    def verify_recovery(
+        self,
+        *,
+        execution_id: UUID,
+    ) -> RecoveryEvidence:
+        context = self.prepare_recovery(
+            execution_id=execution_id,
+        )
+
+        evidence = self._dispatcher.verify_recovery(
+            reset_evidence=context.reset_evidence,
+            acknowledged_fault=context.acknowledged_fault,
+            acknowledgement_received_at=(context.acknowledgement_received_at),
+            clock=self._clock,
+        )
+
+        completed_at = self._clock()
+
+        validate_recovery_evidence(
+            reset_evidence=context.reset_evidence,
+            acknowledged_fault=context.acknowledged_fault,
+            evidence=evidence,
+            evaluation_time=completed_at,
+        )
+
+        if evidence.evaluation_time < context.earliest_verification_at:
+            raise ExecutionSafetyError(
+                "recovery_window_incomplete",
+            )
+
+        return evidence
 
     def run(
         self,
