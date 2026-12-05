@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import datetime
 
 import httpx
@@ -14,6 +15,8 @@ from app.remediation.fault_client import (
     FaultControlClient,
     FaultState,
 )
+from app.remediation.recovery_evidence import RecoveryEvidence
+from app.remediation.recovery_verifier import verify_recovery
 from app.remediation.reset_evidence import (
     ResetEvidence,
     collect_reset_evidence,
@@ -51,6 +54,24 @@ class ActionDispatcher:
             metrics_collector=self._metrics_collector,
             prometheus_client=self._prometheus_client,
             evaluation_time=evaluation_time,
+        )
+
+    def verify_recovery(
+        self,
+        *,
+        reset_evidence: ResetEvidence,
+        acknowledged_fault: FaultState,
+        acknowledgement_received_at: datetime,
+        clock: Callable[[], datetime],
+    ) -> RecoveryEvidence:
+        return verify_recovery(
+            reset_evidence=reset_evidence,
+            acknowledged_fault=acknowledged_fault,
+            acknowledgement_received_at=acknowledgement_received_at,
+            fault_client=self._fault_client,
+            demo_http=self._demo_http,
+            prometheus_client=self._prometheus_client,
+            clock=clock,
         )
 
     def execute(

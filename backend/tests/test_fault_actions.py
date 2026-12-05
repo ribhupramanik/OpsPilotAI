@@ -776,7 +776,6 @@ def test_dispatcher_verify_recovery_delegates_to_verifier(
         action_dispatcher,
         "verify_recovery",
         verifier,
-        raising=False,
     )
 
     arguments = {
