@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime
 from uuid import UUID, uuid4
@@ -18,6 +19,14 @@ from app.remediation.execution_schemas import (
     validate_execution_transition,
 )
 from app.remediation.integrity import FINGERPRINT_VERSION
+from app.remediation.recovery_context import (
+    RecoveryContext,
+    reconstruct_recovery_context,
+)
+from app.remediation.recovery_evidence import (
+    RecoveryEvidence,
+    validate_recovery_evidence,
+)
 from app.remediation.schemas import RemediationPlan
 
 TERMINAL_EXECUTION_STATUSES = (
@@ -270,6 +279,86 @@ class ExecutionRepository:
         execution.acknowledgement_received_at = acknowledgement_received_at
 
         execution.status = "pending_recovery"
+
+        self._session.flush()
+
+    def finalize_verified_recovery(
+        self,
+        execution_id: UUID,
+        *,
+        expected_context: RecoveryContext,
+        evidence: RecoveryEvidence,
+        clock: Callable[[], datetime],
+    ) -> None:
+        execution = self._get_for_update(execution_id)
+
+        if execution.status != "pending_recovery":
+            raise ExecutionConflictError(
+                "Execution is not pending recovery",
+            )
+
+        intent = self._session.get(
+            RemediationResetIntent,
+            execution_id,
+            populate_existing=True,
+        )
+
+        context = reconstruct_recovery_context(
+            execution=execution,
+            intent=intent,
+        )
+
+        if not isinstance(expected_context, RecoveryContext):
+            raise ExecutionSafetyError(
+                "invalid_recovery_context",
+            )
+
+        if context != expected_context:
+            raise ExecutionSafetyError(
+                "recovery_context_changed",
+            )
+
+        finished_at = clock()
+
+        validate_recovery_evidence(
+            reset_evidence=context.reset_evidence,
+            acknowledged_fault=context.acknowledged_fault,
+            evidence=evidence,
+            evaluation_time=finished_at,
+        )
+
+        if evidence.evaluation_time < context.earliest_verification_at:
+            raise ExecutionSafetyError(
+                "recovery_window_incomplete",
+            )
+
+        validate_execution_transition(
+            execution.status,
+            "succeeded",
+        )
+
+        verification_result = {
+            "status": "verified",
+            "evidence": {
+                "fault": context.acknowledged_fault.model_dump(
+                    mode="json",
+                ),
+                "evaluation_time": (evidence.evaluation_time.isoformat()),
+                "scraped_at": evidence.scraped_at.isoformat(),
+                "target_instance": evidence.target_instance,
+                "minimum_sample_count": (evidence.minimum_sample_count),
+                "health_endpoint_ok": (evidence.health_endpoint_ok),
+                "availability": evidence.availability,
+                "request_rate": evidence.request_rate,
+                "error_rate_percent": (evidence.error_rate_percent),
+                "p95_latency_seconds": (evidence.p95_latency_seconds),
+            },
+        }
+
+        execution.status = "succeeded"
+        execution.finished_at = finished_at
+        execution.error_code = None
+        execution.verification_result = verification_result
 
         self._session.flush()
 
