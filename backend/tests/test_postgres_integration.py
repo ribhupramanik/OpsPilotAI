@@ -1301,7 +1301,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0007_remediation_reset_intents"
+                == "0008_execution_recovery"
             )
 
         factory = create_session_factory(app_engine)
@@ -1549,7 +1549,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0007_remediation_reset_intents"
+                == "0008_execution_recovery"
             )
 
     finally:
@@ -1652,7 +1652,7 @@ try:
                 "SELECT version_num "
                 "FROM opspilot_migrations.alembic_version"
             )
-        ).scalar_one() == "0007_remediation_reset_intents"
+        ).scalar_one() == "0008_execution_recovery"
 finally:
     engine.dispose()
 
@@ -3926,6 +3926,24 @@ def test_remediation_execution_migration_lifecycle(
 
     table = RemediationExecution.__table__
 
+    columns = {
+        column["name"]: column
+        for column in inspect(engine).get_columns(
+            "remediation_executions",
+            schema="opspilot",
+        )
+    }
+
+    assert "acknowledgement_received_at" in columns
+
+    acknowledgement_column = columns["acknowledgement_received_at"]
+
+    assert acknowledgement_column["nullable"] is True
+
+    assert acknowledgement_column["type"].timezone is True
+
+    assert acknowledgement_column["default"] is None
+
     observed_at = datetime.now(UTC)
     started_at = observed_at + timedelta(seconds=1)
     finished_at = observed_at + timedelta(seconds=2)
@@ -4123,6 +4141,13 @@ def test_remediation_execution_migration_lifecycle(
                 (
                     {"remediation_attempt_id": uuid4()},
                     "23503",
+                ),
+                ({"status": "pending_recovery"}, "55000"),
+                (
+                    {
+                        "acknowledgement_received_at": started_at,
+                    },
+                    "23514",
                 ),
             ]
 
@@ -4469,6 +4494,312 @@ def test_remediation_execution_migration_lifecycle(
                     ),
                     "55000",
                 )
+
+            with session.begin_nested() as recovery_scope:
+                recovery_reservation = make_reservation(
+                    changes_state=True,
+                )
+
+                recovery_id = recovery_reservation["id"]
+
+                insert_execution(recovery_reservation)
+
+                session.execute(
+                    update_execution(
+                        recovery_id,
+                        status="running",
+                        started_at=started_at,
+                    )
+                )
+
+                diagnostic_results = [
+                    {
+                        "action": "check_service_health",
+                        "status": "succeeded",
+                        "details": {
+                            "service_name": "demo-api",
+                            "health_endpoint_ok": True,
+                        },
+                    },
+                    {
+                        "action": "inspect_service_metrics",
+                        "status": "succeeded",
+                        "details": {
+                            "service_name": "demo-api",
+                            "collection_status": "available",
+                        },
+                    },
+                ]
+
+                for index, result in enumerate(diagnostic_results):
+                    ExecutionRepository(session).record_action_result(
+                        recovery_id,
+                        action_index=index,
+                        result=result,
+                    )
+
+                fault = FaultState(
+                    instance_id=uuid4(),
+                    generation=7,
+                    mode="dependency_failure",
+                    changed_at=(observed_at - timedelta(minutes=2)),
+                )
+
+                evaluated_at = started_at + timedelta(seconds=1)
+
+                intended_at = evaluated_at + timedelta(seconds=1)
+
+                received_at = intended_at + timedelta(seconds=1)
+
+                acknowledged_fault = fault.model_copy(
+                    update={
+                        "generation": 8,
+                        "mode": "normal",
+                        "changed_at": received_at,
+                    },
+                )
+
+                reset_result = {
+                    "action": "reset_demo_fault",
+                    "status": "succeeded",
+                    "details": {
+                        "service_name": "demo-api",
+                        "before": fault.model_dump(mode="json"),
+                        "after": acknowledged_fault.model_dump(
+                            mode="json",
+                        ),
+                    },
+                }
+
+                completed_results = [
+                    *diagnostic_results,
+                    reset_result,
+                ]
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="pending_recovery",
+                        action_results=completed_results,
+                        acknowledgement_received_at=received_at,
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                evidence = ResetEvidence(
+                    fault=fault,
+                    evaluation_time=evaluated_at,
+                    scraped_at=(evaluated_at - timedelta(seconds=5)),
+                    target_instance="demo-api:8000",
+                    minimum_sample_count=12,
+                    availability=1.0,
+                    request_rate=5.0,
+                    error_rate_percent=100.0,
+                    p95_latency_seconds=0.12,
+                )
+
+                ResetIntentRepository(session).record_intent(
+                    recovery_id,
+                    evidence=evidence,
+                    intended_at=intended_at,
+                )
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="pending_recovery",
+                        action_results=completed_results,
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="pending_recovery",
+                        acknowledgement_received_at=received_at,
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="pending_recovery",
+                        action_results=completed_results,
+                        acknowledgement_received_at=(
+                            intended_at - timedelta(seconds=1)
+                        ),
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                invalid_acknowledgements = [
+                    {"instance_id": str(uuid4())},
+                    {"generation": 9},
+                    {"mode": "high_latency"},
+                ]
+
+                for overrides in invalid_acknowledgements:
+                    invalid_result = {
+                        **reset_result,
+                        "details": {
+                            **reset_result["details"],
+                            "after": {
+                                **reset_result["details"]["after"],
+                                **overrides,
+                            },
+                        },
+                    }
+
+                    assert_rejected(
+                        update_execution(
+                            recovery_id,
+                            status="pending_recovery",
+                            action_results=[
+                                *diagnostic_results,
+                                invalid_result,
+                            ],
+                            acknowledgement_received_at=received_at,
+                        ),
+                        "55000",
+                        "23514",
+                    )
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="succeeded",
+                        action_results=completed_results,
+                        finished_at=received_at,
+                        verification_result={
+                            "status": "verified",
+                        },
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                session.execute(
+                    update_execution(
+                        recovery_id,
+                        status="pending_recovery",
+                        action_results=completed_results,
+                        acknowledgement_received_at=received_at,
+                    )
+                )
+
+                pending_recovery = load_execution(recovery_id)
+
+                assert pending_recovery["status"] == "pending_recovery"
+
+                assert pending_recovery["acknowledgement_received_at"] == received_at
+
+                assert pending_recovery["action_results"] == completed_results
+
+                assert pending_recovery["finished_at"] is None
+
+                assert pending_recovery["verification_result"] is None
+
+                assert pending_recovery["error_code"] is None
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        acknowledgement_received_at=None,
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        acknowledgement_received_at=(
+                            received_at + timedelta(seconds=1)
+                        ),
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="running",
+                    ),
+                    "55000",
+                )
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        action_results=[
+                            *completed_results,
+                            reset_result,
+                        ],
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                recovery_finished_at = received_at + timedelta(seconds=80)
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="succeeded",
+                        finished_at=recovery_finished_at,
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="succeeded",
+                        finished_at=(received_at + timedelta(seconds=1)),
+                        verification_result={
+                            "status": "verified",
+                        },
+                    ),
+                    "55000",
+                    "23514",
+                )
+
+                session.execute(
+                    update_execution(
+                        recovery_id,
+                        status="indeterminate",
+                        finished_at=recovery_finished_at,
+                        error_code="recovery_unverified",
+                    )
+                )
+
+                terminal_recovery = load_execution(recovery_id)
+
+                assert terminal_recovery["status"] == "indeterminate"
+
+                assert terminal_recovery["acknowledgement_received_at"] == received_at
+
+                assert terminal_recovery["action_results"] == completed_results
+
+                assert_rejected(
+                    update_execution(
+                        recovery_id,
+                        status="pending_recovery",
+                        finished_at=None,
+                        error_code=None,
+                    ),
+                    "55000",
+                )
+
+                recovery_scope.rollback()
 
             assert_rejected(
                 table.delete().where(table.c.id == execution_id),
