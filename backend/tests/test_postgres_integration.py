@@ -7336,6 +7336,387 @@ def test_execution_service_persists_reset_intent(
 
             dispatcher.verify_recovery.assert_not_called()
 
+            verification_completed_at = first_query_at + timedelta(seconds=2)
+
+            successful_finalization_at = verification_completed_at + timedelta(
+                seconds=1
+            )
+
+            expected_verification_result = {
+                "status": "verified",
+                "evidence": {
+                    "fault": verified_evidence.fault.model_dump(
+                        mode="json",
+                    ),
+                    "evaluation_time": (verified_evidence.evaluation_time.isoformat()),
+                    "scraped_at": (verified_evidence.scraped_at.isoformat()),
+                    "target_instance": (verified_evidence.target_instance),
+                    "minimum_sample_count": (verified_evidence.minimum_sample_count),
+                    "health_endpoint_ok": True,
+                    "availability": verified_evidence.availability,
+                    "request_rate": verified_evidence.request_rate,
+                    "error_rate_percent": (verified_evidence.error_rate_percent),
+                    "p95_latency_seconds": (verified_evidence.p95_latency_seconds),
+                },
+            }
+
+            def snapshot_record(record):
+                return {
+                    column.name: getattr(record, column.name)
+                    for column in record.__table__.columns
+                }
+
+            with session_scope(recovery_factory) as observer:
+                pending_execution = observer.get(
+                    RemediationExecution,
+                    execution_identity,
+                )
+
+                pending_intent = observer.get(
+                    RemediationResetIntent,
+                    execution_identity,
+                )
+
+                assert pending_execution is not None
+                assert pending_intent is not None
+
+                original_execution = snapshot_record(
+                    pending_execution,
+                )
+
+                original_intent = snapshot_record(
+                    pending_intent,
+                )
+
+            def expected_terminal_snapshot(finished_at):
+                return {
+                    **original_execution,
+                    "status": "succeeded",
+                    "finished_at": finished_at,
+                    "error_code": None,
+                    "verification_result": (expected_verification_result),
+                }
+
+            def assert_persisted_finalization(finished_at):
+                with session_scope(
+                    recovery_factory,
+                ) as observer:
+                    persisted_execution = observer.get(
+                        RemediationExecution,
+                        execution_identity,
+                        with_for_update={"nowait": True},
+                    )
+
+                    persisted_intent = observer.get(
+                        RemediationResetIntent,
+                        execution_identity,
+                    )
+
+                    assert persisted_execution is not None
+                    assert persisted_intent is not None
+
+                    assert snapshot_record(
+                        persisted_execution,
+                    ) == expected_terminal_snapshot(
+                        finished_at,
+                    )
+
+                    assert (
+                        snapshot_record(
+                            persisted_intent,
+                        )
+                        == original_intent
+                    )
+
+                    assert not observer.dirty
+
+                assert engine.pool.checkedout() == 0
+
+            original_finalize = ExecutionRepository.finalize_verified_recovery
+
+            def attempt_completion(
+                *,
+                finished_at,
+                outcome,
+            ):
+                recovery_dispatcher.reset_mock()
+                recovery_clock.reset_mock()
+
+                def read_completion_clock():
+                    call_count = recovery_clock.call_count
+
+                    if call_count == 1:
+                        assert engine.pool.checkedout() == 0
+
+                        return first_query_at
+
+                    if call_count == 2:
+                        assert engine.pool.checkedout() == 0
+
+                        return verification_completed_at
+
+                    assert call_count == 3
+                    assert engine.pool.checkedout() == 1
+
+                    return finished_at
+
+                recovery_clock.side_effect = read_completion_clock
+
+                def verify_for_completion(**kwargs):
+                    assert engine.pool.checkedout() == 0
+
+                    assert kwargs == {
+                        "reset_evidence": context.reset_evidence,
+                        "acknowledged_fault": (context.acknowledged_fault),
+                        "acknowledgement_received_at": (
+                            context.acknowledgement_received_at
+                        ),
+                        "clock": recovery_clock,
+                    }
+
+                    assert_pending_context_unchanged()
+
+                    return verified_evidence
+
+                recovery_dispatcher.verify_recovery.side_effect = verify_for_completion
+
+                with monkeypatch.context() as patch:
+
+                    def observe_finalization(
+                        repository,
+                        identity,
+                        **kwargs,
+                    ):
+                        assert identity == execution_identity
+
+                        assert kwargs["expected_context"] == context
+
+                        assert kwargs["evidence"] == (verified_evidence)
+
+                        original_finalize(
+                            repository,
+                            identity,
+                            **kwargs,
+                        )
+
+                        transaction_execution = repository._session.get(
+                            RemediationExecution,
+                            identity,
+                        )
+
+                        assert transaction_execution is not None
+
+                        assert snapshot_record(
+                            transaction_execution,
+                        ) == expected_terminal_snapshot(
+                            finished_at,
+                        )
+
+                        with session_scope(
+                            recovery_factory,
+                        ) as observer:
+                            uncommitted_execution = observer.get(
+                                RemediationExecution,
+                                identity,
+                            )
+
+                            unmodified_intent = observer.get(
+                                RemediationResetIntent,
+                                identity,
+                            )
+
+                            assert uncommitted_execution is not None
+
+                            assert unmodified_intent is not None
+
+                            assert (
+                                snapshot_record(
+                                    uncommitted_execution,
+                                )
+                                == original_execution
+                            )
+
+                            assert (
+                                snapshot_record(
+                                    unmodified_intent,
+                                )
+                                == original_intent
+                            )
+
+                        if outcome == "rollback":
+                            raise SQLAlchemyError(
+                                "Synthetic recovery finalization rollback"
+                            )
+
+                        if outcome == "commit_ack_lost":
+                            original_commit = repository._session.commit
+
+                            def commit_then_interrupt():
+                                original_commit()
+
+                                raise SQLAlchemyError(
+                                    "Synthetic recovery commit acknowledgement lost"
+                                )
+
+                            patch.setattr(
+                                repository._session,
+                                "commit",
+                                commit_then_interrupt,
+                            )
+
+                    patch.setattr(
+                        ExecutionRepository,
+                        "finalize_verified_recovery",
+                        observe_finalization,
+                    )
+
+                    if outcome == "expired":
+                        with pytest.raises(
+                            ExecutionSafetyError,
+                            match="recovery_evidence_expired",
+                        ):
+                            recovery_service.complete_recovery(
+                                execution_id=execution_identity,
+                            )
+
+                    elif outcome == "clock_regression":
+                        with pytest.raises(
+                            ExecutionSafetyError,
+                            match="invalid_recovery_timestamp",
+                        ):
+                            recovery_service.complete_recovery(
+                                execution_id=execution_identity,
+                            )
+
+                    elif outcome == "rollback":
+                        with pytest.raises(
+                            SQLAlchemyError,
+                            match="Synthetic recovery finalization rollback",
+                        ):
+                            recovery_service.complete_recovery(
+                                execution_id=execution_identity,
+                            )
+
+                    elif outcome == "commit_ack_lost":
+                        with pytest.raises(
+                            SQLAlchemyError,
+                            match="Synthetic recovery commit acknowledgement lost",
+                        ):
+                            recovery_service.complete_recovery(
+                                execution_id=execution_identity,
+                            )
+
+                    else:
+                        assert outcome == "success"
+
+                        result = recovery_service.complete_recovery(
+                            execution_id=execution_identity,
+                        )
+
+                        assert result == verified_evidence
+
+                recovery_dispatcher.verify_recovery.assert_called_once_with(
+                    reset_evidence=context.reset_evidence,
+                    acknowledged_fault=context.acknowledged_fault,
+                    acknowledgement_received_at=(context.acknowledgement_received_at),
+                    clock=recovery_clock,
+                )
+
+                assert len(recovery_dispatcher.mock_calls) == 1
+
+                assert recovery_clock.call_count == 3
+
+                assert engine.pool.checkedout() == 0
+
+                if outcome in ("success", "commit_ack_lost"):
+                    assert_persisted_finalization(
+                        finished_at,
+                    )
+
+                else:
+                    assert_pending_context_unchanged()
+
+                    with session_scope(
+                        recovery_factory,
+                    ) as observer:
+                        current_execution = observer.get(
+                            RemediationExecution,
+                            execution_identity,
+                        )
+
+                        current_intent = observer.get(
+                            RemediationResetIntent,
+                            execution_identity,
+                        )
+
+                        assert current_execution is not None
+                        assert current_intent is not None
+
+                        assert (
+                            snapshot_record(
+                                current_execution,
+                            )
+                            == original_execution
+                        )
+
+                        assert (
+                            snapshot_record(
+                                current_intent,
+                            )
+                            == original_intent
+                        )
+
+            attempt_completion(
+                finished_at=(
+                    verified_evidence.scraped_at + timedelta(seconds=15, microseconds=1)
+                ),
+                outcome="expired",
+            )
+
+            attempt_completion(
+                finished_at=(verification_completed_at - timedelta(microseconds=1)),
+                outcome="clock_regression",
+            )
+
+            attempt_completion(
+                finished_at=successful_finalization_at,
+                outcome="rollback",
+            )
+
+            attempt_completion(
+                finished_at=successful_finalization_at,
+                outcome=(
+                    "commit_ack_lost"
+                    if scenario == "reset_result_commit_ack_lost"
+                    else "success"
+                ),
+            )
+
+            recovery_dispatcher.reset_mock()
+            recovery_clock.reset_mock()
+
+            with pytest.raises(
+                ExecutionSafetyError,
+                match="execution_not_pending_recovery",
+            ):
+                recovery_service.complete_recovery(
+                    execution_id=execution_identity,
+                )
+
+            recovery_clock.assert_not_called()
+
+            assert recovery_dispatcher.mock_calls == []
+
+            assert_persisted_finalization(
+                successful_finalization_at,
+            )
+
+            assert dispatcher.execute.call_count == 3
+
+            dispatcher.verify_recovery.assert_not_called()
+
+            assert engine.pool.checkedout() == 0
+
             return context
 
         def assert_recovery_not_eligible(
