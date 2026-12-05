@@ -73,6 +73,7 @@ from app.remediation.execution_repository import (
     ExecutionConflictError,
     ExecutionRepository,
 )
+from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import (
@@ -7026,7 +7027,174 @@ def test_execution_service_persists_reset_intent(
 
             assert reconstructed_context == context
 
+            recovery_dispatcher = Mock(
+                spec=ActionDispatcher,
+            )
+
+            recovery_clock = Mock()
+
+            recovery_factory = create_session_factory(
+                engine,
+            )
+
+            def read_recovery_clock():
+                assert engine.pool.checkedout() == 0
+
+                return recovery_clock.return_value
+
+            recovery_clock.side_effect = read_recovery_clock
+
+            recovery_service = ExecutionService(
+                session_factory=recovery_factory,
+                dispatcher=recovery_dispatcher,
+                clock=recovery_clock,
+            )
+
+            boundary = context.earliest_verification_at
+
+            first_query_at = boundary.replace(
+                microsecond=(boundary.microsecond // 1000 * 1000),
+            )
+
+            if first_query_at < boundary:
+                first_query_at += timedelta(
+                    milliseconds=1,
+                )
+
+            def assert_pending_context_unchanged():
+                with session_scope(
+                    recovery_factory,
+                ) as observer:
+                    current_execution = observer.get(
+                        RemediationExecution,
+                        execution_identity,
+                        with_for_update={"nowait": True},
+                    )
+
+                    current_intent = observer.get(
+                        RemediationResetIntent,
+                        execution_identity,
+                    )
+
+                    assert current_execution is not None
+                    assert current_intent is not None
+
+                    assert current_execution.status == ("pending_recovery")
+
+                    assert current_execution.finished_at is None
+                    assert current_execution.error_code is None
+
+                    assert current_execution.verification_result is None
+
+                    assert current_execution.action_results == [
+                        *diagnostics,
+                        reset_result,
+                    ]
+
+                    assert (
+                        reconstruct_recovery_context(
+                            execution=current_execution,
+                            intent=current_intent,
+                        )
+                        == context
+                    )
+
+                    assert not observer.dirty
+
+                assert engine.pool.checkedout() == 0
+
+            for premature_time in (
+                context.recovery_started_at,
+                first_query_at - timedelta(microseconds=1),
+            ):
+                recovery_clock.reset_mock()
+                recovery_clock.return_value = premature_time
+
+                with pytest.raises(
+                    ExecutionSafetyError,
+                    match="recovery_window_incomplete",
+                ) as captured:
+                    recovery_service.prepare_recovery(
+                        execution_id=execution_identity,
+                    )
+
+                assert captured.value.code == ("recovery_window_incomplete")
+
+                recovery_clock.assert_called_once_with()
+
+                assert_pending_context_unchanged()
+
+            for eligible_time in (
+                first_query_at,
+                first_query_at + timedelta(days=1),
+            ):
+                recovery_clock.reset_mock()
+                recovery_clock.return_value = eligible_time
+
+                prepared_context = recovery_service.prepare_recovery(
+                    execution_id=execution_identity,
+                )
+
+                assert prepared_context == context
+
+                recovery_clock.assert_called_once_with()
+
+                assert_pending_context_unchanged()
+
+            recovery_clock.reset_mock()
+
+            with pytest.raises(
+                LookupError,
+                match="Execution not found",
+            ):
+                recovery_service.prepare_recovery(
+                    execution_id=uuid4(),
+                )
+
+            recovery_clock.assert_not_called()
+
+            assert engine.pool.checkedout() == 0
+
+            assert recovery_dispatcher.mock_calls == []
+
+            assert dispatcher.execute.call_count == 3
+
+            dispatcher.verify_recovery.assert_not_called()
+
             return context
+
+        def assert_recovery_not_eligible(
+            execution_identity,
+        ):
+            recovery_dispatcher = Mock(
+                spec=ActionDispatcher,
+            )
+
+            recovery_clock = Mock()
+
+            recovery_service = ExecutionService(
+                session_factory=create_session_factory(
+                    engine,
+                ),
+                dispatcher=recovery_dispatcher,
+                clock=recovery_clock,
+            )
+
+            with pytest.raises(
+                ExecutionSafetyError,
+                match="execution_not_pending_recovery",
+            ) as captured:
+                recovery_service.prepare_recovery(
+                    execution_id=execution_identity,
+                )
+
+            assert captured.value.code == ("execution_not_pending_recovery")
+
+            recovery_clock.assert_not_called()
+
+            assert recovery_dispatcher.mock_calls == []
+
+            assert engine.pool.checkedout() == 0
 
         if scenario in interruption_scenarios:
             exception_type = (
@@ -7171,6 +7339,13 @@ def test_execution_service_persists_reset_intent(
                 assert_durable_recovery_context(
                     original_execution_id,
                 )
+
+            else:
+                assert_recovery_not_eligible(
+                    original_execution_id,
+                )
+
+                assert assert_interrupted_database_state() == original_execution_id
 
             return
 
@@ -7333,6 +7508,11 @@ def test_execution_service_persists_reset_intent(
 
         if scenario == "reset_acknowledged":
             assert_durable_recovery_context(
+                execution_id,
+            )
+
+        else:
+            assert_recovery_not_eligible(
                 execution_id,
             )
 

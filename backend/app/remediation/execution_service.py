@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -11,6 +11,8 @@ from app.models import (
     Investigation,
     RemediationApproval,
     RemediationAttempt,
+    RemediationExecution,
+    RemediationResetIntent,
 )
 from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_repository import ExecutionRepository
@@ -21,6 +23,10 @@ from app.remediation.execution_safety import (
 )
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.fault_client import FaultStateError
+from app.remediation.recovery_context import (
+    RecoveryContext,
+    reconstruct_recovery_context,
+)
 from app.remediation.reset_evidence import (
     ResetEvidence,
     validate_reset_evidence_freshness,
@@ -39,6 +45,61 @@ class ExecutionService:
         self._session_factory = session_factory
         self._dispatcher = dispatcher
         self._clock = clock
+
+    def prepare_recovery(
+        self,
+        *,
+        execution_id: UUID,
+    ) -> RecoveryContext:
+        with session_scope(self._session_factory) as session:
+            execution = session.get(
+                RemediationExecution,
+                execution_id,
+                populate_existing=True,
+            )
+
+            if execution is None:
+                raise LookupError("Execution not found")
+
+            if execution.status != "pending_recovery":
+                raise ExecutionSafetyError(
+                    "execution_not_pending_recovery",
+                )
+
+            intent = session.get(
+                RemediationResetIntent,
+                execution_id,
+                populate_existing=True,
+            )
+
+            context = reconstruct_recovery_context(
+                execution=execution,
+                intent=intent,
+            )
+
+        evaluation_time = self._clock()
+
+        if (
+            not isinstance(evaluation_time, datetime)
+            or evaluation_time.utcoffset() is None
+            or evaluation_time < context.recovery_started_at
+        ):
+            raise ExecutionSafetyError(
+                "invalid_recovery_timestamp",
+            )
+
+        query_time = evaluation_time.astimezone(UTC)
+
+        query_time = query_time.replace(
+            microsecond=(query_time.microsecond // 1000 * 1000),
+        )
+
+        if query_time < context.earliest_verification_at:
+            raise ExecutionSafetyError(
+                "recovery_window_incomplete",
+            )
+
+        return context
 
     def run(
         self,

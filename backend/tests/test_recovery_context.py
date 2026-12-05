@@ -1,15 +1,21 @@
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.models import (
     RemediationExecution,
     RemediationResetIntent,
 )
+from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_safety import ExecutionSafetyError
+from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import FaultState
 from app.remediation.recovery_context import (
     RecoveryContext,
@@ -654,3 +660,547 @@ def test_rejects_invalid_action_history(
         details["after"]["changed_at"] = NOW.replace(tzinfo=None).isoformat()
 
     assert_invalid_context(execution, intent)
+
+
+@pytest.fixture
+def recovery_service_harness(
+    execution,
+    intent,
+):
+    session = Mock(spec=Session)
+
+    def get_record(model, identity, **kwargs):
+        records = {
+            RemediationExecution: execution,
+            RemediationResetIntent: intent,
+        }
+
+        assert identity == execution.id
+
+        return records.get(model)
+
+    session.get.side_effect = get_record
+
+    factory = Mock(return_value=session)
+
+    dispatcher = Mock(spec=ActionDispatcher)
+
+    clock = Mock(
+        return_value=RECEIVED_AT + timedelta(seconds=75),
+    )
+
+    def read_clock():
+        session.close.assert_called_once_with()
+
+        return clock.return_value
+
+    clock.side_effect = read_clock
+
+    service = ExecutionService(
+        session_factory=factory,
+        dispatcher=dispatcher,
+        clock=clock,
+    )
+
+    return SimpleNamespace(
+        service=service,
+        execution=execution,
+        intent=intent,
+        session=session,
+        factory=factory,
+        dispatcher=dispatcher,
+        clock=clock,
+    )
+
+
+def prepare_recovery(harness):
+    return harness.service.prepare_recovery(
+        execution_id=harness.execution.id,
+    )
+
+
+def assert_read_only_recovery(harness):
+    harness.factory.assert_called_once_with()
+
+    harness.session.close.assert_called_once_with()
+
+    harness.session.commit.assert_not_called()
+    harness.session.flush.assert_not_called()
+    harness.session.add.assert_not_called()
+    harness.session.delete.assert_not_called()
+    harness.session.execute.assert_not_called()
+
+    assert harness.dispatcher.mock_calls == []
+
+
+def assert_recovery_records_loaded(harness):
+    assert harness.session.get.call_args_list == [
+        call(
+            RemediationExecution,
+            harness.execution.id,
+            populate_existing=True,
+        ),
+        call(
+            RemediationResetIntent,
+            harness.execution.id,
+            populate_existing=True,
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "offset",
+    [
+        timedelta(0),
+        timedelta(microseconds=1),
+        timedelta(seconds=1),
+        timedelta(days=1),
+    ],
+)
+def test_recovery_eligibility_returns_context(
+    recovery_service_harness,
+    offset,
+):
+    harness = recovery_service_harness
+
+    harness.clock.return_value = RECEIVED_AT + timedelta(seconds=75) + offset
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    expected_context = reconstruct(
+        harness.execution,
+        harness.intent,
+    )
+
+    context = prepare_recovery(harness)
+
+    assert context == expected_context
+
+    assert isinstance(context, RecoveryContext)
+
+    assert (
+        snapshot_record(
+            harness.execution,
+        )
+        == original_execution
+    )
+
+    assert (
+        snapshot_record(
+            harness.intent,
+        )
+        == original_intent
+    )
+
+    assert_recovery_records_loaded(harness)
+    assert_read_only_recovery(harness)
+
+    harness.clock.assert_called_once_with()
+    harness.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "elapsed",
+    [
+        timedelta(0),
+        timedelta(seconds=74),
+        timedelta(
+            seconds=74,
+            microseconds=999999,
+        ),
+    ],
+)
+def test_recovery_eligibility_rejects_premature_verification(
+    recovery_service_harness,
+    elapsed,
+):
+    harness = recovery_service_harness
+
+    harness.clock.return_value = RECEIVED_AT + elapsed
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="recovery_window_incomplete",
+    ) as captured:
+        prepare_recovery(harness)
+
+    assert captured.value.code == ("recovery_window_incomplete")
+
+    assert harness.execution.status == "pending_recovery"
+
+    assert (
+        snapshot_record(
+            harness.execution,
+        )
+        == original_execution
+    )
+
+    assert (
+        snapshot_record(
+            harness.intent,
+        )
+        == original_intent
+    )
+
+    assert_recovery_records_loaded(harness)
+    assert_read_only_recovery(harness)
+
+    harness.clock.assert_called_once_with()
+    harness.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "expected_error"),
+    [
+        (
+            timedelta(seconds=-1),
+            "invalid_recovery_timestamp",
+        ),
+        (
+            timedelta(seconds=74),
+            "recovery_window_incomplete",
+        ),
+        (
+            timedelta(seconds=75),
+            None,
+        ),
+    ],
+)
+def test_recovery_eligibility_respects_later_remote_acknowledgement(
+    recovery_service_harness,
+    acknowledged_fault,
+    elapsed,
+    expected_error,
+):
+    harness = recovery_service_harness
+
+    remote_acknowledged_at = NOW + timedelta(seconds=10)
+
+    updated_fault = acknowledged_fault.model_copy(
+        update={
+            "changed_at": remote_acknowledged_at,
+        },
+    )
+
+    harness.execution.action_results[-1]["details"]["after"] = updated_fault.model_dump(
+        mode="json"
+    )
+
+    harness.clock.return_value = remote_acknowledged_at + elapsed
+
+    if expected_error is None:
+        context = prepare_recovery(harness)
+
+        assert context.recovery_started_at == (remote_acknowledged_at)
+
+        assert context.earliest_verification_at == (
+            remote_acknowledged_at + timedelta(seconds=75)
+        )
+
+    else:
+        with pytest.raises(
+            ExecutionSafetyError,
+            match=expected_error,
+        ) as captured:
+            prepare_recovery(harness)
+
+        assert captured.value.code == expected_error
+
+    assert_recovery_records_loaded(harness)
+    assert_read_only_recovery(harness)
+
+    harness.clock.assert_called_once_with()
+    harness.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("microseconds", "eligible"),
+    [
+        (500, False),
+        (1000, True),
+    ],
+)
+def test_recovery_eligibility_respects_query_timestamp_precision(
+    recovery_service_harness,
+    microseconds,
+    eligible,
+):
+    harness = recovery_service_harness
+
+    fractional_receipt = RECEIVED_AT + timedelta(microseconds=500)
+
+    harness.execution.acknowledgement_received_at = fractional_receipt
+
+    harness.clock.return_value = (
+        RECEIVED_AT + timedelta(seconds=75) + timedelta(microseconds=microseconds)
+    )
+
+    if eligible:
+        context = prepare_recovery(harness)
+
+        assert context.acknowledgement_received_at == (fractional_receipt)
+
+    else:
+        with pytest.raises(
+            ExecutionSafetyError,
+            match="recovery_window_incomplete",
+        ):
+            prepare_recovery(harness)
+
+    assert_recovery_records_loaded(harness)
+    assert_read_only_recovery(harness)
+
+    harness.clock.assert_called_once_with()
+    harness.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "current_time",
+    [
+        None,
+        "2026-12-05T07:31:18Z",
+        NOW.replace(tzinfo=None),
+        RECEIVED_AT - timedelta(microseconds=1),
+    ],
+)
+def test_recovery_eligibility_rejects_invalid_clock(
+    recovery_service_harness,
+    current_time,
+):
+    harness = recovery_service_harness
+
+    harness.clock.return_value = current_time
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="invalid_recovery_timestamp",
+    ) as captured:
+        prepare_recovery(harness)
+
+    assert captured.value.code == ("invalid_recovery_timestamp")
+
+    assert_recovery_records_loaded(harness)
+    assert_read_only_recovery(harness)
+
+    harness.clock.assert_called_once_with()
+    harness.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "pending",
+        "running",
+        "succeeded",
+        "failed",
+        "blocked",
+        "indeterminate",
+    ],
+)
+def test_recovery_eligibility_rejects_nonpending_execution(
+    recovery_service_harness,
+    status,
+):
+    harness = recovery_service_harness
+
+    harness.execution.status = status
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="execution_not_pending_recovery",
+    ) as captured:
+        prepare_recovery(harness)
+
+    assert captured.value.code == ("execution_not_pending_recovery")
+
+    harness.session.get.assert_called_once_with(
+        RemediationExecution,
+        harness.execution.id,
+        populate_existing=True,
+    )
+
+    harness.clock.assert_not_called()
+
+    assert_read_only_recovery(harness)
+
+    harness.session.rollback.assert_called_once_with()
+
+
+def test_recovery_eligibility_rejects_missing_execution(
+    recovery_service_harness,
+):
+    harness = recovery_service_harness
+
+    harness.session.get.side_effect = None
+    harness.session.get.return_value = None
+
+    with pytest.raises(
+        LookupError,
+        match="Execution not found",
+    ):
+        prepare_recovery(harness)
+
+    harness.session.get.assert_called_once_with(
+        RemediationExecution,
+        harness.execution.id,
+        populate_existing=True,
+    )
+
+    harness.clock.assert_not_called()
+
+    assert_read_only_recovery(harness)
+
+    harness.session.rollback.assert_called_once_with()
+
+
+def test_recovery_eligibility_rejects_missing_intent(
+    recovery_service_harness,
+):
+    harness = recovery_service_harness
+
+    harness.session.get.side_effect = [
+        harness.execution,
+        None,
+    ]
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="invalid_recovery_context",
+    ):
+        prepare_recovery(harness)
+
+    harness.clock.assert_not_called()
+
+    assert_recovery_records_loaded(harness)
+    assert_read_only_recovery(harness)
+
+    harness.session.rollback.assert_called_once_with()
+
+
+def test_recovery_eligibility_rejects_invalid_persisted_context(
+    recovery_service_harness,
+):
+    harness = recovery_service_harness
+
+    harness.intent.evidence_snapshot["minimum_sample_count"] = 0
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="invalid_recovery_context",
+    ):
+        prepare_recovery(harness)
+
+    assert (
+        snapshot_record(
+            harness.execution,
+        )
+        == original_execution
+    )
+
+    assert (
+        snapshot_record(
+            harness.intent,
+        )
+        == original_intent
+    )
+
+    harness.clock.assert_not_called()
+
+    assert_recovery_records_loaded(harness)
+    assert_read_only_recovery(harness)
+
+    harness.session.rollback.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "failing_read",
+    [
+        "execution",
+        "intent",
+    ],
+)
+def test_recovery_eligibility_propagates_database_failure(
+    recovery_service_harness,
+    failing_read,
+):
+    harness = recovery_service_harness
+
+    error = SQLAlchemyError("Synthetic recovery context read failure")
+
+    if failing_read == "execution":
+        harness.session.get.side_effect = error
+
+    else:
+        harness.session.get.side_effect = [
+            harness.execution,
+            error,
+        ]
+
+    with pytest.raises(
+        SQLAlchemyError,
+        match="Synthetic recovery context read failure",
+    ):
+        prepare_recovery(harness)
+
+    if failing_read == "execution":
+        harness.session.get.assert_called_once_with(
+            RemediationExecution,
+            harness.execution.id,
+            populate_existing=True,
+        )
+
+    else:
+        assert_recovery_records_loaded(harness)
+
+    harness.clock.assert_not_called()
+
+    assert_read_only_recovery(harness)
+
+    harness.session.rollback.assert_called_once_with()
+
+
+def test_recovery_eligibility_propagates_clock_failure(
+    recovery_service_harness,
+):
+    harness = recovery_service_harness
+
+    def fail_clock():
+        harness.session.close.assert_called_once_with()
+
+        raise RuntimeError("Synthetic recovery clock failure")
+
+    harness.clock.side_effect = fail_clock
+
+    with pytest.raises(
+        RuntimeError,
+        match="Synthetic recovery clock failure",
+    ):
+        prepare_recovery(harness)
+
+    assert_recovery_records_loaded(harness)
+    assert_read_only_recovery(harness)
+
+    harness.clock.assert_called_once_with()
+    harness.session.rollback.assert_not_called()
