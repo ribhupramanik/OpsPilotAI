@@ -6072,6 +6072,184 @@ def test_concurrent_reset_intent_reservation(
 
             session.commit()
 
+        received_at = datetime.now(UTC)
+
+        acknowledged_fault = FaultState(
+            instance_id=fault.instance_id,
+            generation=fault.generation + 1,
+            mode="normal",
+            changed_at=received_at,
+        )
+
+        reset_result = {
+            "action": "reset_demo_fault",
+            "status": "succeeded",
+            "details": {
+                "service_name": "demo-api",
+                "before": fault.model_dump(mode="json"),
+                "after": acknowledged_fault.model_dump(
+                    mode="json",
+                ),
+            },
+        }
+
+        completed_results = [
+            *diagnostic_results,
+            reset_result,
+        ]
+
+        def assert_running_execution(
+            session,
+            execution_id,
+        ):
+            execution = session.get(
+                RemediationExecution,
+                execution_id,
+                populate_existing=True,
+            )
+
+            assert execution is not None
+            assert execution.status == "running"
+            assert execution.action_results == diagnostic_results
+            assert execution.acknowledgement_received_at is None
+            assert execution.verification_result is None
+            assert execution.finished_at is None
+            assert execution.error_code is None
+
+        def assert_pending_recovery(session):
+            execution = session.get(
+                RemediationExecution,
+                winning_execution_id,
+                populate_existing=True,
+            )
+
+            assert execution is not None
+            assert execution.status == "pending_recovery"
+            assert execution.action_results == completed_results
+
+            assert execution.acknowledgement_received_at == received_at
+
+            assert execution.verification_result is None
+            assert execution.finished_at is None
+            assert execution.error_code is None
+
+        with session_scope(factory) as session:
+            with pytest.raises(
+                ExecutionConflictError,
+                match="Reset intention not found",
+            ):
+                ExecutionRepository(
+                    session,
+                ).record_reset_acknowledgement(
+                    losing_execution_id,
+                    action_index=2,
+                    result=reset_result,
+                    acknowledgement_received_at=received_at,
+                )
+
+            assert_running_execution(
+                session,
+                losing_execution_id,
+            )
+
+            assert session.scalar(text("SELECT 1")) == 1
+
+            session.rollback()
+
+        with session_scope(factory) as session:
+            ExecutionRepository(
+                session,
+            ).record_reset_acknowledgement(
+                winning_execution_id,
+                action_index=2,
+                result=reset_result,
+                acknowledgement_received_at=received_at,
+            )
+
+            assert_pending_recovery(session)
+
+            with session_scope(factory) as observer:
+                assert_running_execution(
+                    observer,
+                    winning_execution_id,
+                )
+
+            session.rollback()
+
+        with session_scope(factory) as observer:
+            assert_running_execution(
+                observer,
+                winning_execution_id,
+            )
+
+            intent = observer.get(
+                RemediationResetIntent,
+                winning_execution_id,
+            )
+
+            assert intent is not None
+
+            assert intent.fault_generation == fault.generation
+
+        with session_scope(factory) as session:
+            ExecutionRepository(
+                session,
+            ).record_reset_acknowledgement(
+                winning_execution_id,
+                action_index=2,
+                result=reset_result,
+                acknowledgement_received_at=received_at,
+            )
+
+            session.commit()
+
+        with session_scope(factory) as observer:
+            assert_pending_recovery(observer)
+
+            assert_running_execution(
+                observer,
+                losing_execution_id,
+            )
+
+            intent = observer.get(
+                RemediationResetIntent,
+                winning_execution_id,
+            )
+
+            assert intent is not None
+
+            assert intent.fault_generation == fault.generation
+
+            assert intent.action_index == 2
+
+        with session_scope(factory) as session:
+            with pytest.raises(
+                ExecutionConflictError,
+                match="Execution is not running",
+            ):
+                ExecutionRepository(
+                    session,
+                ).record_reset_acknowledgement(
+                    winning_execution_id,
+                    action_index=2,
+                    result=reset_result,
+                    acknowledgement_received_at=(received_at + timedelta(seconds=1)),
+                )
+
+            assert_pending_recovery(session)
+
+            assert session.scalar(text("SELECT 1")) == 1
+
+            session.rollback()
+
+        with session_scope(factory) as observer:
+            assert_pending_recovery(observer)
+
+            assert_running_execution(
+                observer,
+                losing_execution_id,
+            )
+
     finally:
         engine.dispose()
 
