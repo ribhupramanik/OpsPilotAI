@@ -59,7 +59,12 @@ from app.core.operator_config import (
 from app.incidents.detector import IncidentDetector
 from app.incidents.repository import IncidentRepository
 from app.main import create_app
-from app.models import Incident, RemediationExecution, RemediationResetIntent
+from app.models import (
+    Incident,
+    RemediationExecution,
+    RemediationRecoveryAttempt,
+    RemediationResetIntent,
+)
 from app.models.investigation import Investigation
 from app.models.remediation import RemediationAttempt
 from app.models.remediation_approval import RemediationApproval
@@ -1310,7 +1315,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0008_execution_recovery"
+                == "0009_recovery_attempts"
             )
 
         factory = create_session_factory(app_engine)
@@ -1558,7 +1563,7 @@ def test_incident_migration_lifecycle(
                 connection.execute(
                     text("SELECT version_num FROM opspilot_migrations.alembic_version")
                 ).scalar_one()
-                == "0008_execution_recovery"
+                == "0009_recovery_attempts"
             )
 
     finally:
@@ -1661,7 +1666,7 @@ try:
                 "SELECT version_num "
                 "FROM opspilot_migrations.alembic_version"
             )
-        ).scalar_one() == "0008_execution_recovery"
+        ).scalar_one() == "0009_recovery_attempts"
 finally:
     engine.dispose()
 
@@ -7105,6 +7110,15 @@ def test_execution_service_persists_reset_intent(
 
                 assert engine.pool.checkedout() == 0
 
+            if scenario == "reset_acknowledged":
+                _verify_recovery_attempt_constraints(
+                    engine=engine,
+                    execution_identity=execution_identity,
+                    started_at=first_query_at,
+                )
+
+                assert_pending_context_unchanged()
+
             for premature_time in (
                 context.recovery_started_at,
                 first_query_at - timedelta(microseconds=1),
@@ -8309,3 +8323,683 @@ def test_execution_service_persists_reset_intent(
 
         finally:
             engine.dispose()
+
+
+def test_recovery_attempt_migration_lifecycle(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+    )
+
+    migration_settings = MigrationDatabaseSettings(
+        _env_file=None,
+    )
+
+    migration_engine = create_engine(
+        build_migration_database_url(
+            migration_settings,
+        ),
+        poolclass=pool.NullPool,
+        connect_args={"connect_timeout": 5},
+        hide_parameters=True,
+    )
+
+    app_engine = create_database_engine(settings)
+
+    table_name = "remediation_recovery_attempts"
+
+    schema = "opspilot"
+
+    def assert_revision(expected_revision):
+        with migration_engine.connect() as connection:
+            revision = connection.execute(
+                text("SELECT version_num FROM opspilot_migrations.alembic_version"),
+            ).scalar_one()
+
+            assert revision == expected_revision
+
+    def assert_recovery_attempt_schema():
+        inspector = inspect(migration_engine)
+
+        assert inspector.has_table(
+            table_name,
+            schema=schema,
+        ), "Recovery attempt migration has not created the table"
+
+        columns = {
+            column["name"]: column
+            for column in inspector.get_columns(
+                table_name,
+                schema=schema,
+            )
+        }
+
+        assert set(columns) == {
+            "execution_id",
+            "attempt_number",
+            "claim_token",
+            "status",
+            "started_at",
+            "lease_expires_at",
+            "finished_at",
+            "error_code",
+        }
+
+        nullable_columns = {
+            name for name, column in columns.items() if column["nullable"]
+        }
+
+        assert nullable_columns == {
+            "finished_at",
+            "error_code",
+        }
+
+        assert str(columns["execution_id"]["type"]) == "UUID"
+        assert str(columns["claim_token"]["type"]) == "UUID"
+
+        assert str(columns["attempt_number"]["type"]) == "INTEGER"
+
+        assert columns["status"]["type"].length == 30
+
+        assert columns["error_code"]["type"].length == 50
+
+        for column_name in (
+            "started_at",
+            "lease_expires_at",
+            "finished_at",
+        ):
+            assert columns[column_name]["type"].timezone is True
+
+        primary_key = inspector.get_pk_constraint(
+            table_name,
+            schema=schema,
+        )
+
+        assert primary_key["constrained_columns"] == [
+            "execution_id",
+            "attempt_number",
+        ]
+
+        foreign_keys = inspector.get_foreign_keys(
+            table_name,
+            schema=schema,
+        )
+
+        assert len(foreign_keys) == 1
+
+        foreign_key = foreign_keys[0]
+
+        assert foreign_key["constrained_columns"] == [
+            "execution_id",
+        ]
+
+        assert foreign_key["referred_schema"] == schema
+
+        assert foreign_key["referred_table"] == ("remediation_reset_intents")
+
+        assert foreign_key["referred_columns"] == [
+            "execution_id",
+        ]
+
+        assert foreign_key["options"]["ondelete"] == "RESTRICT"
+
+        unique_constraints = {
+            tuple(constraint["column_names"])
+            for constraint in inspector.get_unique_constraints(
+                table_name,
+                schema=schema,
+            )
+        }
+
+        assert ("claim_token",) in unique_constraints
+
+        indexes = {
+            index["name"]: index
+            for index in inspector.get_indexes(
+                table_name,
+                schema=schema,
+            )
+        }
+
+        running_index = indexes["uq_recovery_attempts_running_execution"]
+
+        assert running_index["unique"] is True
+
+        assert running_index["column_names"] == [
+            "execution_id",
+        ]
+
+        predicate = running_index["dialect_options"]["postgresql_where"]
+
+        assert "status" in predicate
+        assert "'running'" in predicate
+
+        check_constraints = {
+            constraint["name"]
+            for constraint in inspector.get_check_constraints(
+                table_name,
+                schema=schema,
+            )
+        }
+
+        assert check_constraints == {
+            "ck_remediation_recovery_attempts_valid_attempt_number",
+            "ck_remediation_recovery_attempts_valid_status",
+            "ck_remediation_recovery_attempts_valid_timestamps",
+            "ck_remediation_recovery_attempts_valid_error_code",
+        }
+
+        with app_engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM opspilot.remediation_recovery_attempts"),
+                ).scalar_one()
+                == 0
+            )
+
+    try:
+        command.upgrade(config, "head")
+
+        assert_recovery_attempt_schema()
+
+        assert_revision("0009_recovery_attempts")
+
+        command.upgrade(config, "head")
+
+        assert_recovery_attempt_schema()
+
+        assert_revision("0009_recovery_attempts")
+
+        command.downgrade(
+            config,
+            "0008_execution_recovery",
+        )
+
+        assert_revision("0008_execution_recovery")
+
+        inspector = inspect(migration_engine)
+
+        assert not inspector.has_table(
+            table_name,
+            schema=schema,
+        )
+
+        assert inspector.has_table(
+            "remediation_executions",
+            schema=schema,
+        )
+
+        assert inspector.has_table(
+            "remediation_reset_intents",
+            schema=schema,
+        )
+
+        command.upgrade(config, "head")
+
+        assert_revision("0009_recovery_attempts")
+
+        assert_recovery_attempt_schema()
+
+    finally:
+        app_engine.dispose()
+        migration_engine.dispose()
+
+
+def _verify_recovery_attempt_constraints(
+    *,
+    engine,
+    execution_identity,
+    started_at,
+):
+    table = RemediationRecoveryAttempt.__table__
+
+    finished_at = started_at + timedelta(seconds=5)
+
+    lease_expires_at = started_at + timedelta(seconds=30)
+
+    first_claim_token = uuid4()
+
+    initial_values = {
+        "execution_id": execution_identity,
+        "attempt_number": 1,
+        "claim_token": first_claim_token,
+        "status": "running",
+        "started_at": started_at,
+        "lease_expires_at": lease_expires_at,
+        "finished_at": None,
+        "error_code": None,
+    }
+
+    def insert_attempt(connection, **overrides):
+        values = {
+            **initial_values,
+            **overrides,
+        }
+
+        connection.execute(
+            table.insert().values(**values),
+        )
+
+    def load_attempts(connection):
+        return (
+            connection.execute(
+                select(table)
+                .where(
+                    table.c.execution_id == execution_identity,
+                )
+                .order_by(table.c.attempt_number),
+            )
+            .mappings()
+            .all()
+        )
+
+    def assert_mutation_rejected(
+        connection,
+        statement,
+    ):
+        before = load_attempts(connection)
+
+        with pytest.raises(DBAPIError) as captured:
+            with connection.begin_nested():
+                connection.execute(statement)
+
+        assert captured.value.orig.sqlstate == "55000"
+
+        assert load_attempts(connection) == before
+
+    with engine.connect() as connection:
+        assert load_attempts(connection) == []
+
+        def assert_rejected(
+            sqlstate,
+            *,
+            constraint_name=None,
+            **overrides,
+        ):
+            before = load_attempts(connection)
+
+            with pytest.raises(DBAPIError) as captured:
+                with connection.begin_nested():
+                    insert_attempt(
+                        connection,
+                        **overrides,
+                    )
+
+            assert captured.value.orig.sqlstate == sqlstate
+
+            if constraint_name is not None:
+                assert captured.value.orig.diag.constraint_name == constraint_name
+
+            assert load_attempts(connection) == before
+
+        invalid_cases = [
+            (
+                "valid_attempt_number",
+                {"attempt_number": 0},
+            ),
+            (
+                "valid_attempt_number",
+                {"attempt_number": 6},
+            ),
+            (
+                "valid_status",
+                {
+                    "status": "unknown",
+                    "finished_at": finished_at,
+                    "error_code": "unexpected_error",
+                },
+            ),
+            (
+                "valid_timestamps",
+                {"lease_expires_at": started_at},
+            ),
+            (
+                "valid_timestamps",
+                {
+                    "lease_expires_at": (started_at - timedelta(microseconds=1)),
+                },
+            ),
+            (
+                "valid_timestamps",
+                {"finished_at": finished_at},
+            ),
+            (
+                "valid_timestamps",
+                {
+                    "status": "retry",
+                    "error_code": ("recovery_health_check_failed"),
+                },
+            ),
+            (
+                "valid_timestamps",
+                {
+                    "status": "retry",
+                    "finished_at": (started_at - timedelta(microseconds=1)),
+                    "error_code": ("recovery_health_check_failed"),
+                },
+            ),
+            (
+                "valid_error_code",
+                {"error_code": "unexpected_error"},
+            ),
+            (
+                "valid_error_code",
+                {
+                    "status": "retry",
+                    "finished_at": finished_at,
+                },
+            ),
+            (
+                "valid_error_code",
+                {
+                    "status": "retry",
+                    "finished_at": finished_at,
+                    "error_code": "",
+                },
+            ),
+            (
+                "valid_error_code",
+                {
+                    "status": "retry",
+                    "finished_at": finished_at,
+                    "error_code": "INVALID_ERROR",
+                },
+            ),
+            (
+                "valid_error_code",
+                {
+                    "status": "retry",
+                    "finished_at": finished_at,
+                    "error_code": "invalid error",
+                },
+            ),
+            (
+                "valid_error_code",
+                {
+                    "status": "succeeded",
+                    "finished_at": finished_at,
+                    "error_code": "unexpected_error",
+                },
+            ),
+        ]
+
+        for constraint, overrides in invalid_cases:
+            assert_rejected(
+                "23514",
+                constraint_name=(f"ck_remediation_recovery_attempts_{constraint}"),
+                **overrides,
+            )
+
+        assert_rejected(
+            "23503",
+            execution_id=uuid4(),
+        )
+
+        insert_attempt(connection)
+
+        first_attempt = load_attempts(connection)
+
+        assert len(first_attempt) == 1
+
+        assert dict(first_attempt[0]) == initial_values
+
+        assert_rejected(
+            "23505",
+            constraint_name=("uq_recovery_attempts_running_execution"),
+            attempt_number=2,
+            claim_token=uuid4(),
+        )
+
+        assert_rejected(
+            "23505",
+            constraint_name=("pk_remediation_recovery_attempts"),
+            claim_token=uuid4(),
+            status="retry",
+            finished_at=finished_at,
+            error_code="recovery_health_check_failed",
+        )
+
+        assert_rejected(
+            "23505",
+            constraint_name=("uq_remediation_recovery_attempts_claim_token"),
+            attempt_number=2,
+            status="retry",
+            finished_at=finished_at,
+            error_code="recovery_health_check_failed",
+        )
+
+        result = connection.execute(
+            table.update()
+            .where(
+                table.c.execution_id == execution_identity,
+                table.c.attempt_number == 1,
+                table.c.claim_token == first_claim_token,
+            )
+            .values(
+                status="retry",
+                finished_at=finished_at,
+                error_code="recovery_health_check_failed",
+            ),
+        )
+
+        assert result.rowcount == 1
+
+        second_started_at = finished_at + timedelta(seconds=30)
+
+        second_claim_token = uuid4()
+
+        insert_attempt(
+            connection,
+            attempt_number=2,
+            claim_token=second_claim_token,
+            started_at=second_started_at,
+            lease_expires_at=(second_started_at + timedelta(seconds=30)),
+        )
+
+        attempts = load_attempts(connection)
+
+        assert len(attempts) == 2
+
+        assert attempts[0]["attempt_number"] == 1
+
+        assert attempts[0]["status"] == "retry"
+
+        assert attempts[0]["finished_at"] == finished_at
+
+        assert attempts[0]["error_code"] == ("recovery_health_check_failed")
+
+        assert attempts[1]["attempt_number"] == 2
+
+        assert attempts[1]["status"] == "running"
+
+        assert attempts[1]["claim_token"] == (second_claim_token)
+
+        assert attempts[1]["finished_at"] is None
+
+        assert attempts[1]["error_code"] is None
+
+        completed_attempt = table.update().where(
+            table.c.execution_id == execution_identity,
+            table.c.attempt_number == 1,
+        )
+
+        running_attempt = table.update().where(
+            table.c.execution_id == execution_identity,
+            table.c.attempt_number == 2,
+        )
+
+        completed_mutations = (
+            completed_attempt.values(
+                error_code="recovery_latency_elevated",
+            ),
+            completed_attempt.values(
+                finished_at=finished_at + timedelta(seconds=1),
+            ),
+            completed_attempt.values(
+                status="indeterminate",
+                error_code="recovery_fault_state_changed",
+            ),
+            completed_attempt.values(
+                status="succeeded",
+                error_code=None,
+            ),
+            completed_attempt.values(
+                status="running",
+                finished_at=None,
+                error_code=None,
+            ),
+            completed_attempt.values(
+                status="retry",
+            ),
+        )
+
+        for statement in completed_mutations:
+            assert_mutation_rejected(
+                connection,
+                statement,
+            )
+
+        running_identity_changes = (
+            {"execution_id": uuid4()},
+            {"attempt_number": 3},
+            {"claim_token": uuid4()},
+            {
+                "started_at": (second_started_at + timedelta(microseconds=1)),
+            },
+            {
+                "lease_expires_at": (second_started_at + timedelta(seconds=31)),
+            },
+        )
+
+        for changes in running_identity_changes:
+            assert_mutation_rejected(
+                connection,
+                running_attempt.values(
+                    status="retry",
+                    finished_at=(second_started_at + timedelta(seconds=5)),
+                    error_code="recovery_health_check_failed",
+                    **changes,
+                ),
+            )
+
+        assert_mutation_rejected(
+            connection,
+            running_attempt.values(
+                status="running",
+            ),
+        )
+
+        for attempt_number in (1, 2):
+            assert_mutation_rejected(
+                connection,
+                table.delete().where(
+                    table.c.execution_id == execution_identity,
+                    table.c.attempt_number == attempt_number,
+                ),
+            )
+
+        assert load_attempts(connection) == attempts
+
+        connection.rollback()
+
+    with engine.connect() as connection:
+        assert load_attempts(connection) == []
+
+    migration_settings = MigrationDatabaseSettings(
+        _env_file=None,
+    )
+
+    migration_engine = create_engine(
+        build_migration_database_url(
+            migration_settings,
+        ),
+        poolclass=pool.NullPool,
+        connect_args={
+            "connect_timeout": 5,
+            "options": "-csearch_path=pg_catalog",
+        },
+        hide_parameters=True,
+    )
+
+    try:
+        with migration_engine.connect() as connection:
+            insert_attempt(connection)
+
+            assert_mutation_rejected(
+                connection,
+                text("TRUNCATE TABLE opspilot.remediation_recovery_attempts"),
+            )
+
+            recovery_migration = import_module(
+                "migrations.versions.0009_recovery_attempts",
+            )
+
+            with pytest.raises(DBAPIError) as captured:
+                with connection.begin_nested():
+                    migration_context = MigrationContext.configure(
+                        connection=connection,
+                    )
+
+                    with Operations.context(
+                        migration_context,
+                    ):
+                        recovery_migration.downgrade()
+
+            assert captured.value.orig.sqlstate == "55000"
+
+            assert "Cannot discard persisted recovery attempt records" in str(
+                captured.value.orig
+            )
+
+            assert inspect(connection).has_table(
+                "remediation_recovery_attempts",
+                schema="opspilot",
+            )
+
+            attempts = load_attempts(connection)
+
+            assert len(attempts) == 1
+
+            assert dict(attempts[0]) == initial_values
+
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM opspilot_migrations.alembic_version"),
+                ).scalar_one()
+                == "0009_recovery_attempts"
+            )
+
+            connection.rollback()
+
+    finally:
+        migration_engine.dispose()
+
+    with engine.connect() as connection:
+        assert load_attempts(connection) == []
+
+    assert engine.pool.checkedout() == 0
