@@ -9,6 +9,32 @@ MAX_RECOVERY_DURATION = timedelta(minutes=5)
 MAX_RECOVERY_ATTEMPTS = 5
 RECOVERY_RETRY_DELAY = timedelta(seconds=30)
 
+RETRYABLE_RECOVERY_ERRORS = frozenset(
+    {
+        "recovery_fault_state_unavailable",
+        "recovery_health_check_failed",
+        "recovery_window_incomplete",
+        "recovery_evidence_expired",
+        "recovery_target_unavailable",
+        "insufficient_recovery_traffic",
+        "recovery_error_rate_elevated",
+        "recovery_latency_elevated",
+        "scrape_query_failed",
+        "scrape_evidence_missing",
+        "scrape_not_fresh",
+        "scrape_timestamp_mismatch",
+        "metric_window_incomplete",
+    }
+)
+
+DEFINITIVE_RECOVERY_ERRORS = frozenset(
+    {
+        "recovery_fault_state_changed",
+        "recovery_target_mismatch",
+        "scrape_target_mismatch",
+    }
+)
+
 RecoveryScheduleDecision = Literal[
     "wait_for_window",
     "wait_for_retry",
@@ -28,7 +54,16 @@ def classify_recovery_failure(
     *,
     error_code: str,
 ) -> RecoveryFailureDecision:
-    raise NotImplementedError
+    if type(error_code) is not str:
+        return "manual_review"
+
+    if error_code in RETRYABLE_RECOVERY_ERRORS:
+        return "retry"
+
+    if error_code in DEFINITIVE_RECOVERY_ERRORS:
+        return "indeterminate"
+
+    return "manual_review"
 
 
 def evaluate_recovery_schedule(
