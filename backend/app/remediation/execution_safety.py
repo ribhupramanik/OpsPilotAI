@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from json import dumps
 
 from app.agents.schemas import (
     EvidenceRecord,
@@ -12,6 +13,7 @@ from app.models import (
     RemediationApproval,
     RemediationAttempt,
     RemediationExecution,
+    RemediationResetIntent,
 )
 from app.remediation.fault_client import FaultState
 from app.remediation.integrity import (
@@ -273,9 +275,20 @@ def validate_reset_readiness(
     ):
         raise ExecutionSafetyError("execution_not_ready_for_reset")
 
+    return validate_reset_diagnostics(
+        plan_snapshot=execution.plan_snapshot,
+        results=execution.action_results,
+    )
+
+
+def validate_reset_diagnostics(
+    *,
+    plan_snapshot: dict,
+    results: object,
+) -> int:
     try:
         plan = RemediationPlan.model_validate(
-            execution.plan_snapshot,
+            plan_snapshot,
         )
 
         policy = RemediationPolicyEngine().evaluate(
@@ -286,7 +299,6 @@ def validate_reset_readiness(
         raise ExecutionSafetyError("execution_not_ready_for_reset") from None
 
     actions = plan.actions
-    results = execution.action_results
 
     action_index = len(actions) - 1
 
@@ -331,3 +343,66 @@ def validate_reset_readiness(
         raise ExecutionSafetyError("execution_not_ready_for_reset")
 
     return action_index
+
+
+def validate_reset_acknowledgement_result(
+    *,
+    intent: RemediationResetIntent,
+    result: dict,
+) -> tuple[FaultState, FaultState]:
+    if (
+        not isinstance(result, dict)
+        or result.get("action") != "reset_demo_fault"
+        or result.get("status") != "succeeded"
+        or result.get("error_code") is not None
+    ):
+        raise ValueError("Invalid reset acknowledgement result")
+
+    details = result.get("details")
+
+    if not isinstance(details, dict) or details.get("service_name") != "demo-api":
+        raise ValueError("Invalid reset acknowledgement details")
+
+    try:
+        dumps(result, allow_nan=False)
+
+        before = FaultState.model_validate_json(
+            dumps(
+                details.get("before"),
+                allow_nan=False,
+            ),
+            strict=True,
+        )
+
+        after = FaultState.model_validate_json(
+            dumps(
+                details.get("after"),
+                allow_nan=False,
+            ),
+            strict=True,
+        )
+
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("Invalid reset acknowledgement fault state") from None
+
+    if (
+        details["before"] != before.model_dump(mode="json")
+        or details["after"] != after.model_dump(mode="json")
+        or before.instance_id != intent.fault_instance_id
+        or before.generation != intent.fault_generation
+        or before.mode != intent.fault_mode
+        or before.mode == "normal"
+        or before.changed_at != intent.fault_changed_at
+    ):
+        raise ValueError("Original fault does not match reset intention")
+
+    if (
+        after.instance_id != before.instance_id
+        or after.generation != before.generation + 1
+        or after.mode != "normal"
+        or after.changed_at < before.changed_at
+        or after.changed_at < intent.evidence_evaluated_at
+    ):
+        raise ValueError("Acknowledged fault does not match reset intention")
+
+    return before, after

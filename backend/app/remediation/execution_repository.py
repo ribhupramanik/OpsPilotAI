@@ -1,6 +1,5 @@
 from copy import deepcopy
 from datetime import datetime
-from json import dumps
 from uuid import UUID, uuid4
 
 from sqlalchemy.dialects.postgresql import insert
@@ -11,13 +10,13 @@ from app.models.remediation_execution import RemediationExecution
 from app.models.remediation_reset_intent import RemediationResetIntent
 from app.remediation.execution_safety import (
     ExecutionSafetyError,
+    validate_reset_acknowledgement_result,
     validate_reset_readiness,
 )
 from app.remediation.execution_schemas import (
     ExecutionRequest,
     validate_execution_transition,
 )
-from app.remediation.fault_client import FaultState
 from app.remediation.integrity import FINGERPRINT_VERSION
 from app.remediation.schemas import RemediationPlan
 
@@ -253,60 +252,10 @@ class ExecutionRepository:
         ):
             raise ValueError("Invalid reset acknowledgement timestamp ordering")
 
-        if (
-            not isinstance(result, dict)
-            or result.get("action") != "reset_demo_fault"
-            or result.get("status") != "succeeded"
-            or result.get("error_code") is not None
-        ):
-            raise ValueError("Invalid reset acknowledgement result")
-
-        details = result.get("details")
-
-        if not isinstance(details, dict) or details.get("service_name") != "demo-api":
-            raise ValueError("Invalid reset acknowledgement details")
-
-        try:
-            dumps(result, allow_nan=False)
-
-            before = FaultState.model_validate_json(
-                dumps(
-                    details.get("before"),
-                    allow_nan=False,
-                ),
-                strict=True,
-            )
-
-            after = FaultState.model_validate_json(
-                dumps(
-                    details.get("after"),
-                    allow_nan=False,
-                ),
-                strict=True,
-            )
-
-        except (ValueError, TypeError, RecursionError):
-            raise ValueError("Invalid reset acknowledgement fault state") from None
-
-        if (
-            details["before"] != before.model_dump(mode="json")
-            or details["after"] != after.model_dump(mode="json")
-            or before.instance_id != intent.fault_instance_id
-            or before.generation != intent.fault_generation
-            or before.mode != intent.fault_mode
-            or before.mode == "normal"
-            or before.changed_at != intent.fault_changed_at
-        ):
-            raise ValueError("Original fault does not match reset intention")
-
-        if (
-            after.instance_id != before.instance_id
-            or after.generation != before.generation + 1
-            or after.mode != "normal"
-            or after.changed_at < before.changed_at
-            or after.changed_at < intent.evidence_evaluated_at
-        ):
-            raise ValueError("Acknowledged fault does not match reset intention")
+        validate_reset_acknowledgement_result(
+            intent=intent,
+            result=result,
+        )
 
         validate_execution_transition(
             execution.status,

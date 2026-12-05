@@ -81,6 +81,9 @@ from app.remediation.fault_client import (
 )
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.planner import RemediationPlanner
+from app.remediation.recovery_context import (
+    reconstruct_recovery_context,
+)
 from app.remediation.reset_evidence import ResetEvidence
 from app.remediation.reset_intent_repository import ResetIntentRepository
 from app.remediation.schemas import RemediationProposal
@@ -6944,6 +6947,87 @@ def test_execution_service_persists_reset_intent(
             clock=clock,
         )
 
+        def assert_durable_recovery_context(execution_identity):
+            with session_scope(factory) as observer:
+                persisted_execution = observer.get(
+                    RemediationExecution,
+                    execution_identity,
+                )
+
+                persisted_intent = observer.get(
+                    RemediationResetIntent,
+                    execution_identity,
+                )
+
+                assert persisted_execution is not None
+                assert persisted_intent is not None
+
+                assert persisted_execution.status == ("pending_recovery")
+
+                context = reconstruct_recovery_context(
+                    execution=persisted_execution,
+                    intent=persisted_intent,
+                )
+
+                assert not observer.new
+                assert not observer.dirty
+                assert not observer.deleted
+
+            assert context.execution_id == execution_identity
+
+            assert context.reset_evidence == evidence
+
+            assert context.acknowledged_fault == (
+                FaultState.model_validate(
+                    reset_result["details"]["after"],
+                )
+            )
+
+            assert context.acknowledgement_received_at == (
+                evidence.evaluation_time + timedelta(seconds=2)
+            )
+
+            expected_recovery_start = max(
+                context.acknowledged_fault.changed_at,
+                context.acknowledgement_received_at,
+            )
+
+            assert context.recovery_started_at == expected_recovery_start
+
+            assert context.earliest_verification_at == (
+                expected_recovery_start + timedelta(seconds=75)
+            )
+
+            assert dispatcher.execute.call_count == 3
+
+            dispatcher.verify_recovery.assert_not_called()
+
+            with session_scope(factory) as observer:
+                reloaded_execution = observer.get(
+                    RemediationExecution,
+                    execution_identity,
+                    with_for_update={"nowait": True},
+                )
+
+                reloaded_intent = observer.get(
+                    RemediationResetIntent,
+                    execution_identity,
+                )
+
+                assert reloaded_execution is not None
+                assert reloaded_intent is not None
+
+                reconstructed_context = reconstruct_recovery_context(
+                    execution=reloaded_execution,
+                    intent=reloaded_intent,
+                )
+
+                assert not observer.dirty
+
+            assert reconstructed_context == context
+
+            return context
+
         if scenario in interruption_scenarios:
             exception_type = (
                 RuntimeError
@@ -7082,6 +7166,11 @@ def test_execution_service_persists_reset_intent(
             assert assert_interrupted_database_state() == original_execution_id
 
             assert dispatcher.execute.call_count == 3
+
+            if scenario == "reset_result_commit_ack_lost":
+                assert_durable_recovery_context(
+                    original_execution_id,
+                )
 
             return
 
@@ -7241,6 +7330,11 @@ def test_execution_service_persists_reset_intent(
 
             else:
                 assert intent is None
+
+        if scenario == "reset_acknowledged":
+            assert_durable_recovery_context(
+                execution_id,
+            )
 
     finally:
         try:
