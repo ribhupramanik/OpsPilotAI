@@ -1,6 +1,6 @@
 import json
 from contextlib import ExitStack
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import httpx
@@ -17,6 +17,7 @@ from app.remediation.fault_client import (
     FaultState,
     FaultStateError,
 )
+from app.remediation.recovery_evidence import RecoveryEvidence
 from app.remediation.reset_evidence import ResetEvidence
 from app.remediation.schemas import RemediationAction
 
@@ -713,3 +714,108 @@ def test_dispatcher_collect_reset_evidence_preserves_safety_error(
     )
 
     dispatcher_dependencies["fault_client"].reset_demo_fault.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        None,
+        "recovery_window_incomplete",
+        "recovery_fault_state_changed",
+        "recovery_health_check_failed",
+        "recovery_evidence_expired",
+    ],
+)
+def test_dispatcher_verify_recovery_delegates_to_verifier(
+    monkeypatch,
+    dispatcher,
+    dispatcher_dependencies,
+    fault_state,
+    recovered_state,
+    error_code,
+):
+    reset_evidence = ResetEvidence(
+        fault=fault_state,
+        evaluation_time=EVALUATION_TIME - timedelta(seconds=1),
+        scraped_at=EVALUATION_TIME - timedelta(seconds=5),
+        target_instance="demo-api:8000",
+        minimum_sample_count=12,
+        availability=1.0,
+        request_rate=5.0,
+        error_rate_percent=100.0,
+        p95_latency_seconds=0.12,
+    )
+
+    acknowledgement_received_at = EVALUATION_TIME + timedelta(seconds=1)
+
+    verification_time = acknowledgement_received_at + timedelta(seconds=75)
+
+    clock = Mock(return_value=verification_time)
+
+    recovery_evidence = RecoveryEvidence(
+        fault=recovered_state,
+        evaluation_time=verification_time,
+        scraped_at=verification_time - timedelta(seconds=5),
+        target_instance="demo-api:8000",
+        minimum_sample_count=12,
+        health_endpoint_ok=True,
+        availability=1.0,
+        request_rate=5.0,
+        error_rate_percent=0.0,
+        p95_latency_seconds=0.12,
+    )
+
+    verifier = Mock(return_value=recovery_evidence)
+
+    if error_code is not None:
+        verifier.side_effect = ExecutionSafetyError(
+            error_code,
+        )
+
+    monkeypatch.setattr(
+        action_dispatcher,
+        "verify_recovery",
+        verifier,
+        raising=False,
+    )
+
+    arguments = {
+        "reset_evidence": reset_evidence,
+        "acknowledged_fault": recovered_state,
+        "acknowledgement_received_at": acknowledgement_received_at,
+        "clock": clock,
+    }
+
+    if error_code is None:
+        result = dispatcher.verify_recovery(**arguments)
+
+        assert result is recovery_evidence
+
+    else:
+        with pytest.raises(ExecutionSafetyError) as captured:
+            dispatcher.verify_recovery(**arguments)
+
+        assert captured.value.code == error_code
+
+    verifier.assert_called_once_with(
+        **arguments,
+        fault_client=dispatcher_dependencies["fault_client"],
+        demo_http=dispatcher_dependencies["demo_http"],
+        prometheus_client=dispatcher_dependencies["prometheus_client"],
+    )
+
+    dispatcher_dependencies["fault_client"].reset_demo_fault.assert_not_called()
+
+    dispatcher_dependencies["fault_client"].get_state.assert_not_called()
+
+    dispatcher_dependencies["demo_http"].get.assert_not_called()
+
+    dispatcher_dependencies["demo_http"].post.assert_not_called()
+
+    dispatcher_dependencies["prometheus_client"].query_instant.assert_not_called()
+
+    dispatcher_dependencies["metrics_collector"].collect.assert_not_called()
+
+    dispatcher_dependencies["investigation_tools"].get_logs_at.assert_not_called()
+
+    clock.assert_not_called()
