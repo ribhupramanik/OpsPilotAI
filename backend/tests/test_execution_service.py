@@ -542,6 +542,13 @@ def test_execution_service_enforces_eligibility(
         ("reset_timeout", "reset_outcome_unknown"),
         ("reset_server_error", "reset_outcome_unknown"),
         ("reset_invalid_acknowledgement", "invalid_reset_acknowledgement"),
+        ("unexpected_reset_exception", "Synthetic reset dispatch failure"),
+        ("reset_fault_state_exception", "synthetic_dispatch_failure"),
+        ("dispatch_commit_failure", "Sensitive database failure"),
+        ("reset_result_write_failure", "Synthetic reset result write failure"),
+        ("reset_result_commit_failure", "Sensitive database failure"),
+        ("reset_finalization_write_failure", "Synthetic finalization write failure"),
+        ("reset_finalization_commit_failure", "Sensitive database failure"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -929,6 +936,19 @@ def test_execution_service_validates_reset_evidence_binding(
         fault_token="synthetic-reset-token",
     )
 
+    dispatch_failure_scenarios = {
+        "unexpected_reset_exception": RuntimeError,
+        "reset_fault_state_exception": FaultStateError,
+        "dispatch_commit_failure": SQLAlchemyError,
+    }
+
+    persistence_failure_scenarios = (
+        "reset_result_write_failure",
+        "reset_result_commit_failure",
+        "reset_finalization_write_failure",
+        "reset_finalization_commit_failure",
+    )
+
     dispatch_scenarios = (
         "matching",
         "freshness_boundary",
@@ -941,6 +961,8 @@ def test_execution_service_validates_reset_evidence_binding(
         "dispatch_approval_boundary",
         "dispatch_investigation_boundary",
         *reset_outcomes,
+        *dispatch_failure_scenarios,
+        *persistence_failure_scenarios,
     )
 
     dispatch_expected = scenario in dispatch_scenarios
@@ -956,7 +978,11 @@ def test_execution_service_validates_reset_evidence_binding(
         },
     }
 
-    if scenario == "reset_acknowledged":
+    if scenario in (
+        "reset_acknowledged",
+        "dispatch_commit_failure",
+        *persistence_failure_scenarios,
+    ):
         recovered_fault = reviewed_fault.model_copy(
             update={
                 "generation": reviewed_fault.generation + 1,
@@ -1051,6 +1077,12 @@ def test_execution_service_validates_reset_evidence_binding(
 
         harness.repository.finish.assert_not_called()
 
+        if scenario == "unexpected_reset_exception":
+            raise RuntimeError(expected_error)
+
+        if scenario == "reset_fault_state_exception":
+            raise FaultStateError(expected_error)
+
         if scenario in reset_outcomes:
             return fault_client.reset_demo_fault(
                 expected_state=expected_fault,
@@ -1062,6 +1094,33 @@ def test_execution_service_validates_reset_evidence_binding(
 
     if scenario == "intent_commit_failure":
         harness.commit_failures.add(3)
+
+    if scenario == "dispatch_commit_failure":
+        harness.commit_failures.add(4)
+
+    if scenario == "reset_result_write_failure":
+
+        def fail_reset_result_write(
+            execution_id,
+            *,
+            action_index,
+            result,
+        ):
+            if action_index == 2:
+                raise SQLAlchemyError(expected_error)
+
+        harness.repository.record_action_result.side_effect = fail_reset_result_write
+
+    elif scenario == "reset_result_commit_failure":
+        harness.commit_failures.add(5)
+
+    elif scenario == "reset_finalization_write_failure":
+        harness.repository.finish.side_effect = SQLAlchemyError(
+            expected_error,
+        )
+
+    elif scenario == "reset_finalization_commit_failure":
+        harness.commit_failures.add(6)
 
     propagated_errors = {
         "intent_conflict": ExecutionConflictError,
@@ -1115,6 +1174,172 @@ def test_execution_service_validates_reset_evidence_binding(
 
         harness.repository.finish.assert_not_called()
         harness.authorization_commit_hook.assert_not_called()
+
+        return
+
+    if scenario in dispatch_failure_scenarios:
+        with pytest.raises(
+            dispatch_failure_scenarios[scenario],
+            match=expected_error,
+        ):
+            run_execution(harness)
+
+        assert len(harness.sessions) == 5
+
+        for session in harness.sessions[:4]:
+            session.commit.assert_called_once()
+            session.rollback.assert_not_called()
+            session.close.assert_called_once()
+
+        dispatch_session = harness.sessions[4]
+
+        if scenario == "dispatch_commit_failure":
+            dispatch_session.commit.assert_called_once()
+
+        else:
+            dispatch_session.commit.assert_not_called()
+
+        dispatch_session.rollback.assert_called_once()
+        dispatch_session.close.assert_called_once()
+
+        harness.authorization_commit_hook.assert_called_once()
+        harness.dispatch_lock_hook.assert_called_once()
+
+        harness.intent_repository_constructor.assert_called_once_with(
+            harness.sessions[3],
+        )
+
+        harness.intent_repository.record_intent.assert_called_once_with(
+            inputs.execution_id,
+            evidence=evidence,
+            intended_at=finished_at,
+        )
+
+        assert [
+            invocation.args[0].action
+            for invocation in harness.dispatcher.execute.call_args_list
+        ] == [
+            *DIAGNOSTIC_ACTIONS,
+            "reset_demo_fault",
+        ]
+
+        assert harness.dispatcher.execute.call_count == 3
+
+        assert harness.dispatcher.execute.call_args.kwargs == {
+            "evaluation_time": dispatch_at,
+            "expected_fault": reviewed_fault,
+        }
+
+        assert harness.repository.record_action_result.call_args_list == [
+            call(
+                inputs.execution_id,
+                action_index=index,
+                result=make_action_result(action),
+            )
+            for index, action in enumerate(DIAGNOSTIC_ACTIONS)
+        ]
+
+        harness.repository.finish.assert_not_called()
+
+        return
+
+    if scenario in persistence_failure_scenarios:
+        with pytest.raises(
+            SQLAlchemyError,
+            match=expected_error,
+        ):
+            run_execution(harness)
+
+        finalization_expected = scenario in (
+            "reset_finalization_write_failure",
+            "reset_finalization_commit_failure",
+        )
+
+        assert len(harness.sessions) == (7 if finalization_expected else 6)
+
+        for session in harness.sessions[:-1]:
+            session.commit.assert_called_once()
+            session.rollback.assert_not_called()
+            session.close.assert_called_once()
+
+        failed_session = harness.sessions[-1]
+
+        if scenario in (
+            "reset_result_commit_failure",
+            "reset_finalization_commit_failure",
+        ):
+            failed_session.commit.assert_called_once()
+
+        else:
+            failed_session.commit.assert_not_called()
+
+        failed_session.rollback.assert_called_once()
+        failed_session.close.assert_called_once()
+
+        harness.authorization_commit_hook.assert_called_once()
+        harness.dispatch_lock_hook.assert_called_once()
+
+        harness.intent_repository_constructor.assert_called_once_with(
+            harness.sessions[3],
+        )
+
+        harness.intent_repository.record_intent.assert_called_once_with(
+            inputs.execution_id,
+            evidence=evidence,
+            intended_at=finished_at,
+        )
+
+        harness.dispatcher.get_fault_state.assert_called_once_with()
+
+        harness.dispatcher.collect_reset_evidence.assert_called_once_with(
+            authorized_fault=reviewed_fault,
+            evaluation_time=NOW,
+        )
+
+        assert [
+            invocation.args[0].action
+            for invocation in harness.dispatcher.execute.call_args_list
+        ] == [
+            *DIAGNOSTIC_ACTIONS,
+            "reset_demo_fault",
+        ]
+
+        assert harness.dispatcher.execute.call_count == 3
+
+        assert harness.dispatcher.execute.call_args.kwargs == {
+            "evaluation_time": dispatch_at,
+            "expected_fault": reviewed_fault,
+        }
+
+        assert harness.repository.record_action_result.call_args_list == [
+            call(
+                inputs.execution_id,
+                action_index=0,
+                result=make_action_result("check_service_health"),
+            ),
+            call(
+                inputs.execution_id,
+                action_index=1,
+                result=make_action_result("inspect_service_metrics"),
+            ),
+            call(
+                inputs.execution_id,
+                action_index=2,
+                result=reset_result,
+            ),
+        ]
+
+        if finalization_expected:
+            harness.repository.finish.assert_called_once_with(
+                inputs.execution_id,
+                status="indeterminate",
+                finished_at=dispatch_at,
+                error_code="recovery_unverified",
+                verification_result=None,
+            )
+
+        else:
+            harness.repository.finish.assert_not_called()
 
         return
 
