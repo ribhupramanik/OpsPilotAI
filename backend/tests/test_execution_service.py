@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SQLAlchemyError
@@ -24,7 +25,11 @@ from app.remediation.execution_repository import (
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.execution_service import ExecutionService
-from app.remediation.fault_client import FaultState, FaultStateError
+from app.remediation.fault_client import (
+    FaultControlClient,
+    FaultState,
+    FaultStateError,
+)
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.reset_evidence import ResetEvidence
 from app.remediation.reset_intent_repository import ResetIntentRepository
@@ -533,6 +538,10 @@ def test_execution_service_enforces_eligibility(
         ("dispatch_approval_expired", "approval_expired"),
         ("dispatch_investigation_boundary", "fault_state_changed"),
         ("dispatch_investigation_expired", "investigation_expired"),
+        ("reset_rejected", "reset_rejected"),
+        ("reset_timeout", "reset_outcome_unknown"),
+        ("reset_server_error", "reset_outcome_unknown"),
+        ("reset_invalid_acknowledgement", "invalid_reset_acknowledgement"),
     ],
 )
 def test_execution_service_validates_reset_evidence_binding(
@@ -906,6 +915,20 @@ def test_execution_service_validates_reset_evidence_binding(
 
     harness.intent_repository.record_intent.side_effect = record_intent
 
+    reset_outcomes = {
+        "reset_rejected": ("failed", 403),
+        "reset_timeout": ("indeterminate", None),
+        "reset_server_error": ("indeterminate", 500),
+        "reset_invalid_acknowledgement": ("indeterminate", 200),
+    }
+
+    reset_http = Mock(spec=httpx.Client)
+
+    fault_client = FaultControlClient(
+        demo_http=reset_http,
+        fault_token="synthetic-reset-token",
+    )
+
     dispatch_scenarios = (
         "matching",
         "freshness_boundary",
@@ -917,6 +940,7 @@ def test_execution_service_validates_reset_evidence_binding(
         "reset_acknowledged",
         "dispatch_approval_boundary",
         "dispatch_investigation_boundary",
+        *reset_outcomes,
     )
 
     dispatch_expected = scenario in dispatch_scenarios
@@ -950,6 +974,33 @@ def test_execution_service_validates_reset_evidence_binding(
                 "after": recovered_fault.model_dump(mode="json"),
             },
         }
+
+    if scenario in reset_outcomes:
+        reset_status, http_status = reset_outcomes[scenario]
+
+        reset_result = {
+            "action": "reset_demo_fault",
+            "status": reset_status,
+            "error_code": expected_error,
+            "details": {
+                "service_name": "demo-api",
+                "before": reviewed_fault.model_dump(mode="json"),
+            },
+        }
+
+        if scenario == "reset_timeout":
+            reset_http.post.side_effect = httpx.ReadTimeout(
+                "Synthetic reset request timeout",
+            )
+
+        else:
+            reset_http.post.return_value = httpx.Response(
+                status_code=http_status,
+                json={"unexpected": True},
+            )
+
+            if http_status != 200:
+                reset_result["details"]["http_status"] = http_status
 
     execute_diagnostic = harness.dispatcher.execute.side_effect
 
@@ -999,6 +1050,11 @@ def test_execution_service_validates_reset_evidence_binding(
         assert harness.repository.record_action_result.call_count == 2
 
         harness.repository.finish.assert_not_called()
+
+        if scenario in reset_outcomes:
+            return fault_client.reset_demo_fault(
+                expected_state=expected_fault,
+            )
 
         return reset_result
 
@@ -1109,6 +1165,22 @@ def test_execution_service_validates_reset_evidence_binding(
             "expected_fault": reviewed_fault,
         }
 
+    if scenario in reset_outcomes:
+        reset_http.post.assert_called_once_with(
+            "/internal/faults/reset",
+            headers={
+                "X-Demo-Fault-Token": "synthetic-reset-token",
+            },
+            json={
+                "instance_id": str(reviewed_fault.instance_id),
+                "generation": reviewed_fault.generation,
+            },
+            follow_redirects=False,
+        )
+
+    else:
+        reset_http.post.assert_not_called()
+
     if dispatch_expected:
         expected_reset_result = reset_result
 
@@ -1140,9 +1212,14 @@ def test_execution_service_validates_reset_evidence_binding(
         ),
     ]
 
-    expected_execution_status = (
-        "indeterminate" if scenario == "reset_acknowledged" else "blocked"
-    )
+    if scenario == "reset_acknowledged":
+        expected_execution_status = "indeterminate"
+
+    elif scenario in reset_outcomes:
+        expected_execution_status = reset_outcomes[scenario][0]
+
+    else:
+        expected_execution_status = "blocked"
 
     harness.repository.finish.assert_called_once_with(
         execution_id,
@@ -1167,6 +1244,7 @@ def test_execution_service_validates_reset_evidence_binding(
         "reset_acknowledged",
         "dispatch_approval_boundary",
         "dispatch_investigation_boundary",
+        *reset_outcomes,
         *dispatch_blocked_scenarios,
     )
 

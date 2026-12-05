@@ -1,3 +1,4 @@
+import json
 import os
 import secrets
 import subprocess
@@ -71,7 +72,10 @@ from app.remediation.execution_repository import (
 )
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.execution_service import ExecutionService
-from app.remediation.fault_client import FaultState
+from app.remediation.fault_client import (
+    FaultControlClient,
+    FaultState,
+)
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.planner import RemediationPlanner
 from app.remediation.reset_evidence import ResetEvidence
@@ -5632,6 +5636,26 @@ def test_concurrent_reset_intent_reservation(
             "execution_not_ready_for_reset",
             False,
         ),
+        (
+            "reset_rejected",
+            "reset_rejected",
+            True,
+        ),
+        (
+            "reset_timeout",
+            "reset_outcome_unknown",
+            True,
+        ),
+        (
+            "reset_server_error",
+            "reset_outcome_unknown",
+            True,
+        ),
+        (
+            "reset_invalid_acknowledgement",
+            "invalid_reset_acknowledgement",
+            True,
+        ),
     ],
 )
 def test_execution_service_persists_reset_intent(
@@ -5753,9 +5777,19 @@ def test_execution_service_persists_reset_intent(
 
     dispatcher.get_fault_state.return_value = fault
 
+    reset_outcomes = {
+        "reset_rejected": ("failed", 403),
+        "reset_timeout": ("indeterminate", None),
+        "reset_server_error": ("indeterminate", 500),
+        "reset_invalid_acknowledgement": ("indeterminate", 200),
+    }
+
+    reset_http_requests = []
+
     dispatch_expected = scenario in (
         "matching",
         "reset_acknowledged",
+        *reset_outcomes,
     )
 
     reset_result = {
@@ -5768,6 +5802,46 @@ def test_execution_service_persists_reset_intent(
             "http_status": 409,
         },
     }
+    if scenario in reset_outcomes:
+        reset_status, http_status = reset_outcomes[scenario]
+
+        reset_result = {
+            "action": "reset_demo_fault",
+            "status": reset_status,
+            "error_code": expected_error,
+            "details": {
+                "service_name": "demo-api",
+                "before": fault.model_dump(mode="json"),
+            },
+        }
+
+        if http_status is not None and http_status != 200:
+            reset_result["details"]["http_status"] = http_status
+
+    def handle_reset_request(request):
+        reset_http_requests.append(request)
+
+        assert scenario in reset_outcomes
+        assert request.method == "POST"
+        assert request.url.path == "/internal/faults/reset"
+
+        assert request.headers["X-Demo-Fault-Token"] == "synthetic-reset-token"
+
+        assert json.loads(request.content) == {
+            "instance_id": str(fault.instance_id),
+            "generation": fault.generation,
+        }
+
+        if scenario == "reset_timeout":
+            raise httpx.ReadTimeout(
+                "Synthetic reset request timeout",
+                request=request,
+            )
+
+        return httpx.Response(
+            status_code=reset_outcomes[scenario][1],
+            json={"unexpected": True},
+        )
 
     try:
         with session_scope(factory) as session:
@@ -6063,6 +6137,23 @@ def test_execution_service_persists_reset_intent(
                     "after": recovered_fault.model_dump(mode="json"),
                 }
 
+            if scenario in reset_outcomes:
+                with httpx.Client(
+                    base_url="http://demo-api:8000",
+                    transport=httpx.MockTransport(
+                        handle_reset_request,
+                    ),
+                    timeout=5.0,
+                ) as demo_http:
+                    fault_client = FaultControlClient(
+                        demo_http=demo_http,
+                        fault_token="synthetic-reset-token",
+                    )
+
+                    return fault_client.reset_demo_fault(
+                        expected_state=expected_fault,
+                    )
+
             return reset_result
 
         dispatcher.execute.side_effect = execute_action
@@ -6094,6 +6185,12 @@ def test_execution_service_persists_reset_intent(
             lock_probe.commit()
 
         dispatcher.get_fault_state.assert_called_once_with()
+
+        if scenario in reset_outcomes:
+            assert len(reset_http_requests) == 1
+
+        else:
+            assert reset_http_requests == []
 
         dispatcher.collect_reset_evidence.assert_called_once_with(
             authorized_fault=fault,
@@ -6127,9 +6224,14 @@ def test_execution_service_persists_reset_intent(
 
             assert execution is not None
 
-            expected_execution_status = (
-                "indeterminate" if scenario == "reset_acknowledged" else "blocked"
-            )
+            if scenario == "reset_acknowledged":
+                expected_execution_status = "indeterminate"
+
+            elif scenario in reset_outcomes:
+                expected_execution_status = reset_outcomes[scenario][0]
+
+            else:
+                expected_execution_status = "blocked"
 
             assert execution.status == expected_execution_status
             assert execution.remediation_attempt_id == attempt_id
