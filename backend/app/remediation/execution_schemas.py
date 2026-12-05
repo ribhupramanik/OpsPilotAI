@@ -7,6 +7,7 @@ from app.remediation.approval_schemas import ReviewFingerprint
 ExecutionStatus = Literal[
     "pending",
     "running",
+    "pending_recovery",
     "succeeded",
     "failed",
     "blocked",
@@ -22,6 +23,9 @@ ALLOWED_EXECUTION_TRANSITIONS = frozenset(
         ("running", "failed"),
         ("running", "blocked"),
         ("running", "indeterminate"),
+        ("running", "pending_recovery"),
+        ("pending_recovery", "succeeded"),
+        ("pending_recovery", "indeterminate"),
     }
 )
 

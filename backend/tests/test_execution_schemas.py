@@ -1,8 +1,11 @@
+from typing import get_args
+
 import pytest
 from pydantic import ValidationError
 
 from app.remediation.execution_schemas import (
     ExecutionRequest,
+    ExecutionStatus,
     validate_execution_transition,
 )
 
@@ -11,6 +14,7 @@ FINGERPRINT = "a" * 64
 EXECUTION_STATES = (
     "pending",
     "running",
+    "pending_recovery",
     "succeeded",
     "failed",
     "blocked",
@@ -24,6 +28,9 @@ ALLOWED_TRANSITIONS = {
     ("running", "failed"),
     ("running", "blocked"),
     ("running", "indeterminate"),
+    ("running", "pending_recovery"),
+    ("pending_recovery", "succeeded"),
+    ("pending_recovery", "indeterminate"),
 }
 
 
@@ -139,3 +146,7 @@ def test_execution_rejects_unknown_states(
             current_status,
             next_status,
         )
+
+
+def test_execution_status_contract_matches_lifecycle():
+    assert set(get_args(ExecutionStatus)) == set(EXECUTION_STATES)
