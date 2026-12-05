@@ -11,6 +11,7 @@ from app.models import (
     Investigation,
     RemediationApproval,
     RemediationAttempt,
+    RemediationExecution,
 )
 from app.remediation.fault_client import FaultState
 from app.remediation.integrity import (
@@ -258,3 +259,75 @@ def validate_fault_authorization(
         raise ExecutionSafetyError("investigation_expired")
 
     return reviewed_fault
+
+
+def validate_reset_readiness(
+    execution: RemediationExecution,
+) -> int:
+    if (
+        execution.status != "running"
+        or execution.changes_state is not True
+        or execution.requires_approval is not True
+        or execution.approval_id is None
+        or not _is_aware_datetime(execution.started_at)
+    ):
+        raise ExecutionSafetyError("execution_not_ready_for_reset")
+
+    try:
+        plan = RemediationPlan.model_validate(
+            execution.plan_snapshot,
+        )
+
+        policy = RemediationPolicyEngine().evaluate(
+            plan,
+        )
+
+    except ValueError:
+        raise ExecutionSafetyError("execution_not_ready_for_reset") from None
+
+    actions = plan.actions
+    results = execution.action_results
+
+    action_index = len(actions) - 1
+
+    if (
+        not policy.changes_state
+        or not policy.requires_approval
+        or actions[-1].action != "reset_demo_fault"
+        or not isinstance(results, list)
+        or len(results) != action_index
+    ):
+        raise ExecutionSafetyError("execution_not_ready_for_reset")
+
+    diagnostics = {}
+
+    for action, result in zip(
+        actions[:-1],
+        results,
+        strict=True,
+    ):
+        if (
+            not isinstance(result, dict)
+            or result.get("action") != action.action
+            or result.get("status") != "succeeded"
+            or result.get("error_code") is not None
+        ):
+            raise ExecutionSafetyError("execution_not_ready_for_reset")
+
+        diagnostics[action.action] = result
+
+    health_details = diagnostics["check_service_health"].get("details")
+
+    metrics_details = diagnostics["inspect_service_metrics"].get("details")
+
+    if (
+        not isinstance(health_details, dict)
+        or health_details.get("service_name") != "demo-api"
+        or health_details.get("health_endpoint_ok") is not True
+        or not isinstance(metrics_details, dict)
+        or metrics_details.get("service_name") != "demo-api"
+        or metrics_details.get("collection_status") != "available"
+    ):
+        raise ExecutionSafetyError("execution_not_ready_for_reset")
+
+    return action_index
