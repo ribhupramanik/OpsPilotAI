@@ -6264,7 +6264,7 @@ def test_concurrent_reset_intent_reservation(
         ),
         (
             "reset_acknowledged",
-            "recovery_unverified",
+            None,
             True,
         ),
         (
@@ -6463,10 +6463,16 @@ def test_execution_service_persists_reset_intent(
     interruption_scenarios = {
         "reset_dispatch_interrupted": ("running", False),
         "reset_result_rolled_back": ("running", False),
-        "reset_result_commit_ack_lost": ("running", True),
+        "reset_result_commit_ack_lost": ("pending_recovery", True),
         "reset_finalization_rolled_back": ("running", True),
-        "reset_finalization_commit_ack_lost": ("indeterminate", True),
+        "reset_finalization_commit_ack_lost": ("blocked", True),
     }
+
+    acknowledgement_scenarios = (
+        "reset_acknowledged",
+        "reset_result_rolled_back",
+        "reset_result_commit_ack_lost",
+    )
 
     reset_http_requests = []
 
@@ -6804,10 +6810,7 @@ def test_execution_service_persists_reset_intent(
 
                 assert captured.value.orig.sqlstate == "55P03"
 
-            if scenario in (
-                "reset_acknowledged",
-                *interruption_scenarios,
-            ):
+            if scenario in acknowledgement_scenarios:
                 recovered_fault = fault.model_copy(
                     update={
                         "generation": fault.generation + 1,
@@ -6845,6 +6848,9 @@ def test_execution_service_persists_reset_intent(
                         expected_state=expected_fault,
                     )
 
+            if scenario in acknowledgement_scenarios:
+                clock.return_value = evaluation_time + timedelta(seconds=2)
+
             return reset_result
 
         dispatcher.execute.side_effect = execute_action
@@ -6867,24 +6873,31 @@ def test_execution_service_persists_reset_intent(
             "reset_result_rolled_back",
             "reset_result_commit_ack_lost",
         ):
-            original_record_action_result = ExecutionRepository.record_action_result
+            original_record_acknowledgement = (
+                ExecutionRepository.record_reset_acknowledgement
+            )
 
-            def interrupted_record_action_result(
+            def interrupted_record_acknowledgement(
                 repository,
                 execution_id,
                 *,
                 action_index,
                 result,
+                acknowledgement_received_at,
             ):
-                original_record_action_result(
+                assert action_index == 2
+
+                assert acknowledgement_received_at == (
+                    evidence.evaluation_time + timedelta(seconds=2)
+                )
+
+                original_record_acknowledgement(
                     repository,
                     execution_id,
                     action_index=action_index,
                     result=result,
+                    acknowledgement_received_at=(acknowledgement_received_at),
                 )
-
-                if action_index != 2:
-                    return
 
                 if scenario == "reset_result_rolled_back":
                     raise SQLAlchemyError(expected_error)
@@ -6893,8 +6906,8 @@ def test_execution_service_persists_reset_intent(
 
             monkeypatch.setattr(
                 ExecutionRepository,
-                "record_action_result",
-                interrupted_record_action_result,
+                "record_reset_acknowledgement",
+                interrupted_record_acknowledgement,
             )
 
         elif scenario in (
@@ -6990,11 +7003,21 @@ def test_execution_service_persists_reset_intent(
                     assert execution.started_at == started_at
                     assert execution.verification_result is None
 
-                    if expected_status == "indeterminate":
+                    if expected_status == "pending_recovery":
+                        assert execution.acknowledgement_received_at == (
+                            evidence.evaluation_time + timedelta(seconds=2)
+                        )
+
+                        assert execution.finished_at is None
+                        assert execution.error_code is None
+
+                    elif expected_status == "blocked":
+                        assert execution.acknowledgement_received_at is None
                         assert execution.finished_at == clock.return_value
-                        assert execution.error_code == "recovery_unverified"
+                        assert execution.error_code == "fault_state_changed"
 
                     else:
+                        assert execution.acknowledgement_received_at is None
                         assert execution.finished_at is None
                         assert execution.error_code is None
 
@@ -7053,6 +7076,8 @@ def test_execution_service_persists_reset_intent(
             replay_dispatcher.execute.assert_not_called()
             replay_dispatcher.get_fault_state.assert_not_called()
             replay_dispatcher.collect_reset_evidence.assert_not_called()
+            replay_dispatcher.verify_recovery.assert_not_called()
+            dispatcher.verify_recovery.assert_not_called()
 
             assert assert_interrupted_database_state() == original_execution_id
 
@@ -7121,7 +7146,7 @@ def test_execution_service_persists_reset_intent(
             assert execution is not None
 
             if scenario == "reset_acknowledged":
-                expected_execution_status = "indeterminate"
+                expected_execution_status = "pending_recovery"
 
             elif scenario in reset_outcomes:
                 expected_execution_status = reset_outcomes[scenario][0]
@@ -7141,10 +7166,25 @@ def test_execution_service_persists_reset_intent(
             assert started_at is not None
             assert execution.started_at == started_at
             assert execution.created_at <= execution.started_at
-            assert execution.started_at <= execution.finished_at
-            assert execution.finished_at == clock.return_value
+
+            if scenario == "reset_acknowledged":
+                assert execution.acknowledgement_received_at == (
+                    evidence.evaluation_time + timedelta(seconds=2)
+                )
+
+                assert execution.started_at <= execution.acknowledgement_received_at
+
+                assert execution.finished_at is None
+
+            else:
+                assert execution.acknowledgement_received_at is None
+                assert execution.started_at <= execution.finished_at
+                assert execution.finished_at == clock.return_value
+
             assert execution.error_code == expected_error
             assert execution.verification_result is None
+
+            dispatcher.verify_recovery.assert_not_called()
 
             if scenario == "post_commit_resolved_incident":
                 persisted_incident = observer.get(
