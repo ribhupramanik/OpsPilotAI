@@ -5,6 +5,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
 from queue import Queue
 from threading import Barrier, Event
 from time import monotonic, sleep
@@ -16,6 +17,8 @@ import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from fastapi.testclient import TestClient
 from groq import APIError
 from sqlalchemy import create_engine, event, inspect, pool, select, text
@@ -4772,6 +4775,141 @@ def test_remediation_execution_migration_lifecycle(
                     "23514",
                 )
 
+                verification_result = {
+                    "status": "verified",
+                    "evidence": {
+                        "fault": acknowledged_fault.model_dump(
+                            mode="json",
+                        ),
+                        "evaluation_time": (
+                            recovery_finished_at - timedelta(seconds=1)
+                        ).isoformat(),
+                        "scraped_at": (
+                            recovery_finished_at - timedelta(seconds=5)
+                        ).isoformat(),
+                        "target_instance": "demo-api:8000",
+                        "minimum_sample_count": 12,
+                        "health_endpoint_ok": True,
+                        "availability": 1.0,
+                        "request_rate": 5.0,
+                        "error_rate_percent": 0.0,
+                        "p95_latency_seconds": 0.12,
+                    },
+                }
+
+                with session.begin_nested() as success_scope:
+                    invalid_verification_results = [
+                        {
+                            "status": "verified",
+                        },
+                        {
+                            **verification_result,
+                            "status": "unverified",
+                        },
+                        {
+                            **verification_result,
+                            "evidence": {
+                                **verification_result["evidence"],
+                                "fault": {
+                                    **verification_result["evidence"]["fault"],
+                                    "generation": 9,
+                                },
+                            },
+                        },
+                    ]
+
+                    for invalid_result in invalid_verification_results:
+                        assert_rejected(
+                            update_execution(
+                                recovery_id,
+                                status="succeeded",
+                                finished_at=recovery_finished_at,
+                                verification_result=invalid_result,
+                            ),
+                            "55000",
+                            "23514",
+                        )
+
+                    session.execute(
+                        update_execution(
+                            recovery_id,
+                            status="succeeded",
+                            finished_at=recovery_finished_at,
+                            verification_result=verification_result,
+                        )
+                    )
+
+                    successful_recovery = load_execution(
+                        recovery_id,
+                    )
+
+                    assert successful_recovery["status"] == "succeeded"
+
+                    assert successful_recovery["finished_at"] == recovery_finished_at
+
+                    assert (
+                        successful_recovery["acknowledgement_received_at"]
+                        == received_at
+                    )
+
+                    assert (
+                        successful_recovery["verification_result"]
+                        == verification_result
+                    )
+
+                    assert successful_recovery["action_results"] == completed_results
+
+                    assert successful_recovery["error_code"] is None
+
+                    assert_rejected(
+                        update_execution(
+                            recovery_id,
+                            verification_result={
+                                "status": "modified",
+                            },
+                        ),
+                        "55000",
+                    )
+
+                    assert_rejected(
+                        update_execution(
+                            recovery_id,
+                            status="pending_recovery",
+                            finished_at=None,
+                        ),
+                        "55000",
+                    )
+
+                    success_scope.rollback()
+
+                assert load_execution(recovery_id)["status"] == "pending_recovery"
+
+                recovery_migration = import_module(
+                    "migrations.versions.0008_execution_recovery"
+                )
+
+                def assert_recovery_downgrade_rejected():
+                    with pytest.raises(DBAPIError) as captured:
+                        with session.begin_nested():
+                            migration_context = MigrationContext.configure(
+                                connection=session.connection(),
+                            )
+
+                            with Operations.context(
+                                migration_context,
+                            ):
+                                recovery_migration.downgrade()
+
+                    assert captured.value.orig.sqlstate == "55000"
+
+                    assert (
+                        "Cannot discard persisted recovery acknowledgement records"
+                    ) in str(captured.value.orig)
+
+                assert_recovery_downgrade_rejected()
+
+                assert load_execution(recovery_id)["status"] == "pending_recovery"
+
                 session.execute(
                     update_execution(
                         recovery_id,
@@ -4798,6 +4936,10 @@ def test_remediation_execution_migration_lifecycle(
                     ),
                     "55000",
                 )
+
+                assert_recovery_downgrade_rejected()
+
+                assert load_execution(recovery_id)["status"] == "indeterminate"
 
                 recovery_scope.rollback()
 

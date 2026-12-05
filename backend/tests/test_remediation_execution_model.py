@@ -45,6 +45,7 @@ def test_execution_model_columns_and_nullability(table):
         "error_code",
         "started_at",
         "finished_at",
+        "acknowledgement_received_at",
     }
 
     assert set(table.columns.keys()) == (required_columns | nullable_columns)
@@ -137,6 +138,10 @@ def test_execution_model_defaults(table):
 
     assert table.c.finished_at.server_default is None
 
+    assert table.c.acknowledgement_received_at.default is None
+
+    assert table.c.acknowledgement_received_at.server_default is None
+
 
 @pytest.mark.parametrize(
     ("column_name", "length"),
@@ -161,6 +166,7 @@ def test_execution_string_column_lengths(
         "created_at",
         "started_at",
         "finished_at",
+        "acknowledgement_received_at",
     ],
 )
 def test_execution_timestamps_are_timezone_aware(
@@ -208,6 +214,7 @@ def test_execution_database_safety_constraints(table):
         "valid_execution_timestamps",
         "valid_error_code",
         "pending_requires_empty_results",
+        "valid_recovery_context",
     }
 
     for expected_name in expected_constraints:
