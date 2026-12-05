@@ -105,11 +105,11 @@ class ExecutionService:
 
         return context
 
-    def verify_recovery(
+    def _verify_recovery(
         self,
         *,
         execution_id: UUID,
-    ) -> RecoveryEvidence:
+    ) -> tuple[RecoveryContext, RecoveryEvidence, datetime]:
         context = self.prepare_recovery(
             execution_id=execution_id,
         )
@@ -134,6 +134,54 @@ class ExecutionService:
             raise ExecutionSafetyError(
                 "recovery_window_incomplete",
             )
+
+        return context, evidence, completed_at
+
+    def verify_recovery(
+        self,
+        *,
+        execution_id: UUID,
+    ) -> RecoveryEvidence:
+        _, evidence, _ = self._verify_recovery(
+            execution_id=execution_id,
+        )
+
+        return evidence
+
+    def complete_recovery(
+        self,
+        *,
+        execution_id: UUID,
+    ) -> RecoveryEvidence:
+        context, evidence, completed_at = self._verify_recovery(
+            execution_id=execution_id,
+        )
+
+        def finalization_clock() -> datetime:
+            finished_at = self._clock()
+
+            if (
+                not isinstance(finished_at, datetime)
+                or finished_at.utcoffset() is None
+                or finished_at < completed_at
+            ):
+                raise ExecutionSafetyError(
+                    "invalid_recovery_timestamp",
+                )
+
+            return finished_at
+
+        with session_scope(self._session_factory) as session:
+            repository = ExecutionRepository(session)
+
+            repository.finalize_verified_recovery(
+                execution_id,
+                expected_context=context,
+                evidence=evidence,
+                clock=finalization_clock,
+            )
+
+            session.commit()
 
         return evidence
 

@@ -183,6 +183,9 @@ class ExecutionRepository:
         ):
             raise ValueError("Invalid execution action result")
 
+        if result["action"] == "reset_demo_fault" and result["status"] == "succeeded":
+            raise ValueError("Successful reset requires acknowledgement persistence")
+
         execution.action_results = [
             *results,
             deepcopy(result),
@@ -406,12 +409,10 @@ class ExecutionRepository:
             ):
                 raise ValueError("Execution has not completed successfully")
 
-            if execution.changes_state and (
-                verification_result is None
-                or verification_result.get("status") != "verified"
-            ):
+            if execution.changes_state:
                 raise ValueError(
-                    "State-changing execution requires recovery verification"
+                    "State-changing execution requires "
+                    "specialized recovery finalization"
                 )
 
         elif (
