@@ -21,7 +21,7 @@ from groq import APIError
 from sqlalchemy import create_engine, event, inspect, pool, select, text
 from sqlalchemy import inspect as inspect_database
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 
 from app.agents.graph import (
     InvestigationAgent,
@@ -5656,6 +5656,31 @@ def test_concurrent_reset_intent_reservation(
             "invalid_reset_acknowledgement",
             True,
         ),
+        (
+            "reset_dispatch_interrupted",
+            "Synthetic interrupted reset execution",
+            True,
+        ),
+        (
+            "reset_result_rolled_back",
+            "Synthetic interrupted reset execution",
+            True,
+        ),
+        (
+            "reset_result_commit_ack_lost",
+            "Synthetic interrupted reset execution",
+            True,
+        ),
+        (
+            "reset_finalization_rolled_back",
+            "Synthetic interrupted reset execution",
+            True,
+        ),
+        (
+            "reset_finalization_commit_ack_lost",
+            "Synthetic interrupted reset execution",
+            True,
+        ),
     ],
 )
 def test_execution_service_persists_reset_intent(
@@ -5784,12 +5809,21 @@ def test_execution_service_persists_reset_intent(
         "reset_invalid_acknowledgement": ("indeterminate", 200),
     }
 
+    interruption_scenarios = {
+        "reset_dispatch_interrupted": ("running", False),
+        "reset_result_rolled_back": ("running", False),
+        "reset_result_commit_ack_lost": ("running", True),
+        "reset_finalization_rolled_back": ("running", True),
+        "reset_finalization_commit_ack_lost": ("indeterminate", True),
+    }
+
     reset_http_requests = []
 
     dispatch_expected = scenario in (
         "matching",
         "reset_acknowledged",
         *reset_outcomes,
+        *interruption_scenarios,
     )
 
     reset_result = {
@@ -6119,7 +6153,10 @@ def test_execution_service_persists_reset_intent(
 
                 assert captured.value.orig.sqlstate == "55P03"
 
-            if scenario == "reset_acknowledged":
+            if scenario in (
+                "reset_acknowledged",
+                *interruption_scenarios,
+            ):
                 recovered_fault = fault.model_copy(
                     update={
                         "generation": fault.generation + 1,
@@ -6136,6 +6173,9 @@ def test_execution_service_persists_reset_intent(
                     "before": fault.model_dump(mode="json"),
                     "after": recovered_fault.model_dump(mode="json"),
                 }
+
+            if scenario == "reset_dispatch_interrupted":
+                raise RuntimeError(expected_error)
 
             if scenario in reset_outcomes:
                 with httpx.Client(
@@ -6158,11 +6198,216 @@ def test_execution_service_persists_reset_intent(
 
         dispatcher.execute.side_effect = execute_action
 
+        def interrupt_after_commit(repository):
+            original_commit = repository._session.commit
+
+            def commit_then_interrupt():
+                original_commit()
+
+                raise SQLAlchemyError(expected_error)
+
+            monkeypatch.setattr(
+                repository._session,
+                "commit",
+                commit_then_interrupt,
+            )
+
+        if scenario in (
+            "reset_result_rolled_back",
+            "reset_result_commit_ack_lost",
+        ):
+            original_record_action_result = ExecutionRepository.record_action_result
+
+            def interrupted_record_action_result(
+                repository,
+                execution_id,
+                *,
+                action_index,
+                result,
+            ):
+                original_record_action_result(
+                    repository,
+                    execution_id,
+                    action_index=action_index,
+                    result=result,
+                )
+
+                if action_index != 2:
+                    return
+
+                if scenario == "reset_result_rolled_back":
+                    raise SQLAlchemyError(expected_error)
+
+                interrupt_after_commit(repository)
+
+            monkeypatch.setattr(
+                ExecutionRepository,
+                "record_action_result",
+                interrupted_record_action_result,
+            )
+
+        elif scenario in (
+            "reset_finalization_rolled_back",
+            "reset_finalization_commit_ack_lost",
+        ):
+            original_finish = ExecutionRepository.finish
+
+            def interrupted_finish(
+                repository,
+                execution_id,
+                **kwargs,
+            ):
+                original_finish(
+                    repository,
+                    execution_id,
+                    **kwargs,
+                )
+
+                if scenario == "reset_finalization_rolled_back":
+                    raise SQLAlchemyError(expected_error)
+
+                interrupt_after_commit(repository)
+
+            monkeypatch.setattr(
+                ExecutionRepository,
+                "finish",
+                interrupted_finish,
+            )
+
         service = ExecutionService(
             session_factory=factory,
             dispatcher=dispatcher,
             clock=clock,
         )
+
+        if scenario in interruption_scenarios:
+            exception_type = (
+                RuntimeError
+                if scenario == "reset_dispatch_interrupted"
+                else SQLAlchemyError
+            )
+
+            with pytest.raises(
+                exception_type,
+                match=expected_error,
+            ):
+                service.run(
+                    attempt_id=attempt_id,
+                    request=ExecutionRequest(
+                        review_fingerprint=fingerprint,
+                    ),
+                    operator_id=operator_id,
+                )
+
+            assert dispatcher.execute.call_count == 3
+
+            assert [
+                invocation.args[0].action
+                for invocation in dispatcher.execute.call_args_list
+            ] == list(actions)
+
+            dispatcher.get_fault_state.assert_called_once_with()
+
+            dispatcher.collect_reset_evidence.assert_called_once_with(
+                authorized_fault=fault,
+                evaluation_time=evidence.evaluation_time,
+            )
+
+            expected_status, result_expected = interruption_scenarios[scenario]
+
+            expected_results = list(diagnostics)
+
+            if result_expected:
+                expected_results.append(reset_result)
+
+            def assert_interrupted_database_state():
+                with session_scope(factory) as observer:
+                    executions = observer.scalars(
+                        select(RemediationExecution).where(
+                            RemediationExecution.remediation_attempt_id == attempt_id
+                        )
+                    ).all()
+
+                    assert len(executions) == 1
+
+                    execution = executions[0]
+
+                    assert execution.status == expected_status
+                    assert execution.approval_id == approval_id
+                    assert execution.review_fingerprint == fingerprint
+                    assert execution.action_results == expected_results
+                    assert execution.started_at == started_at
+                    assert execution.verification_result is None
+
+                    if expected_status == "indeterminate":
+                        assert execution.finished_at == clock.return_value
+                        assert execution.error_code == "recovery_unverified"
+
+                    else:
+                        assert execution.finished_at is None
+                        assert execution.error_code is None
+
+                    intent = observer.get(
+                        RemediationResetIntent,
+                        execution.id,
+                    )
+
+                    assert intent is not None
+                    assert intent.execution_id == execution.id
+                    assert intent.action_index == 2
+                    assert intent.fault_instance_id == fault.instance_id
+                    assert intent.fault_generation == fault.generation
+                    assert intent.fault_mode == fault.mode
+                    assert intent.fault_changed_at == fault.changed_at
+                    assert intent.intended_at == evidence.evaluation_time
+                    assert intent.scraped_at == evidence.scraped_at
+
+                    for model, identity in authorization_rows:
+                        unlocked_record = observer.scalar(
+                            select(model)
+                            .where(model.id == identity)
+                            .with_for_update(nowait=True)
+                        )
+
+                        assert unlocked_record is not None
+
+                    execution_identity = execution.id
+
+                    observer.commit()
+
+                    return execution_identity
+
+            original_execution_id = assert_interrupted_database_state()
+
+            replay_dispatcher = Mock(spec=ActionDispatcher)
+
+            replay_service = ExecutionService(
+                session_factory=factory,
+                dispatcher=replay_dispatcher,
+                clock=clock,
+            )
+
+            with pytest.raises(
+                ExecutionConflictError,
+                match="Remediation attempt already has an execution",
+            ):
+                replay_service.run(
+                    attempt_id=attempt_id,
+                    request=ExecutionRequest(
+                        review_fingerprint=fingerprint,
+                    ),
+                    operator_id=operator_id,
+                )
+
+            replay_dispatcher.execute.assert_not_called()
+            replay_dispatcher.get_fault_state.assert_not_called()
+            replay_dispatcher.collect_reset_evidence.assert_not_called()
+
+            assert assert_interrupted_database_state() == original_execution_id
+
+            assert dispatcher.execute.call_count == 3
+
+            return
 
         execution_id = service.run(
             attempt_id=attempt_id,
