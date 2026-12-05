@@ -26,8 +26,8 @@ class RemediationExecution(Base):
         UniqueConstraint("remediation_attempt_id"),
         CheckConstraint(
             "status IN ("
-            "'pending', 'running', 'succeeded', "
-            "'failed', 'blocked', 'indeterminate'"
+            "'pending', 'running', 'pending_recovery', "
+            "'succeeded', 'failed', 'blocked', 'indeterminate'"
             ")",
             name="valid_status",
         ),
@@ -70,7 +70,7 @@ class RemediationExecution(Base):
             "AND started_at IS NULL "
             "AND finished_at IS NULL) "
             "OR "
-            "(status = 'running' "
+            "(status IN ('running', 'pending_recovery') "
             "AND started_at IS NOT NULL "
             "AND finished_at IS NULL) "
             "OR "
@@ -92,7 +92,9 @@ class RemediationExecution(Base):
         ),
         CheckConstraint(
             "("
-            "status IN ('pending', 'running', 'succeeded') "
+            "status IN ("
+            "'pending', 'running', 'pending_recovery', 'succeeded'"
+            ") "
             "AND error_code IS NULL"
             ") "
             "OR "
@@ -110,6 +112,33 @@ class RemediationExecution(Base):
             "AND verification_result IS NULL"
             ")",
             name="pending_requires_empty_results",
+        ),
+        CheckConstraint(
+            "("
+            "status <> 'pending_recovery' "
+            "OR ("
+            "acknowledgement_received_at IS NOT NULL "
+            "AND verification_result IS NULL"
+            ")"
+            ") "
+            "AND ("
+            "acknowledgement_received_at IS NULL "
+            "OR ("
+            "status IN ("
+            "'pending_recovery', 'succeeded', 'indeterminate'"
+            ") "
+            "AND changes_state IS TRUE "
+            "AND requires_approval IS TRUE "
+            "AND approval_id IS NOT NULL "
+            "AND started_at IS NOT NULL "
+            "AND acknowledgement_received_at >= started_at "
+            "AND ("
+            "finished_at IS NULL "
+            "OR finished_at >= acknowledgement_received_at"
+            ")"
+            ")"
+            ")",
+            name="valid_recovery_context",
         ),
     )
 
@@ -203,6 +232,10 @@ class RemediationExecution(Base):
     )
 
     finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    acknowledgement_received_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
