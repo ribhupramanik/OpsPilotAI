@@ -7683,14 +7683,221 @@ def test_execution_service_persists_reset_intent(
                 outcome="rollback",
             )
 
-            attempt_completion(
-                finished_at=successful_finalization_at,
-                outcome=(
-                    "commit_ack_lost"
-                    if scenario == "reset_result_commit_ack_lost"
-                    else "success"
-                ),
-            )
+            def assert_concurrent_recovery_completion():
+                verification_barrier = Barrier(2)
+                transaction_barrier = Barrier(2)
+
+                blocking_observed = Event()
+
+                transaction_pids = []
+
+                def finalize_with_contention(
+                    repository,
+                    identity,
+                    **kwargs,
+                ):
+                    assert identity == execution_identity
+
+                    assert kwargs["expected_context"] == context
+
+                    assert kwargs["evidence"] == verified_evidence
+
+                    backend_pid = repository._session.scalar(
+                        text("SELECT pg_backend_pid()"),
+                    )
+
+                    assert isinstance(backend_pid, int)
+
+                    transaction_pids.append(backend_pid)
+
+                    transaction_barrier.wait(timeout=15)
+
+                    assert len(transaction_pids) == 2
+
+                    assert len(set(transaction_pids)) == 2
+
+                    other_pid = next(
+                        pid for pid in transaction_pids if pid != backend_pid
+                    )
+
+                    original_finalize(
+                        repository,
+                        identity,
+                        **kwargs,
+                    )
+
+                    transaction_execution = repository._session.get(
+                        RemediationExecution,
+                        identity,
+                    )
+
+                    assert transaction_execution is not None
+
+                    assert snapshot_record(
+                        transaction_execution,
+                    ) == expected_terminal_snapshot(
+                        successful_finalization_at,
+                    )
+
+                    deadline = monotonic() + 10
+
+                    with session_scope(
+                        recovery_factory,
+                    ) as observer:
+                        while monotonic() < deadline:
+                            blockers = observer.scalar(
+                                text("SELECT pg_blocking_pids(:pid)"),
+                                {"pid": other_pid},
+                            )
+
+                            if backend_pid in blockers:
+                                blocking_observed.set()
+
+                                break
+
+                            sleep(0.02)
+
+                        assert blocking_observed.is_set(), (
+                            "Concurrent finalizer did not wait "
+                            "for the winning transaction"
+                        )
+
+                        visible_execution = observer.get(
+                            RemediationExecution,
+                            identity,
+                        )
+
+                        assert visible_execution is not None
+
+                        assert (
+                            snapshot_record(
+                                visible_execution,
+                            )
+                            == original_execution
+                        )
+
+                def complete_in_worker():
+                    worker_clock = Mock(
+                        side_effect=[
+                            first_query_at,
+                            verification_completed_at,
+                            successful_finalization_at,
+                        ],
+                    )
+
+                    worker_dispatcher = Mock(
+                        spec=ActionDispatcher,
+                    )
+
+                    worker_service = ExecutionService(
+                        session_factory=create_session_factory(
+                            engine,
+                        ),
+                        dispatcher=worker_dispatcher,
+                        clock=worker_clock,
+                    )
+
+                    def verify_in_worker(**kwargs):
+                        assert kwargs == {
+                            "reset_evidence": (context.reset_evidence),
+                            "acknowledged_fault": (context.acknowledged_fault),
+                            "acknowledgement_received_at": (
+                                context.acknowledgement_received_at
+                            ),
+                            "clock": worker_clock,
+                        }
+
+                        verification_barrier.wait(timeout=15)
+
+                        return verified_evidence
+
+                    worker_dispatcher.verify_recovery.side_effect = verify_in_worker
+
+                    try:
+                        result = worker_service.complete_recovery(
+                            execution_id=execution_identity,
+                        )
+
+                    except ExecutionConflictError as error:
+                        assert str(error) == ("Execution is not pending recovery")
+
+                        assert worker_clock.call_count == 2
+
+                        completed = False
+
+                    else:
+                        assert result == verified_evidence
+
+                        assert worker_clock.call_count == 3
+
+                        completed = True
+
+                    worker_dispatcher.verify_recovery.assert_called_once_with(
+                        reset_evidence=context.reset_evidence,
+                        acknowledged_fault=context.acknowledged_fault,
+                        acknowledgement_received_at=(
+                            context.acknowledgement_received_at
+                        ),
+                        clock=worker_clock,
+                    )
+
+                    assert len(worker_dispatcher.mock_calls) == 1
+
+                    worker_dispatcher.execute.assert_not_called()
+
+                    worker_dispatcher.get_fault_state.assert_not_called()
+
+                    worker_dispatcher.collect_reset_evidence.assert_not_called()
+
+                    return completed
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        ExecutionRepository,
+                        "finalize_verified_recovery",
+                        finalize_with_contention,
+                    )
+
+                    with ThreadPoolExecutor(
+                        max_workers=2,
+                    ) as executor:
+                        first = executor.submit(
+                            complete_in_worker,
+                        )
+
+                        second = executor.submit(
+                            complete_in_worker,
+                        )
+
+                        results = [
+                            first.result(timeout=30),
+                            second.result(timeout=30),
+                        ]
+
+                assert sorted(results) == [False, True]
+
+                assert blocking_observed.is_set()
+
+                assert engine.pool.checkedout() == 0
+
+                assert_persisted_finalization(
+                    successful_finalization_at,
+                )
+
+                assert dispatcher.execute.call_count == 3
+
+                dispatcher.verify_recovery.assert_not_called()
+
+            if scenario == "reset_result_commit_ack_lost":
+                attempt_completion(
+                    finished_at=successful_finalization_at,
+                    outcome="commit_ack_lost",
+                )
+
+            else:
+                assert scenario == "reset_acknowledged"
+
+                assert_concurrent_recovery_completion()
 
             recovery_dispatcher.reset_mock()
             recovery_clock.reset_mock()
