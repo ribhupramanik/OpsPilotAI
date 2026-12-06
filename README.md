@@ -10,31 +10,31 @@
 ![Alloy](https://img.shields.io/badge/Alloy-1.22.0-F46800)
 ![Grafana](https://img.shields.io/badge/Grafana-13.3.2-F46800)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED)
-![Tests](https://img.shields.io/badge/Tests-203-brightgreen)
+![Regular Tests](https://img.shields.io/badge/Regular%20Tests-2128-brightgreen)
 ![Coverage](https://img.shields.io/badge/Statement%20Coverage-100%25-brightgreen)
 ![Status](https://img.shields.io/badge/Status-In%20Development-orange)
 
 ## Overview
 
-OpsPilotAI is an agentic DevOps incident investigation and remediation system designed to detect operational incidents, collect infrastructure evidence, identify potential root causes, propose remediation strategies, and verify system recovery.
+OpsPilotAI is an agentic DevOps and SRE intelligence system
+designed to detect operational incidents, retrieve infrastructure
+evidence, investigate potential root causes, propose remediation
+plans, enforce human approval and independently verify recovery.
 
-The project aims to combine large language models, agentic workflows, infrastructure observability, and controlled automation to assist DevOps engineers in investigating and resolving operational failures.
+The system combines FastAPI, LangGraph, Groq, PostgreSQL,
+Redis, Prometheus, Loki, Grafana Alloy, Grafana and Docker.
 
-The system is being developed with an emphasis on reliability, security, explainability, human oversight, and test-driven development.
+The backend implements persistent incident management,
+evidence-based AI investigation, policy-controlled remediation
+planning, human approval, conditional sandbox execution and
+durable recovery reconciliation.
 
-The current implementation establishes the backend, persistence,
-migration, coordination, container infrastructure, controlled
-incident simulation, automated workload generation, and
-Prometheus-based metrics, Loki-based log aggregation through Grafana Alloy,
-and Grafana operational visualization required for subsequent agentic workflows.
-All eight long-running infrastructure services have been verified together locally,
-with separate control plane and sandbox networks. Phase 2 implementation is
-complete; final AMD64 CI verification is pending.
+Development prioritizes reliability, explainability, human
+oversight, transaction integrity and incremental test-driven
+development.
 
-The operational sandbox generates reproducible application failures
-and collects measurable evidence through HTTP error rates, request
-latency histograms, service availability, request throughput, and correlated
-structured application logs.
+Phases 1–6 are implemented and locally verified. Phase 7
+will focus on operator-facing API integration and agent evaluation.
 
 ## Current Features
 
@@ -152,20 +152,61 @@ structured application logs.
 - Incremental test-driven development.
 - Enforced 100% application statement coverage.
 
-## Planned Agentic Capabilities
+## Implemented Agentic Capabilities
 
-- Automated infrastructure incident detection.
-- Extend centralized log collection to the control plane where needed.
-- Automated metrics and log evidence retrieval.
-- Time-correlated operational evidence analysis.
-- Multi-step AI-powered incident investigation.
-- Evidence-based root cause analysis.
-- Automated remediation planning.
-- Human approval before remediation execution.
-- Controlled infrastructure remediation.
-- Post-remediation recovery verification.
-- Incident reports and investigation timelines.
-- Agent performance evaluation and benchmarking.
+### Incident Detection and Evidence Collection
+
+- Typed Prometheus and Loki evidence retrieval.
+- Automated operational incident classification.
+- Persistent incident detection and deduplication.
+- Severity escalation and historical incident preservation.
+- Fault identity binding for sandbox investigations.
+
+### Agentic Investigation
+
+- LangGraph-powered multi-step investigation workflows.
+- Provider-independent LLM integration with Groq.
+- Structured hypotheses and evidence references.
+- Bounded investigation tool usage.
+- Persistent investigation reports and failure outcomes.
+
+### Remediation Planning and Human Approval
+
+- Restricted remediation action catalogue.
+- Deterministic policy and risk evaluation.
+- Evidence-linked remediation proposals.
+- Human approval for state-changing actions.
+- Review fingerprints protecting authorization integrity.
+
+### Controlled Execution and Recovery
+
+- Execution-time authorization revalidation.
+- Mandatory diagnostic actions before state changes.
+- Fault instance and generation binding.
+- Fresh pre-reset operational evidence.
+- Durable reset intention persisted before dispatch.
+- Conditional sandbox fault reset.
+- Persistent reset acknowledgement.
+- Independent post-reset recovery verification.
+- Transactional recovery attempt reservation.
+- Durable worker claim tokens and fixed leases.
+- Bounded retry scheduling and failure classification.
+- Expired lease reconciliation.
+- Concurrent worker ownership protection.
+- Atomic execution and recovery attempt settlement.
+- Duplicate execution and reset replay prevention.
+- Immutable settled recovery attempt records, with deletion and truncation protection.
+- Conservative rejection of interrupted executions without
+  persisted reset acknowledgement.
+
+## Planned Capabilities
+
+- Operator-facing execution and recovery APIs.
+- Recovery scheduling integration with the operational runtime.
+- Agent evaluation and benchmarking.
+- Incident and remediation timelines.
+- React-based operator dashboard.
+- Deployment and portfolio demonstration.
 
 ## Technology Stack
 
@@ -199,13 +240,14 @@ structured application logs.
 | Log Query Language | LogQL |
 | Infrastructure Visualization | Grafana OSS 13.3.2 |
 
-### Planned Technologies
+### AI and Agentic Technologies
 
 | Component | Technology |
-| ---------------------------- | ----------------------------------------- |
+| --- | --- |
 | Agentic Workflow | LangGraph |
 | LLM Integration | Groq / Provider-independent LLM interface |
-| Frontend | React and Vite |
+| Structured Validation | Pydantic |
+| Planned Frontend | React and Vite |
 
 ## System Architecture
 
@@ -273,9 +315,9 @@ flowchart TD
 
 PostgreSQL provides durable application persistence, while Redis provides temporary state and coordination primitives.
 
-The FastAPI application and migration service use independent database credentials. The eight long-running services were verified together with the one-shot Alembic migration service. The control plane is not yet connected to observability query APIs; Grafana queries both evidence sources from within the sandbox.
+The FastAPI application and migration service use independent database credentials. The eight long-running services were verified together with the one-shot Alembic migration service. Programmatic evidence retrieval is implemented in the backend. Grafana independently visualizes both evidence sources from within the sandbox.
 
-### Planned Incident Investigation Workflow
+### Incident Investigation and Recovery Workflow
 
 ```mermaid
 flowchart TD
@@ -290,7 +332,7 @@ flowchart TD
     I --> J[Incident Report]
 ```
 
-The incident investigation workflow represents the target architecture. AI-powered investigation, remediation, and recovery workflows will be implemented in subsequent development phases.
+The backend implements investigation, remediation planning, approval, controlled execution and recovery verification. Operator-facing execution APIs and incident timelines remain planned.
 
 ## Project Structure
 
@@ -303,10 +345,19 @@ OpsPilotAI/
 │       └── ci.yml
 ├── backend/
 │   ├── app/
+│   │   ├── agents/
+│   │   ├── incidents/
+│   │   ├── monitoring/
+│   │   ├── observability/
+│   │   ├── remediation/
 │   │   ├── api/
 │   │   │   ├── routes/
 │   │   │   │   ├── health.py
-│   │   │   │   └── readiness.py
+│   │   │   │   ├── readiness.py
+│   │   │   │   ├── incidents.py
+│   │   │   │   ├── investigations.py
+│   │   │   │   ├── remediation.py
+│   │   │   │   └── approvals.py
 │   │   │   ├── dependencies.py
 │   │   │   └── router.py
 │   │   ├── core/
@@ -333,13 +384,20 @@ OpsPilotAI/
 │   │   ├── models/
 │   │   │   ├── __init__.py
 │   │   │   ├── base.py
-│   │   │   └── incident.py
+│   │   │   ├── incident.py
+│   │   │   ├── investigation.py
+│   │   │   ├── remediation.py
+│   │   │   ├── remediation_approval.py
+│   │   │   ├── remediation_execution.py
+│   │   │   ├── remediation_reset_intent.py
+│   │   │   └── remediation_recovery_attempt.py
 │   │   ├── schemas/
 │   │   │   └── health.py
 │   │   └── main.py
 │   ├── migrations/
 │   │   ├── versions/
-│   │   │   └── 0001_create_incidents.py
+│   │   │   ├── 0001_create_incidents.py
+│   │   │   └── ...
 │   │   ├── env.py
 │   │   └── script.py.mako
 │   ├── tests/
@@ -499,6 +557,37 @@ When the Alloy overlay is enabled, the demo writes to `/var/log/opspilot/demo-ap
 
 Grafana uses the `admin` account for initial setup. Configure a strong, unique password in the local `.env` file or shell environment. The password initializes a fresh Grafana database; changing the variable alone does not reset an existing administrator password. Retain the original credentials for persistent deployments, and never commit them.
 
+#### Agent and Operator Configuration
+
+| Variable | Default or Requirement |
+| --- | --- |
+| `GROQ_API_KEY` | Required for live LLM calls |
+| `OPSPILOT_LLM_MODEL` | openai/gpt-oss-20b |
+| `OPSPILOT_LLM_TIMEOUT_SECONDS` | 30 |
+| `OPSPILOT_LLM_MAX_TOKENS` | 4096 |
+| `OPSPILOT_MONITOR_INTERVAL_SECONDS` | 15 |
+| `OPSPILOT_MONITOR_HTTP_TIMEOUT_SECONDS` | 5 |
+| `OPSPILOT_OPERATOR_TOKEN` | Required for protected operator endpoints |
+| `OPSPILOT_OPERATOR_REVIEWER_ID` | Required operator identity |
+
+Generate a strong operator token locally:
+
+```bash
+python -c 'import secrets; print(secrets.token_urlsafe(48))'
+```
+
+Store the token securely in the local environment or `.env` file.
+Set `OPSPILOT_OPERATOR_REVIEWER_ID` to the intended operator identity.
+Protected API requests use `Authorization: Bearer <operator-token>`.
+
+The local backend must have `OPSPILOT_DATABASE_ENABLED=true` and
+valid database application credentials to use persisted incident,
+investigation, remediation and approval endpoints. The default
+standalone API only provides its foundation functionality without
+a configured database.
+
+Actual Groq keys and operator tokens must never be committed.
+
 ### Start the Development Server
 
 ```bash
@@ -515,6 +604,20 @@ The application is available at:
 - OpenAPI schema: http://127.0.0.1:8000/openapi.json
 
 The standalone API remains live without configured infrastructure, but readiness returns HTTP 503 until PostgreSQL connectivity is configured and available.
+
+### Start Incident Monitoring
+
+With PostgreSQL migrations applied, Prometheus and Loki running
+on their local host ports, and valid database application credentials
+configured, run the monitoring process from the backend directory:
+
+```bash
+python -m app.monitoring
+```
+
+The monitor periodically retrieves operational metrics and
+persists detected incidents. Recovery reconciliation is not
+automatically scheduled by this process.
 
 ## Running with Docker
 
@@ -605,7 +708,7 @@ docker compose \
   run --rm --no-deps migrate current
 ```
 
-The initial expected revision is `0001_create_incidents (head)`.
+The current expected revision is `0009_recovery_attempts (head)`.
 
 Do not continue the deployment if a migration command fails.
 
@@ -799,7 +902,7 @@ dc_full run --rm --build --no-deps -T --interactive=false migrate
 dc_full run --rm --no-deps -T --interactive=false migrate current
 ```
 
-Confirm that the migrations succeed and the revision is `0001_create_incidents (head)` before continuing.
+Confirm that the migrations succeed and the revision is `0009_recovery_attempts (head)` before continuing.
 
 ```bash
 dc_full up -d --build --wait api demo-api prometheus loki alloy grafana
@@ -877,7 +980,7 @@ OpsPilotAI uses PostgreSQL 16.16 for durable control plane persistence.
 | `opspilot_migrator` | Schema ownership and database migrations |
 | `opspilot_app` | Restricted application data access |
 
-The application role can read, insert, update, and delete application records but cannot perform administrative operations or modify the application schema.
+The application role has restricted data access and cannot perform administrative operations or modify the application schema. Table constraints and triggers further restrict mutations, including changes to settled recovery attempts and deletion of recovery history.
 
 The API does not receive administrator or migration credentials.
 
@@ -927,6 +1030,8 @@ Database migrations are executed explicitly using `opspilot_migrator` rather tha
 
 ### Initial Incident Model
 
+The following describes the initial migration, not the complete current incident schema. Subsequent migrations extend incident tracking and add investigation, remediation, approval, execution, reset intent and recovery attempt records.
+
 The initial migration, `0001_create_incidents`, creates the `opspilot.incidents` table.
 
 | Field | Database Type | Description |
@@ -958,7 +1063,7 @@ New incidents receive an ORM-generated UUID, a database-generated creation times
 
 Indexes support queries by service and status, and chronological incident retrieval.
 
-The Incident ORM model is implemented and verified against PostgreSQL. Incident detection, public incident-management endpoints, and agentic investigation workflows remain planned.
+The Incident ORM model, incident detection, incident retrieval and agentic investigation workflows are implemented.
 
 ### Offline Migration Inspection
 
@@ -1234,7 +1339,7 @@ Historical metrics persist across Prometheus container recreation, and automated
 - The workload generator executes sequential requests.
 - Prometheus is unauthenticated within the trusted local sandbox.
 - Storage retention size is not a strict filesystem quota.
-- Automated incident detection and agent-based evidence collection remain planned.
+- Automated incident detection and agent-based evidence collection are implemented. Recovery scheduling is not yet integrated into the operational runtime.
 
 ## API Endpoints
 
@@ -1246,6 +1351,18 @@ Historical metrics persist across Prometheus container recreation, and automated
 | GET | `/ready` | Infrastructure dependency readiness |
 | GET | `/docs` | Interactive Swagger documentation |
 | GET | `/openapi.json` | OpenAPI specification |
+| GET | `/incidents` | List persisted incidents |
+| GET | `/incidents/{incident_id}` | Retrieve an incident |
+| POST | `/incidents/{incident_id}/investigations` | Run an AI investigation |
+| GET | `/investigations/{investigation_id}` | Retrieve an investigation |
+| POST | `/investigations/{investigation_id}/remediation-attempts` | Generate a remediation proposal |
+| GET | `/remediation-attempts/{attempt_id}` | Retrieve a remediation attempt |
+| GET | `/remediation-attempts/{attempt_id}/review` | Retrieve review data and authorization fingerprint |
+| POST | `/remediation-attempts/{attempt_id}/approval` | Record a human approval decision |
+
+Incident, investigation, remediation and approval endpoints require
+operator Bearer authentication. Execution and recovery reconciliation
+APIs remain planned for Phase 7.
 
 ### Demo Application Endpoints
 
@@ -1257,8 +1374,10 @@ The demo API is available on host port 8002.
 | GET | `/orders/{order_id}` | Retrieve a synthetic order |
 | GET | `/metrics` | Prometheus metric exposition |
 | POST | `/internal/faults` | Authenticated operational fault configuration |
+| GET | `/internal/faults/state` | Retrieve the current fault identity and generation |
+| POST | `/internal/faults/reset` | Conditionally reset the expected fault generation |
 
-The fault configuration endpoint requires a valid `X-Demo-Fault-Token` header and is disabled when no token is configured. Supported sample order IDs are `1001` and `1002`.
+The internal fault-control endpoints require a valid `X-Demo-Fault-Token` header and are disabled when no token is configured. Supported sample order IDs are `1001` and `1002`.
 
 ### Example Control Plane Health Response
 
@@ -1472,7 +1591,7 @@ The simulated dependency failures are identifiable through the HTTP 503 records;
 - Loki is unauthenticated within the trusted local sandbox and does not have a read-only root filesystem configured.
 - Retention is asynchronous and does not impose a strict disk quota.
 - The integration test uses temporary volumes; Loki persistence across container recreation has not been independently verified.
-- This is not a lossless production logging pipeline. Automated agent-based retrieval remains planned.
+- This is not a lossless production logging pipeline. Programmatic Loki evidence retrieval is implemented.
 
 ## Grafana Operational Dashboard
 
@@ -1540,7 +1659,7 @@ Automated testing also verified authentication, both provisioned data sources, a
 - Grafana is intended for authenticated local HTTP access, not public deployment.
 - The initial admin password is supplied through the environment; existing Grafana storage retains its own credentials.
 - The dashboard uses the sandbox's demo application metrics and logs only.
-- Grafana API proxy endpoints are used for integration testing; the control plane does not yet retrieve evidence programmatically.
+- Grafana API proxy endpoints are used for integration testing; the backend also implements programmatic evidence retrieval.
 - Dashboard persistence across Grafana container recreation has not been independently tested.
 
 ## Complete Infrastructure Integration
@@ -1646,6 +1765,20 @@ The PostgreSQL integration suite verifies:
 - Migration upgrade, downgrade, and re-upgrade.
 - Containerized migration execution.
 - Migration credential isolation.
+- Durable reset intent and acknowledgement persistence.
+- Recovery attempt reservation and concurrent ownership.
+- Retry scheduling and expired lease reconciliation.
+- Atomic recovery settlement and transaction rollback.
+- Lost commit acknowledgement handling.
+- Recovery history preservation during migration operations.
+
+The recovery attempt migration lifecycle test is also verified
+independently against an empty database:
+
+```bash
+OPSPILOT_RUN_POSTGRES_INTEGRATION=1 \
+python -m pytest tests/test_postgres_integration.py::test_recovery_attempt_migration_lifecycle -v
+```
 
 ### Redis Integration Tests
 
@@ -1674,11 +1807,15 @@ The Prometheus integration suite verifies:
 - Elevated HTTP 5xx error-rate and P95 latency measurements.
 - Request throughput and simulated dependency failure measurements.
 - Operational recovery.
+- Live approved execution through the execution service.
+- PostgreSQL reset intent and acknowledgement persistence.
+- Independent verification and atomic claim-based recovery settlement.
+- Duplicate completion rejection and reset replay prevention.
 - Historical metric persistence across container recreation.
 - Resumed metric collection following container recreation.
 - Temporary infrastructure cleanup.
 
-The test uses actual HTTP requests and PromQL queries against an isolated Docker deployment. It includes timed observation windows and takes approximately two and a half minutes in the verified local run.
+The test uses actual HTTP requests and PromQL queries against an isolated Docker deployment. It includes timed observation windows, real PostgreSQL persistence and claim-based recovery settlement. The Phase 6 local run passed in 262.97 seconds.
 
 ### Loki and Alloy Integration Tests
 
@@ -1782,7 +1919,71 @@ The smoke test verifies:
 
 Each execution generates independent temporary credentials and creates a uniquely named Docker Compose project.
 
-### Current Verification Results
+### Phase 6 Verification Results
+
+Verified locally on December 6, 2026.
+
+| Verification | Result |
+| --- | --- |
+| Regular Backend Tests | 2,128 passed |
+| Tests Skipped During Regular Run | 47 |
+| Regular Suite Failures | 0 |
+| Application Statement Coverage | 100% |
+| Covered Application Statements | 3,588/3,588 |
+| PostgreSQL Integration Tests | 40 passed |
+| Live Prometheus and PostgreSQL Recovery Test | 1 passed |
+| Live Recovery Test Duration | 262.97 seconds |
+| Ruff Linting and Formatting | Passed |
+| Python Files Verified by Ruff | 190 |
+
+The regular suite, PostgreSQL suite and live recovery test
+were verified in separate runs.
+
+#### Live Recovery Measurements
+
+| Measurement | Observed Result |
+| --- | --- |
+| Pre-reset Error Rate | 100% |
+| Post-reset Error Rate | 0% |
+| Health Endpoint | Healthy |
+| Availability | 100% |
+| Request Throughput | 4.818 requests/second |
+| P95 Latency | 4.7 milliseconds |
+| Recovery Metric Samples | 12 |
+
+The live integration test verified approved execution, durable
+reset intent, acknowledgement persistence, independent recovery
+verification, claim-based settlement, duplicate completion
+rejection and reset replay prevention.
+
+Investigation and approval records were seeded for the test.
+The execution service, PostgreSQL database, Prometheus queries
+and demo service requests were real.
+
+These measurements describe the controlled local sandbox,
+not production performance guarantees.
+
+### Recovery Policy
+
+| Parameter | Value |
+| --- | --- |
+| Minimum recovery observation period | 75 seconds |
+| Maximum recovery attempts | 5 |
+| Maximum recovery duration | 300 seconds |
+| Recovery attempt lease | Up to 60 seconds |
+| Retry cooldown | 30 seconds |
+| Maximum recovery evidence age | 15 seconds |
+| Minimum recovery metric samples | 8 |
+| Minimum request throughput | 0.2 requests/second |
+| Required availability | 100% |
+| Maximum error rate | Strictly below 10% |
+| Maximum p95 latency | Strictly below 500 milliseconds |
+
+Recovery attempts verify existing reset outcomes; they do not replay
+the state-changing reset operation. Acknowledgement persistence is
+required before claim-based recovery becomes eligible.
+
+### Historical Phase 2 Verification Results
 
 | Verification | Result |
 | --- | --- |
@@ -1810,7 +2011,7 @@ Each execution generates independent temporary credentials and creates a uniquel
 | Linux AMD64 Demo Integration | Verified (CI run #9) |
 | Linux AMD64 Prometheus Integration | CI run #10 passed (previous milestone) |
 | Linux AMD64 Loki and Alloy Integration | CI run #11 passed (previous milestone) |
-| Linux AMD64 Grafana and Full Infrastructure Integration | Final CI verification pending |
+| Linux AMD64 Grafana and Full Infrastructure Integration | Pending at the Phase 2 checkpoint |
 | CI Failure Detection | Verified |
 | PostgreSQL Role Separation | Verified |
 | Migration History Protection | Verified |
@@ -1840,7 +2041,7 @@ Each execution generates independent temporary credentials and creates a uniquel
 | Dependency Consistency (`pip check`) | Passed |
 | Temporary Infrastructure Cleanup | Verified |
 
-On December 1, 2026, the complete local backend suite passed with all six integration flags enabled: 203 passed in 262.96 seconds, no failures or skips, and 550/550 covered application statements. The regular suite separately passed 190 tests with 13 opt-in integration tests skipped. Prometheus CI run #10 and Loki/Alloy CI run #11 passed at earlier milestones. The final Grafana and full infrastructure AMD64 CI run remains pending. Smoke-check totals reflect earlier verified runs.
+On December 1, 2026, the complete local backend suite passed with all six integration flags enabled: 203 passed in 262.96 seconds, no failures or skips, and 550/550 covered application statements. The regular suite separately passed 190 tests with 13 opt-in integration tests skipped. Prometheus CI run #10 and Loki/Alloy CI run #11 passed at earlier milestones. At that milestone, final Grafana and full infrastructure AMD64 CI verification was pending. Smoke-check totals reflect earlier verified runs.
 
 The coverage gate measures application statements under `backend/app`. It does not imply complete branch coverage or coverage of all infrastructure and migration scripts.
 
@@ -1887,7 +2088,7 @@ The workflow consists of two independent jobs.
 - Controlled operational failure and workload credential isolation verification.
 - Prometheus integration testing and operational metric verification (CI run #10 passed).
 - Loki and Alloy integration testing (CI run #11 passed).
-- Grafana and full infrastructure integration testing (`OPSPILOT_RUN_GRAFANA_INTEGRATION=1`); final AMD64 CI verification pending.
+- Grafana and full infrastructure integration testing (`OPSPILOT_RUN_GRAFANA_INTEGRATION=1`). See GitHub Actions for the latest remote verification status.
 
 PostgreSQL, Redis, demo, Prometheus, Loki and Grafana integration suites must run sequentially to avoid conflicts over shared host ports.
 
@@ -1904,6 +2105,8 @@ Current limitations include:
 - Concurrent migration locking has not yet been implemented.
 - Older PostgreSQL volumes may require manual migration schema provisioning.
 - Database downgrades may permanently delete application data.
+- Migration 0009 rejects downgrades that would discard persisted
+  recovery attempt records.
 - Redis is intentionally ephemeral and is not a durable job store.
 - Redis coordination primitives do not yet constitute a complete distributed locking system.
 - Redis authentication traffic is not encrypted within the local Docker network.
@@ -1921,56 +2124,52 @@ Current limitations include:
 - Loki is unauthenticated in the trusted sandbox; retention is not a strict disk quota.
 - Grafana uses local HTTP and environment-based initial administrator credentials; public deployment and production authentication are not configured.
 - Separate Docker network memberships have been verified, but comprehensive network penetration testing has not been performed.
-- Programmatic evidence retrieval by the control plane remains planned.
-- Agentic investigation and remediation workflows have not yet been implemented.
+- Remediation execution is restricted to the controlled demo sandbox.
+- Automatic recovery scheduling is not yet integrated into the runtime.
+- Interrupted resets without durable acknowledgement require manual review.
+- Recovery ownership is enforced by application repositories,
+  PostgreSQL row locking and database constraints. Direct SQL writes
+  that bypass repository validation are outside the application-level
+  ownership protection boundary.
+- Live execution integration uses seeded investigation and approval data.
+- Operator-facing execution and recovery endpoints remain planned.
+- Production deployment and autonomous infrastructure remediation
+  are outside the verified scope.
 
-Future remediation workflows will prioritize restricted execution permissions, explicit human approval, operational evidence, and auditable actions.
+The implemented remediation workflows enforce restricted execution permissions, explicit human approval for state-changing actions, operational evidence and auditable actions.
 
 ## Development Roadmap
 
 | Phase | Description | Status |
-| ------- | ------------------------------------------------ | ----------- |
-| Phase 1 | Project foundation, logging, Docker and CI | Complete |
-| Phase 2 | DevOps infrastructure sandbox | Implemented and locally verified; final CI pending |
-| Phase 3 | Incident detection and evidence collection | Next |
-| Phase 4 | Agentic investigation and root cause analysis | Planned |
-| Phase 5 | Remediation planning and human approval | Planned |
-| Phase 6 | Controlled execution and recovery verification | Planned |
-| Phase 7 | Agent evaluation and benchmarking | Planned |
+| --- | --- | --- |
+| Phase 1 | Backend foundation, logging, Docker and CI | Complete |
+| Phase 2 | DevOps infrastructure and observability | Complete locally |
+| Phase 3 | Incident detection and evidence collection | Complete locally |
+| Phase 4 | Agentic investigation and root cause analysis | Complete locally |
+| Phase 5 | Remediation planning and human approval | Complete locally |
+| Phase 6 | Controlled execution and recovery verification | Complete locally |
+| Phase 7 | Agent evaluation and operator-facing API integration | Next |
 | Phase 8 | Dashboard, deployment and portfolio presentation | Planned |
 
-### Phase 2 — Infrastructure Sandbox
-
-- [x] Infrastructure architecture and security
-- [x] PostgreSQL infrastructure
-- [x] SQLAlchemy integration
-- [x] Alembic database migrations
-- [x] Redis infrastructure
-- [x] Demo application
-- [x] Controlled incident simulation and workload generation
-- [x] Prometheus metrics collection
-- [x] Loki log aggregation with Alloy
-- [x] Grafana dashboards — locally verified
-- [x] Complete infrastructure integration — locally verified
-
-All 11 implementation milestones are complete. Final GitHub Actions verification remains pending.
+Phase 6 includes real PostgreSQL transaction and concurrency
+verification, interrupted recovery reconciliation and a live
+Prometheus-backed recovery integration test.
 
 ## Project Status
 
-OpsPilotAI is currently under active development.
+OpsPilotAI has completed the local implementation and verification
+of its first six development phases.
 
-The application foundation, structured logging system, container infrastructure, PostgreSQL persistence, SQLAlchemy ORM, Alembic migrations, and Redis connectivity have been implemented.
+The backend supports incident detection, agentic investigation,
+policy-controlled remediation planning, human approval, controlled
+sandbox execution and durable recovery verification.
 
-The persistent Incident model provides the initial domain foundation for subsequent incident detection, evidence collection, and investigation workflows.
+The latest regular backend suite passed 2,128 tests with 100%
+application statement coverage. All 40 PostgreSQL integration
+tests and the live recovery integration test passed separately.
 
-The isolated operational sandbox provides authenticated fault simulation, reproducible application failures, automated workload generation, and controlled recovery verification.
+The next milestone is Phase 7: operator-facing API integration,
+agent evaluation and benchmarking.
 
-Prometheus provides automated time-series metric collection, HTTP error-rate measurement, request latency analysis, throughput measurement, and persistent historical evidence. Normal operation, elevated error rates, high latency, simulated dependency failures, and recovery have been verified locally.
-
-Loki and Grafana Alloy provide automatic collection of genuine demo application logs, with original timestamps, normalized paths, severity, request durations and correlation IDs. Grafana visualizes both metrics and logs through a version-controlled, five-panel dashboard with two provisioned data sources.
-
-All eight long-running infrastructure services have been verified together with database migrations, control plane readiness during simulated sandbox failure, and separate network memberships. The complete local backend regression suite passed all 203 tests with 100% application statement coverage (550/550). Phase 2 implementation and local verification are complete; final AMD64 CI verification is pending.
-
-The next milestone is Phase 3: typed Prometheus and Loki evidence retrieval, automated incident detection, classification, persistence and deduplication. No automated incident detection or LLM-powered investigation is implemented yet.
-
-Subsequent development phases will focus on automated incident detection, evidence collection, LangGraph-powered investigation, root cause analysis, remediation planning, human approval, and controlled recovery verification.
+The project remains under active development. Production readiness
+and the latest remote CI results must be evaluated separately.
