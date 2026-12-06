@@ -535,14 +535,21 @@ class RecoveryAttemptRepository:
                 "invalid_recovery_timestamp",
             )
 
-        ExecutionRepository(
+        verification_result = ExecutionRepository(
             self._session,
-        ).finalize_verified_recovery(
+        ).prepare_verified_recovery(
             execution.id,
             expected_context=claim.context,
             evidence=evidence,
             clock=lambda: finished_at,
         )
+
+        execution.status = "succeeded"
+        execution.finished_at = finished_at
+        execution.error_code = None
+        execution.verification_result = verification_result
+
+        self._session.flush()
 
         attempt.status = "succeeded"
         attempt.finished_at = finished_at

@@ -285,14 +285,14 @@ class ExecutionRepository:
 
         self._session.flush()
 
-    def finalize_verified_recovery(
+    def prepare_verified_recovery(
         self,
         execution_id: UUID,
         *,
         expected_context: RecoveryContext,
         evidence: RecoveryEvidence,
         clock: Callable[[], datetime],
-    ) -> None:
+    ) -> dict:
         execution = self._get_for_update(execution_id)
 
         if execution.status != "pending_recovery":
@@ -358,12 +358,7 @@ class ExecutionRepository:
             },
         }
 
-        execution.status = "succeeded"
-        execution.finished_at = finished_at
-        execution.error_code = None
-        execution.verification_result = verification_result
-
-        self._session.flush()
+        return verification_result
 
     def finish(
         self,
@@ -423,6 +418,11 @@ class ExecutionRepository:
             or not error_code.isprintable()
         ):
             raise ValueError("Unsuccessful execution requires a valid error code")
+
+        if execution.status == "pending_recovery":
+            raise ValueError(
+                "Pending recovery requires claim-based reconciliation",
+            )
 
         execution.status = status
         execution.finished_at = finished_at
