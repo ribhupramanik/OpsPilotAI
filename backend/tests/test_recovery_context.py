@@ -3,7 +3,7 @@ from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, call
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     RemediationExecution,
+    RemediationRecoveryAttempt,
     RemediationResetIntent,
 )
 from app.remediation.action_dispatcher import ActionDispatcher
@@ -21,6 +22,10 @@ from app.remediation.execution_repository import (
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import FaultState
+from app.remediation.recovery_attempt_repository import (
+    RecoveryAttemptRepository,
+    RecoveryClaim,
+)
 from app.remediation.recovery_context import (
     RecoveryContext,
     reconstruct_recovery_context,
@@ -3130,3 +3135,698 @@ def test_complete_recovery_propagates_transaction_failure(
     harness.finalization_session.close.assert_called_once_with()
 
     assert_completion_does_not_replay_reset(harness)
+
+
+@pytest.fixture
+def recovery_reservation_harness(
+    execution,
+    intent,
+):
+    session = Mock(spec=Session)
+
+    def get_record(model, identity, **kwargs):
+        assert identity == execution.id
+
+        if model is RemediationExecution:
+            assert kwargs == {
+                "with_for_update": True,
+                "populate_existing": True,
+            }
+
+            return execution
+
+        if model is RemediationResetIntent:
+            assert kwargs == {
+                "populate_existing": True,
+            }
+
+            return intent
+
+        raise AssertionError(f"Unexpected model: {model}")
+
+    session.get.side_effect = get_record
+
+    session.scalars.return_value.all.return_value = []
+
+    context = reconstruct(execution, intent)
+
+    clock = Mock(
+        return_value=(context.recovery_started_at + timedelta(seconds=75)),
+    )
+
+    repository = RecoveryAttemptRepository(
+        session,
+    )
+
+    return SimpleNamespace(
+        session=session,
+        execution=execution,
+        intent=intent,
+        context=context,
+        clock=clock,
+        repository=repository,
+    )
+
+
+def make_historical_recovery_attempt(
+    harness,
+    *,
+    attempt_number=1,
+    started_offset=75,
+    finished_offset=80,
+    status="retry",
+    error_code="recovery_health_check_failed",
+):
+    started_at = harness.context.recovery_started_at + timedelta(seconds=started_offset)
+
+    finished_at = (
+        None
+        if finished_offset is None
+        else harness.context.recovery_started_at + timedelta(seconds=finished_offset)
+    )
+
+    return RemediationRecoveryAttempt(
+        execution_id=harness.execution.id,
+        attempt_number=attempt_number,
+        claim_token=uuid4(),
+        status=status,
+        started_at=started_at,
+        lease_expires_at=(started_at + timedelta(seconds=60)),
+        finished_at=finished_at,
+        error_code=error_code,
+    )
+
+
+def assert_no_recovery_reservation(harness):
+    harness.session.add.assert_not_called()
+
+    harness.session.flush.assert_not_called()
+
+    harness.session.commit.assert_not_called()
+
+    harness.session.rollback.assert_not_called()
+
+    harness.session.delete.assert_not_called()
+
+
+def assert_recovery_reservation_rejected(
+    harness,
+    error_code,
+):
+    with pytest.raises(
+        ExecutionSafetyError,
+        match=error_code,
+    ) as captured:
+        harness.repository.reserve(
+            harness.execution.id,
+            clock=harness.clock,
+        )
+
+    assert captured.value.code == error_code
+
+    assert_no_recovery_reservation(harness)
+
+
+def assert_reserved_recovery_attempt(
+    harness,
+    *,
+    attempt_number,
+    expected_lease_expiry,
+):
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    claim = harness.repository.reserve(
+        harness.execution.id,
+        clock=harness.clock,
+    )
+
+    assert isinstance(claim, RecoveryClaim)
+
+    assert claim.context == harness.context
+
+    assert claim.attempt_number == attempt_number
+
+    assert isinstance(claim.claim_token, UUID)
+
+    assert claim.started_at == (harness.clock.return_value)
+
+    assert claim.lease_expires_at == (expected_lease_expiry)
+
+    harness.session.add.assert_called_once()
+
+    attempt = harness.session.add.call_args.args[0]
+
+    assert isinstance(
+        attempt,
+        RemediationRecoveryAttempt,
+    )
+
+    assert attempt.execution_id == (harness.execution.id)
+
+    assert attempt.attempt_number == (claim.attempt_number)
+
+    assert attempt.claim_token == claim.claim_token
+
+    assert attempt.status == "running"
+
+    assert attempt.started_at == claim.started_at
+
+    assert attempt.lease_expires_at == (claim.lease_expires_at)
+
+    assert attempt.finished_at is None
+
+    assert attempt.error_code is None
+
+    harness.session.flush.assert_called_once_with()
+
+    harness.session.commit.assert_not_called()
+
+    harness.session.rollback.assert_not_called()
+
+    harness.session.delete.assert_not_called()
+
+    harness.clock.assert_called_once_with()
+
+    assert (
+        snapshot_record(
+            harness.execution,
+        )
+        == original_execution
+    )
+
+    assert (
+        snapshot_record(
+            harness.intent,
+        )
+        == original_intent
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        claim.attempt_number = 99
+
+    return claim
+
+
+def test_reserves_first_recovery_attempt(
+    recovery_reservation_harness,
+):
+    harness = recovery_reservation_harness
+
+    assert_reserved_recovery_attempt(
+        harness,
+        attempt_number=1,
+        expected_lease_expiry=(harness.clock.return_value + timedelta(seconds=60)),
+    )
+
+    harness.session.get.assert_has_calls(
+        [
+            call(
+                RemediationExecution,
+                harness.execution.id,
+                with_for_update=True,
+                populate_existing=True,
+            ),
+            call(
+                RemediationResetIntent,
+                harness.execution.id,
+                populate_existing=True,
+            ),
+        ]
+    )
+
+    harness.session.scalars.assert_called_once()
+
+
+def test_recovery_reservation_reads_clock_after_lock(
+    recovery_reservation_harness,
+):
+    harness = recovery_reservation_harness
+
+    def read_clock():
+        harness.session.get.assert_has_calls(
+            [
+                call(
+                    RemediationExecution,
+                    harness.execution.id,
+                    with_for_update=True,
+                    populate_existing=True,
+                ),
+                call(
+                    RemediationResetIntent,
+                    harness.execution.id,
+                    populate_existing=True,
+                ),
+            ]
+        )
+
+        harness.session.scalars.assert_called_once()
+
+        return harness.clock.return_value
+
+    harness.clock.side_effect = read_clock
+
+    assert_reserved_recovery_attempt(
+        harness,
+        attempt_number=1,
+        expected_lease_expiry=(harness.clock.return_value + timedelta(seconds=60)),
+    )
+
+
+def test_recovery_reservation_caps_lease_at_deadline(
+    recovery_reservation_harness,
+):
+    harness = recovery_reservation_harness
+
+    harness.clock.return_value = harness.context.recovery_started_at + timedelta(
+        seconds=290
+    )
+
+    assert_reserved_recovery_attempt(
+        harness,
+        attempt_number=1,
+        expected_lease_expiry=(
+            harness.context.recovery_started_at + timedelta(minutes=5)
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "error_code"),
+    [
+        (0, "recovery_window_incomplete"),
+        (74, "recovery_window_incomplete"),
+        (300, "recovery_deadline_exceeded"),
+        (301, "recovery_deadline_exceeded"),
+    ],
+)
+def test_recovery_reservation_enforces_schedule(
+    recovery_reservation_harness,
+    elapsed,
+    error_code,
+):
+    harness = recovery_reservation_harness
+
+    harness.clock.return_value = harness.context.recovery_started_at + timedelta(
+        seconds=elapsed
+    )
+
+    assert_recovery_reservation_rejected(
+        harness,
+        error_code,
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "error_code"),
+    [
+        (
+            "retry",
+            "recovery_health_check_failed",
+        ),
+        (
+            "interrupted",
+            "recovery_attempt_interrupted",
+        ),
+    ],
+)
+def test_reserves_next_recovery_attempt(
+    recovery_reservation_harness,
+    status,
+    error_code,
+):
+    harness = recovery_reservation_harness
+
+    previous = make_historical_recovery_attempt(
+        harness,
+        status=status,
+        error_code=error_code,
+        finished_offset=(80 if status == "retry" else 135),
+    )
+
+    original = snapshot_record(previous)
+
+    harness.session.scalars.return_value.all.return_value = [
+        previous,
+    ]
+
+    harness.clock.return_value = previous.finished_at + timedelta(seconds=30)
+
+    claim = assert_reserved_recovery_attempt(
+        harness,
+        attempt_number=2,
+        expected_lease_expiry=(harness.clock.return_value + timedelta(seconds=60)),
+    )
+
+    assert claim.claim_token != previous.claim_token
+
+    assert snapshot_record(previous) == original
+
+
+def test_recovery_reservation_enforces_retry_cooldown(
+    recovery_reservation_harness,
+):
+    harness = recovery_reservation_harness
+
+    previous = make_historical_recovery_attempt(
+        harness,
+    )
+
+    harness.session.scalars.return_value.all.return_value = [
+        previous,
+    ]
+
+    harness.clock.return_value = (
+        previous.finished_at + timedelta(seconds=30) - timedelta(microseconds=1)
+    )
+
+    assert_recovery_reservation_rejected(
+        harness,
+        "recovery_retry_not_due",
+    )
+
+
+def test_recovery_reservation_enforces_attempt_budget(
+    recovery_reservation_harness,
+):
+    harness = recovery_reservation_harness
+
+    attempts = [
+        make_historical_recovery_attempt(
+            harness,
+            attempt_number=number,
+            started_offset=75 + (number - 1) * 35,
+            finished_offset=80 + (number - 1) * 35,
+        )
+        for number in range(1, 6)
+    ]
+
+    harness.session.scalars.return_value.all.return_value = attempts
+
+    harness.clock.return_value = harness.context.recovery_started_at + timedelta(
+        seconds=250
+    )
+
+    assert_recovery_reservation_rejected(
+        harness,
+        "recovery_attempts_exhausted",
+    )
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "error_code"),
+    [
+        (
+            90,
+            "recovery_attempt_in_progress",
+        ),
+        (
+            134,
+            "recovery_attempt_in_progress",
+        ),
+        (
+            135,
+            "recovery_attempt_lease_expired",
+        ),
+        (
+            300,
+            "recovery_attempt_lease_expired",
+        ),
+    ],
+)
+def test_recovery_reservation_protects_existing_claim(
+    recovery_reservation_harness,
+    elapsed,
+    error_code,
+):
+    harness = recovery_reservation_harness
+
+    previous = make_historical_recovery_attempt(
+        harness,
+        status="running",
+        finished_offset=None,
+        error_code=None,
+    )
+
+    original = snapshot_record(previous)
+
+    harness.session.scalars.return_value.all.return_value = [
+        previous,
+    ]
+
+    harness.clock.return_value = harness.context.recovery_started_at + timedelta(
+        seconds=elapsed
+    )
+
+    assert_recovery_reservation_rejected(
+        harness,
+        error_code,
+    )
+
+    assert snapshot_record(previous) == original
+
+
+@pytest.mark.parametrize(
+    ("status", "error_code"),
+    [
+        ("succeeded", None),
+        (
+            "indeterminate",
+            "recovery_fault_state_changed",
+        ),
+        (
+            "manual_review",
+            "invalid_recovery_evidence",
+        ),
+    ],
+)
+def test_recovery_reservation_rejects_terminal_history(
+    recovery_reservation_harness,
+    status,
+    error_code,
+):
+    harness = recovery_reservation_harness
+
+    previous = make_historical_recovery_attempt(
+        harness,
+        status=status,
+        error_code=error_code,
+    )
+
+    harness.session.scalars.return_value.all.return_value = [
+        previous,
+    ]
+
+    harness.clock.return_value = previous.finished_at + timedelta(seconds=30)
+
+    assert_recovery_reservation_rejected(
+        harness,
+        "recovery_attempt_history_terminal",
+    )
+
+
+@pytest.mark.parametrize(
+    "history_problem",
+    [
+        "nonsequential_number",
+        "wrong_execution",
+        "premature_start",
+        "invalid_lease",
+        "finish_before_start",
+        "finish_in_future",
+        "duplicate_claim_token",
+        "cooldown_violation",
+        "retry_with_definitive_error",
+    ],
+)
+def test_recovery_reservation_rejects_invalid_history(
+    recovery_reservation_harness,
+    history_problem,
+):
+    harness = recovery_reservation_harness
+
+    previous = make_historical_recovery_attempt(
+        harness,
+    )
+
+    attempts = [previous]
+
+    if history_problem == "nonsequential_number":
+        previous.attempt_number = 2
+
+    elif history_problem == "wrong_execution":
+        previous.execution_id = uuid4()
+
+    elif history_problem == "premature_start":
+        previous.started_at -= timedelta(seconds=1)
+
+    elif history_problem == "invalid_lease":
+        previous.lease_expires_at = previous.started_at
+
+    elif history_problem == "finish_before_start":
+        previous.finished_at = previous.started_at - timedelta(seconds=1)
+
+    elif history_problem == "finish_in_future":
+        previous.finished_at = harness.context.recovery_started_at + timedelta(
+            seconds=250
+        )
+
+    elif history_problem == "duplicate_claim_token":
+        second = make_historical_recovery_attempt(
+            harness,
+            attempt_number=2,
+            started_offset=110,
+            finished_offset=115,
+        )
+
+        second.claim_token = previous.claim_token
+
+        attempts.append(second)
+
+    elif history_problem == "cooldown_violation":
+        second = make_historical_recovery_attempt(
+            harness,
+            attempt_number=2,
+            started_offset=109,
+            finished_offset=114,
+        )
+
+        attempts.append(second)
+
+    else:
+        previous.error_code = "recovery_fault_state_changed"
+
+    harness.session.scalars.return_value.all.return_value = attempts
+
+    harness.clock.return_value = harness.context.recovery_started_at + timedelta(
+        seconds=200
+    )
+
+    assert_recovery_reservation_rejected(
+        harness,
+        "invalid_recovery_attempt_history",
+    )
+
+
+def test_recovery_reservation_rejects_missing_execution(
+    recovery_reservation_harness,
+):
+    harness = recovery_reservation_harness
+
+    harness.session.get.side_effect = None
+
+    harness.session.get.return_value = None
+
+    with pytest.raises(
+        LookupError,
+        match="Execution not found",
+    ):
+        harness.repository.reserve(
+            harness.execution.id,
+            clock=harness.clock,
+        )
+
+    harness.session.scalars.assert_not_called()
+
+    harness.clock.assert_not_called()
+
+    assert_no_recovery_reservation(harness)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "pending",
+        "running",
+        "succeeded",
+        "failed",
+        "blocked",
+        "indeterminate",
+    ],
+)
+def test_recovery_reservation_rejects_ineligible_execution(
+    recovery_reservation_harness,
+    status,
+):
+    harness = recovery_reservation_harness
+
+    harness.execution.status = status
+
+    assert_recovery_reservation_rejected(
+        harness,
+        "execution_not_pending_recovery",
+    )
+
+    harness.session.scalars.assert_not_called()
+
+    harness.clock.assert_not_called()
+
+
+def test_recovery_reservation_rejects_invalid_context(
+    recovery_reservation_harness,
+):
+    harness = recovery_reservation_harness
+
+    harness.intent.fault_generation = 999
+
+    assert_recovery_reservation_rejected(
+        harness,
+        "invalid_recovery_context",
+    )
+
+    harness.session.scalars.assert_not_called()
+
+    harness.clock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "invalid_timestamp",
+    [
+        None,
+        "2026-12-05T07:31:30Z",
+        NOW.replace(tzinfo=None),
+        NOW - timedelta(minutes=1),
+    ],
+)
+def test_recovery_reservation_rejects_invalid_clock(
+    recovery_reservation_harness,
+    invalid_timestamp,
+):
+    harness = recovery_reservation_harness
+
+    harness.clock.return_value = invalid_timestamp
+
+    assert_recovery_reservation_rejected(
+        harness,
+        "invalid_recovery_timestamp",
+    )
+
+
+def test_recovery_reservation_propagates_flush_failure(
+    recovery_reservation_harness,
+):
+    harness = recovery_reservation_harness
+
+    harness.session.flush.side_effect = SQLAlchemyError("Synthetic flush failure")
+
+    with pytest.raises(
+        SQLAlchemyError,
+        match="Synthetic flush failure",
+    ):
+        harness.repository.reserve(
+            harness.execution.id,
+            clock=harness.clock,
+        )
+
+    harness.session.add.assert_called_once()
+
+    harness.session.flush.assert_called_once()
+
+    harness.session.commit.assert_not_called()
+
+    harness.session.rollback.assert_not_called()
