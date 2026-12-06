@@ -88,6 +88,9 @@ from app.remediation.fault_client import (
 )
 from app.remediation.integrity import compute_review_fingerprint
 from app.remediation.planner import RemediationPlanner
+from app.remediation.recovery_attempt_repository import (
+    RecoveryAttemptRepository,
+)
 from app.remediation.recovery_context import (
     reconstruct_recovery_context,
 )
@@ -7350,71 +7353,83 @@ def test_execution_service_persists_reset_intent(
 
             dispatcher.verify_recovery.assert_not_called()
 
-            verification_completed_at = first_query_at + timedelta(seconds=2)
-
-            successful_finalization_at = verification_completed_at + timedelta(
-                seconds=1
-            )
-
-            expected_verification_result = {
-                "status": "verified",
-                "evidence": {
-                    "fault": verified_evidence.fault.model_dump(
-                        mode="json",
-                    ),
-                    "evaluation_time": (verified_evidence.evaluation_time.isoformat()),
-                    "scraped_at": (verified_evidence.scraped_at.isoformat()),
-                    "target_instance": (verified_evidence.target_instance),
-                    "minimum_sample_count": (verified_evidence.minimum_sample_count),
-                    "health_endpoint_ok": True,
-                    "availability": verified_evidence.availability,
-                    "request_rate": verified_evidence.request_rate,
-                    "error_rate_percent": (verified_evidence.error_rate_percent),
-                    "p95_latency_seconds": (verified_evidence.p95_latency_seconds),
-                },
-            }
-
             def snapshot_record(record):
                 return {
                     column.name: getattr(record, column.name)
                     for column in record.__table__.columns
                 }
 
+            def load_attempts(session):
+                return session.scalars(
+                    select(RemediationRecoveryAttempt)
+                    .where(
+                        RemediationRecoveryAttempt.execution_id == execution_identity,
+                    )
+                    .order_by(
+                        RemediationRecoveryAttempt.attempt_number,
+                    ),
+                ).all()
+
+            def read_attempt_history():
+                with session_scope(recovery_factory) as observer:
+                    history = [
+                        snapshot_record(attempt) for attempt in load_attempts(observer)
+                    ]
+
+                assert engine.pool.checkedout() == 0
+
+                return history
+
             with session_scope(recovery_factory) as observer:
-                pending_execution = observer.get(
-                    RemediationExecution,
-                    execution_identity,
-                )
-
-                pending_intent = observer.get(
-                    RemediationResetIntent,
-                    execution_identity,
-                )
-
-                assert pending_execution is not None
-                assert pending_intent is not None
-
                 original_execution = snapshot_record(
-                    pending_execution,
+                    observer.get(
+                        RemediationExecution,
+                        execution_identity,
+                    ),
                 )
 
                 original_intent = snapshot_record(
-                    pending_intent,
+                    observer.get(
+                        RemediationResetIntent,
+                        execution_identity,
+                    ),
                 )
 
-            def expected_terminal_snapshot(finished_at):
+            assert read_attempt_history() == []
+
+            def evidence_for(started_at):
+                return replace(
+                    verified_evidence,
+                    evaluation_time=started_at,
+                    scraped_at=(started_at - timedelta(seconds=5)),
+                )
+
+            def expected_verification_result(evidence):
                 return {
-                    **original_execution,
-                    "status": "succeeded",
-                    "finished_at": finished_at,
-                    "error_code": None,
-                    "verification_result": (expected_verification_result),
+                    "status": "verified",
+                    "evidence": {
+                        "fault": evidence.fault.model_dump(
+                            mode="json",
+                        ),
+                        "evaluation_time": (evidence.evaluation_time.isoformat()),
+                        "scraped_at": (evidence.scraped_at.isoformat()),
+                        "target_instance": evidence.target_instance,
+                        "minimum_sample_count": (evidence.minimum_sample_count),
+                        "health_endpoint_ok": True,
+                        "availability": evidence.availability,
+                        "request_rate": evidence.request_rate,
+                        "error_rate_percent": (evidence.error_rate_percent),
+                        "p95_latency_seconds": (evidence.p95_latency_seconds),
+                    },
                 }
 
-            def assert_persisted_finalization(finished_at):
-                with session_scope(
-                    recovery_factory,
-                ) as observer:
+            def assert_persisted_success(
+                *,
+                evidence,
+                finished_at,
+                attempt_number,
+            ):
+                with session_scope(recovery_factory) as observer:
                     persisted_execution = observer.get(
                         RemediationExecution,
                         execution_identity,
@@ -7426,14 +7441,23 @@ def test_execution_service_persists_reset_intent(
                         execution_identity,
                     )
 
-                    assert persisted_execution is not None
-                    assert persisted_intent is not None
+                    attempts = load_attempts(observer)
+
+                    assert len(attempts) == attempt_number
 
                     assert snapshot_record(
                         persisted_execution,
-                    ) == expected_terminal_snapshot(
-                        finished_at,
-                    )
+                    ) == {
+                        **original_execution,
+                        "status": "succeeded",
+                        "finished_at": finished_at,
+                        "error_code": None,
+                        "verification_result": (
+                            expected_verification_result(
+                                evidence,
+                            )
+                        ),
+                    }
 
                     assert (
                         snapshot_record(
@@ -7442,39 +7466,52 @@ def test_execution_service_persists_reset_intent(
                         == original_intent
                     )
 
+                    assert attempts[-1].status == "succeeded"
+
+                    assert attempts[-1].finished_at == (finished_at)
+
+                    assert attempts[-1].error_code is None
+
                     assert not observer.dirty
 
                 assert engine.pool.checkedout() == 0
 
-            original_finalize = ExecutionRepository.finalize_verified_recovery
+            original_record_success = RecoveryAttemptRepository.record_success
 
             def attempt_completion(
                 *,
-                finished_at,
+                started_at,
+                attempt_number,
                 outcome,
             ):
-                recovery_dispatcher.reset_mock()
+                evidence = evidence_for(started_at)
+
+                completed_at = started_at + timedelta(seconds=2)
+
+                finished_at = started_at + timedelta(seconds=3)
+
+                if outcome == "expired":
+                    finished_at = started_at + timedelta(seconds=11)
+
+                elif outcome == "clock_regression":
+                    finished_at = completed_at - timedelta(microseconds=1)
+
+                history_before = read_attempt_history()
+
+                assert len(history_before) == attempt_number - 1
+
                 recovery_clock.reset_mock()
 
-                def read_completion_clock():
-                    call_count = recovery_clock.call_count
+                recovery_dispatcher.reset_mock()
 
-                    if call_count == 1:
-                        assert engine.pool.checkedout() == 0
+                recovery_clock.side_effect = [
+                    started_at,
+                    completed_at,
+                    finished_at,
+                    finished_at,
+                ]
 
-                        return first_query_at
-
-                    if call_count == 2:
-                        assert engine.pool.checkedout() == 0
-
-                        return verification_completed_at
-
-                    assert call_count == 3
-                    assert engine.pool.checkedout() == 1
-
-                    return finished_at
-
-                recovery_clock.side_effect = read_completion_clock
+                reserved_attempts = []
 
                 def verify_for_completion(**kwargs):
                     assert engine.pool.checkedout() == 0
@@ -7490,108 +7527,124 @@ def test_execution_service_persists_reset_intent(
 
                     assert_pending_context_unchanged()
 
-                    return verified_evidence
+                    history = read_attempt_history()
+
+                    assert len(history) == attempt_number
+
+                    assert history[:-1] == history_before
+
+                    attempt = history[-1]
+
+                    assert attempt["status"] == "running"
+
+                    assert attempt["started_at"] == started_at
+
+                    assert attempt["finished_at"] is None
+
+                    assert attempt["error_code"] is None
+
+                    assert attempt["lease_expires_at"] == min(
+                        started_at + timedelta(seconds=60),
+                        context.recovery_started_at + timedelta(minutes=5),
+                    )
+
+                    reserved_attempts.append(attempt)
+
+                    return evidence
 
                 recovery_dispatcher.verify_recovery.side_effect = verify_for_completion
 
                 with monkeypatch.context() as patch:
 
-                    def observe_finalization(
+                    def observe_settlement(
                         repository,
-                        identity,
                         **kwargs,
                     ):
-                        assert identity == execution_identity
-
-                        assert kwargs["expected_context"] == context
-
-                        assert kwargs["evidence"] == (verified_evidence)
-
-                        original_finalize(
+                        original_record_success(
                             repository,
-                            identity,
                             **kwargs,
                         )
 
-                        transaction_execution = repository._session.get(
+                        transaction = repository._session
+
+                        transaction_execution = transaction.get(
                             RemediationExecution,
-                            identity,
+                            execution_identity,
                         )
 
-                        assert transaction_execution is not None
-
-                        assert snapshot_record(
-                            transaction_execution,
-                        ) == expected_terminal_snapshot(
-                            finished_at,
+                        transaction_attempt = transaction.get(
+                            RemediationRecoveryAttempt,
+                            (
+                                execution_identity,
+                                attempt_number,
+                            ),
                         )
+
+                        assert transaction_execution.status == ("succeeded")
+
+                        assert transaction_attempt.status == ("succeeded")
+
+                        assert transaction_execution.finished_at == (finished_at)
+
+                        assert transaction_attempt.finished_at == (finished_at)
 
                         with session_scope(
                             recovery_factory,
                         ) as observer:
-                            uncommitted_execution = observer.get(
+                            visible_execution = observer.get(
                                 RemediationExecution,
-                                identity,
+                                execution_identity,
                             )
 
-                            unmodified_intent = observer.get(
-                                RemediationResetIntent,
-                                identity,
+                            visible_attempts = load_attempts(
+                                observer,
                             )
-
-                            assert uncommitted_execution is not None
-
-                            assert unmodified_intent is not None
 
                             assert (
                                 snapshot_record(
-                                    uncommitted_execution,
+                                    visible_execution,
                                 )
                                 == original_execution
                             )
 
-                            assert (
-                                snapshot_record(
-                                    unmodified_intent,
-                                )
-                                == original_intent
-                            )
+                            assert [
+                                snapshot_record(attempt) for attempt in visible_attempts
+                            ] == (history_before + reserved_attempts)
 
                         if outcome == "rollback":
                             raise SQLAlchemyError(
-                                "Synthetic recovery finalization rollback"
+                                "Synthetic recovery settlement rollback",
                             )
 
                         if outcome == "commit_ack_lost":
-                            original_commit = repository._session.commit
+                            original_commit = transaction.commit
 
                             def commit_then_interrupt():
                                 original_commit()
 
                                 raise SQLAlchemyError(
-                                    "Synthetic recovery commit acknowledgement lost"
+                                    "Synthetic recovery commit acknowledgement lost",
                                 )
 
                             patch.setattr(
-                                repository._session,
+                                transaction,
                                 "commit",
                                 commit_then_interrupt,
                             )
 
                     patch.setattr(
-                        ExecutionRepository,
-                        "finalize_verified_recovery",
-                        observe_finalization,
+                        RecoveryAttemptRepository,
+                        "record_success",
+                        observe_settlement,
                     )
 
                     if outcome == "expired":
-                        with pytest.raises(
-                            ExecutionSafetyError,
-                            match="recovery_evidence_expired",
-                        ):
+                        assert (
                             recovery_service.complete_recovery(
                                 execution_id=execution_identity,
                             )
+                            == "retry"
+                        )
 
                     elif outcome == "clock_regression":
                         with pytest.raises(
@@ -7605,13 +7658,15 @@ def test_execution_service_persists_reset_intent(
                     elif outcome == "rollback":
                         with pytest.raises(
                             SQLAlchemyError,
-                            match="Synthetic recovery finalization rollback",
+                            match="Synthetic recovery settlement rollback",
                         ):
                             recovery_service.complete_recovery(
                                 execution_id=execution_identity,
                             )
 
-                    elif outcome == "commit_ack_lost":
+                    else:
+                        assert outcome == "commit_ack_lost"
+
                         with pytest.raises(
                             SQLAlchemyError,
                             match="Synthetic recovery commit acknowledgement lost",
@@ -7620,138 +7675,173 @@ def test_execution_service_persists_reset_intent(
                                 execution_id=execution_identity,
                             )
 
-                    else:
-                        assert outcome == "success"
-
-                        result = recovery_service.complete_recovery(
-                            execution_id=execution_identity,
-                        )
-
-                        assert result == verified_evidence
-
-                recovery_dispatcher.verify_recovery.assert_called_once_with(
-                    reset_evidence=context.reset_evidence,
-                    acknowledged_fault=context.acknowledged_fault,
-                    acknowledgement_received_at=(context.acknowledgement_received_at),
-                    clock=recovery_clock,
-                )
+                recovery_dispatcher.verify_recovery.assert_called_once()
 
                 assert len(recovery_dispatcher.mock_calls) == 1
 
-                assert recovery_clock.call_count == 3
+                assert recovery_clock.call_count == (4 if outcome == "expired" else 3)
 
                 assert engine.pool.checkedout() == 0
 
-                if outcome in ("success", "commit_ack_lost"):
-                    assert_persisted_finalization(
-                        finished_at,
-                    )
+                history = read_attempt_history()
 
-                else:
+                assert history[:-1] == history_before
+
+                assert len(history) == attempt_number
+
+                assert len(reserved_attempts) == 1
+
+                if outcome == "expired":
+                    assert history[-1] == {
+                        **reserved_attempts[0],
+                        "status": "retry",
+                        "finished_at": finished_at,
+                        "error_code": ("recovery_evidence_expired"),
+                    }
+
                     assert_pending_context_unchanged()
 
-                    with session_scope(
-                        recovery_factory,
-                    ) as observer:
-                        current_execution = observer.get(
-                            RemediationExecution,
-                            execution_identity,
-                        )
+                elif outcome in (
+                    "rollback",
+                    "clock_regression",
+                ):
+                    assert history[-1] == reserved_attempts[0]
 
-                        current_intent = observer.get(
-                            RemediationResetIntent,
-                            execution_identity,
-                        )
+                    assert_pending_context_unchanged()
 
-                        assert current_execution is not None
-                        assert current_intent is not None
+                else:
+                    assert_persisted_success(
+                        evidence=evidence,
+                        finished_at=finished_at,
+                        attempt_number=attempt_number,
+                    )
 
-                        assert (
-                            snapshot_record(
-                                current_execution,
-                            )
-                            == original_execution
-                        )
+                return history[-1]
 
-                        assert (
-                            snapshot_record(
-                                current_intent,
-                            )
-                            == original_intent
-                        )
+            def reconcile_without_verification(
+                *,
+                evaluation_time,
+                expected_result,
+            ):
+                restarted_dispatcher = Mock(
+                    spec=ActionDispatcher,
+                )
 
-            attempt_completion(
-                finished_at=(
-                    verified_evidence.scraped_at + timedelta(seconds=15, microseconds=1)
-                ),
-                outcome="expired",
-            )
+                restarted_service = ExecutionService(
+                    session_factory=create_session_factory(
+                        engine,
+                    ),
+                    dispatcher=restarted_dispatcher,
+                    clock=Mock(
+                        return_value=evaluation_time,
+                    ),
+                )
 
-            attempt_completion(
-                finished_at=(verification_completed_at - timedelta(microseconds=1)),
-                outcome="clock_regression",
-            )
+                assert (
+                    restarted_service.complete_recovery(
+                        execution_id=execution_identity,
+                    )
+                    == expected_result
+                )
 
-            attempt_completion(
-                finished_at=successful_finalization_at,
-                outcome="rollback",
-            )
+                assert restarted_dispatcher.mock_calls == []
 
-            def assert_concurrent_recovery_completion():
-                verification_barrier = Barrier(2)
-                transaction_barrier = Barrier(2)
+                assert engine.pool.checkedout() == 0
+
+                assert_pending_context_unchanged()
+
+            def reconcile_interruption(attempt):
+                lease_expires_at = attempt["lease_expires_at"]
+
+                history_before = read_attempt_history()
+
+                reconcile_without_verification(
+                    evaluation_time=(lease_expires_at - timedelta(microseconds=1)),
+                    expected_result="in_progress",
+                )
+
+                assert read_attempt_history() == (history_before)
+
+                reconcile_without_verification(
+                    evaluation_time=lease_expires_at,
+                    expected_result="interrupted",
+                )
+
+                history = read_attempt_history()
+
+                assert history[:-1] == history_before[:-1]
+
+                assert history[-1] == {
+                    **attempt,
+                    "status": "interrupted",
+                    "finished_at": lease_expires_at,
+                    "error_code": ("recovery_attempt_interrupted"),
+                }
+
+                reconcile_without_verification(
+                    evaluation_time=(
+                        lease_expires_at
+                        + timedelta(seconds=30)
+                        - timedelta(microseconds=1)
+                    ),
+                    expected_result="waiting_for_retry",
+                )
+
+                assert read_attempt_history() == history
+
+                return lease_expires_at + timedelta(seconds=30)
+
+            def assert_concurrent_recovery_completion(
+                *,
+                started_at,
+                attempt_number,
+            ):
+                evidence = evidence_for(started_at)
+
+                completed_at = started_at + timedelta(seconds=2)
+
+                finished_at = started_at + timedelta(seconds=3)
+
+                history_before = read_attempt_history()
+
+                reservation_barrier = Barrier(2)
+
+                competing_worker_finished = Event()
 
                 blocking_observed = Event()
 
-                transaction_pids = []
+                reservation_pids = []
 
-                def finalize_with_contention(
+                original_reserve = RecoveryAttemptRepository.reserve
+
+                def reserve_with_contention(
                     repository,
                     identity,
                     **kwargs,
                 ):
                     assert identity == execution_identity
 
-                    assert kwargs["expected_context"] == context
-
-                    assert kwargs["evidence"] == verified_evidence
-
                     backend_pid = repository._session.scalar(
                         text("SELECT pg_backend_pid()"),
                     )
 
-                    assert isinstance(backend_pid, int)
+                    reservation_pids.append(backend_pid)
 
-                    transaction_pids.append(backend_pid)
+                    reservation_barrier.wait(timeout=15)
 
-                    transaction_barrier.wait(timeout=15)
-
-                    assert len(transaction_pids) == 2
-
-                    assert len(set(transaction_pids)) == 2
+                    assert len(set(reservation_pids)) == 2
 
                     other_pid = next(
-                        pid for pid in transaction_pids if pid != backend_pid
+                        pid for pid in reservation_pids if pid != backend_pid
                     )
 
-                    original_finalize(
+                    claim = original_reserve(
                         repository,
                         identity,
                         **kwargs,
                     )
 
-                    transaction_execution = repository._session.get(
-                        RemediationExecution,
-                        identity,
-                    )
-
-                    assert transaction_execution is not None
-
-                    assert snapshot_record(
-                        transaction_execution,
-                    ) == expected_terminal_snapshot(
-                        successful_finalization_at,
-                    )
+                    assert claim.attempt_number == (attempt_number)
 
                     deadline = monotonic() + 10
 
@@ -7771,31 +7861,23 @@ def test_execution_service_persists_reset_intent(
 
                             sleep(0.02)
 
-                        assert blocking_observed.is_set(), (
-                            "Concurrent finalizer did not wait "
-                            "for the winning transaction"
-                        )
+                        assert blocking_observed.is_set()
 
-                        visible_execution = observer.get(
-                            RemediationExecution,
-                            identity,
-                        )
-
-                        assert visible_execution is not None
-
-                        assert (
-                            snapshot_record(
-                                visible_execution,
+                        assert [
+                            snapshot_record(attempt)
+                            for attempt in load_attempts(
+                                observer,
                             )
-                            == original_execution
-                        )
+                        ] == history_before
+
+                    return claim
 
                 def complete_in_worker():
                     worker_clock = Mock(
                         side_effect=[
-                            first_query_at,
-                            verification_completed_at,
-                            successful_finalization_at,
+                            started_at,
+                            completed_at,
+                            finished_at,
                         ],
                     )
 
@@ -7821,41 +7903,50 @@ def test_execution_service_persists_reset_intent(
                             "clock": worker_clock,
                         }
 
-                        verification_barrier.wait(timeout=15)
+                        assert competing_worker_finished.wait(
+                            timeout=15,
+                        )
 
-                        return verified_evidence
+                        assert engine.pool.checkedout() == 0
+
+                        history = read_attempt_history()
+
+                        assert history[:-1] == history_before
+
+                        assert len(history) == attempt_number
+
+                        assert history[-1]["status"] == ("running")
+
+                        assert_pending_context_unchanged()
+
+                        return evidence
 
                     worker_dispatcher.verify_recovery.side_effect = verify_in_worker
 
-                    try:
-                        result = worker_service.complete_recovery(
-                            execution_id=execution_identity,
-                        )
+                    result = worker_service.complete_recovery(
+                        execution_id=execution_identity,
+                    )
 
-                    except ExecutionConflictError as error:
-                        assert str(error) == ("Execution is not pending recovery")
+                    if result == "in_progress":
+                        assert worker_dispatcher.mock_calls == []
 
-                        assert worker_clock.call_count == 2
+                        worker_clock.assert_called_once_with()
 
-                        completed = False
+                        competing_worker_finished.set()
 
                     else:
-                        assert result == verified_evidence
+                        assert result == "succeeded"
 
                         assert worker_clock.call_count == 3
 
-                        completed = True
+                        worker_dispatcher.verify_recovery.assert_called_once()
 
-                    worker_dispatcher.verify_recovery.assert_called_once_with(
-                        reset_evidence=context.reset_evidence,
-                        acknowledged_fault=context.acknowledged_fault,
-                        acknowledgement_received_at=(
-                            context.acknowledgement_received_at
-                        ),
-                        clock=worker_clock,
-                    )
-
-                    assert len(worker_dispatcher.mock_calls) == 1
+                        assert (
+                            len(
+                                worker_dispatcher.mock_calls,
+                            )
+                            == 1
+                        )
 
                     worker_dispatcher.execute.assert_not_called()
 
@@ -7863,13 +7954,13 @@ def test_execution_service_persists_reset_intent(
 
                     worker_dispatcher.collect_reset_evidence.assert_not_called()
 
-                    return completed
+                    return result
 
                 with monkeypatch.context() as patch:
                     patch.setattr(
-                        ExecutionRepository,
-                        "finalize_verified_recovery",
-                        finalize_with_contention,
+                        RecoveryAttemptRepository,
+                        "reserve",
+                        reserve_with_contention,
                     )
 
                     with ThreadPoolExecutor(
@@ -7888,32 +7979,110 @@ def test_execution_service_persists_reset_intent(
                             second.result(timeout=30),
                         ]
 
-                assert sorted(results) == [False, True]
+                assert sorted(results) == [
+                    "in_progress",
+                    "succeeded",
+                ]
 
                 assert blocking_observed.is_set()
 
                 assert engine.pool.checkedout() == 0
 
-                assert_persisted_finalization(
-                    successful_finalization_at,
+                assert_persisted_success(
+                    evidence=evidence,
+                    finished_at=finished_at,
+                    attempt_number=attempt_number,
                 )
 
-                assert dispatcher.execute.call_count == 3
+                history = read_attempt_history()
 
-                dispatcher.verify_recovery.assert_not_called()
+                assert history[:-1] == history_before
+
+                assert (
+                    len(
+                        {attempt["claim_token"] for attempt in history},
+                    )
+                    == attempt_number
+                )
+
+                return evidence, finished_at
 
             if scenario == "reset_result_commit_ack_lost":
+                final_attempt_number = 1
+
                 attempt_completion(
-                    finished_at=successful_finalization_at,
+                    started_at=first_query_at,
+                    attempt_number=final_attempt_number,
                     outcome="commit_ack_lost",
                 )
+
+                final_evidence = evidence_for(first_query_at)
+
+                final_finished_at = first_query_at + timedelta(seconds=3)
 
             else:
                 assert scenario == "reset_acknowledged"
 
-                assert_concurrent_recovery_completion()
+                first_attempt = attempt_completion(
+                    started_at=first_query_at,
+                    attempt_number=1,
+                    outcome="expired",
+                )
+
+                second_started_at = first_attempt["finished_at"] + timedelta(seconds=30)
+
+                reconcile_without_verification(
+                    evaluation_time=(second_started_at - timedelta(microseconds=1)),
+                    expected_result="waiting_for_retry",
+                )
+
+                second_attempt = attempt_completion(
+                    started_at=second_started_at,
+                    attempt_number=2,
+                    outcome="clock_regression",
+                )
+
+                third_started_at = reconcile_interruption(
+                    second_attempt,
+                )
+
+                third_attempt = attempt_completion(
+                    started_at=third_started_at,
+                    attempt_number=3,
+                    outcome="rollback",
+                )
+
+                fourth_started_at = reconcile_interruption(
+                    third_attempt,
+                )
+
+                final_attempt_number = 4
+
+                (
+                    final_evidence,
+                    final_finished_at,
+                ) = assert_concurrent_recovery_completion(
+                    started_at=fourth_started_at,
+                    attempt_number=final_attempt_number,
+                )
+
+                history = read_attempt_history()
+
+                assert [attempt["status"] for attempt in history] == [
+                    "retry",
+                    "interrupted",
+                    "interrupted",
+                    "succeeded",
+                ]
+
+                assert final_finished_at < (
+                    context.recovery_started_at + timedelta(minutes=5)
+                )
+
+            final_history = read_attempt_history()
 
             recovery_dispatcher.reset_mock()
+
             recovery_clock.reset_mock()
 
             with pytest.raises(
@@ -7928,8 +8097,12 @@ def test_execution_service_persists_reset_intent(
 
             assert recovery_dispatcher.mock_calls == []
 
-            assert_persisted_finalization(
-                successful_finalization_at,
+            assert read_attempt_history() == final_history
+
+            assert_persisted_success(
+                evidence=final_evidence,
+                finished_at=final_finished_at,
+                attempt_number=final_attempt_number,
             )
 
             assert dispatcher.execute.call_count == 3

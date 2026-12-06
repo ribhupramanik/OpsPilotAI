@@ -2665,111 +2665,186 @@ def test_generic_finish_rejects_state_changing_success(
 
 @pytest.fixture
 def recovery_completion_harness(
-    recovery_verification_harness,
+    successful_settlement_harness,
 ):
-    harness = recovery_verification_harness
+    source = successful_settlement_harness
 
-    harness.finalization_execution = RemediationExecution(
-        **snapshot_record(harness.execution),
-    )
+    sessions = [Mock(spec=Session) for _ in range(3)]
 
-    harness.finalization_intent = RemediationResetIntent(
-        **snapshot_record(harness.intent),
-    )
-
-    harness.finalization_session = Mock(spec=Session)
-
-    harness.finalized_at = VERIFICATION_COMPLETED_AT + timedelta(seconds=1)
-
-    def get_finalization_record(model, identity, **kwargs):
-        harness.session.close.assert_called_once_with()
-
-        harness.dispatcher.verify_recovery.assert_called_once()
-
-        assert harness.clock.call_count == 2
-
-        assert identity == harness.execution.id
-
-        records = {
-            RemediationExecution: harness.finalization_execution,
-            RemediationResetIntent: harness.finalization_intent,
-        }
-
-        return records[model]
-
-    harness.finalization_session.get.side_effect = get_finalization_record
-
-    harness.factory.side_effect = [
-        harness.session,
-        harness.finalization_session,
+    executions = [
+        RemediationExecution(
+            **snapshot_record(source.execution),
+        )
+        for _ in sessions
     ]
 
-    original_verifier = harness.dispatcher.verify_recovery.side_effect
+    intents = [
+        RemediationResetIntent(
+            **snapshot_record(source.intent),
+        )
+        for _ in sessions
+    ]
+
+    attempts = [None, None, None]
+
+    def configure_session(index):
+        session = sessions[index]
+
+        def load_record(model, identity, **kwargs):
+            assert identity == source.execution.id
+
+            if model is RemediationExecution:
+                assert kwargs == {
+                    "with_for_update": True,
+                    "populate_existing": True,
+                }
+
+                return executions[index]
+
+            assert model is RemediationResetIntent
+
+            assert kwargs == {
+                "populate_existing": True,
+            }
+
+            return intents[index]
+
+        session.get.side_effect = load_record
+
+        session.scalars.return_value.all.return_value = []
+
+    for index in range(len(sessions)):
+        configure_session(index)
+
+    def commit_reservation():
+        sessions[0].flush.assert_called_once_with()
+
+        attempt = sessions[0].add.call_args.args[0]
+
+        assert attempt.status == "running"
+
+        attempts[0] = attempt
+
+        for index in (1, 2):
+            attempts[index] = RemediationRecoveryAttempt(
+                **snapshot_record(attempt),
+            )
+
+            sessions[index].scalars.return_value.all.return_value = [
+                attempts[index],
+            ]
+
+    sessions[0].commit.side_effect = commit_reservation
+
+    started_at = source.claim.started_at
+
+    completed_at = started_at + timedelta(seconds=3)
+
+    finished_at = started_at + timedelta(seconds=5)
+
+    clock = Mock(
+        side_effect=[
+            started_at,
+            completed_at,
+            finished_at,
+            finished_at + timedelta(seconds=1),
+        ],
+    )
+
+    factory = Mock(
+        side_effect=sessions,
+    )
+
+    dispatcher = Mock(spec=ActionDispatcher)
+
+    service = ExecutionService(
+        session_factory=factory,
+        dispatcher=dispatcher,
+        clock=clock,
+    )
+
+    harness = SimpleNamespace(
+        service=service,
+        execution_id=source.execution.id,
+        context=source.context,
+        sessions=sessions,
+        executions=executions,
+        intents=intents,
+        attempts=attempts,
+        factory=factory,
+        dispatcher=dispatcher,
+        clock=clock,
+        evidence=source.evidence,
+        started_at=started_at,
+        completed_at=completed_at,
+        finished_at=finished_at,
+    )
 
     def verify_without_transaction(**kwargs):
-        harness.factory.assert_called_once_with()
+        sessions[0].commit.assert_called_once_with()
 
-        harness.session.close.assert_called_once_with()
+        sessions[0].close.assert_called_once_with()
 
-        harness.finalization_session.get.assert_not_called()
+        assert factory.call_count == 1
 
-        return original_verifier(**kwargs)
+        assert kwargs == {
+            "reset_evidence": (source.context.reset_evidence),
+            "acknowledged_fault": (source.context.acknowledged_fault),
+            "acknowledgement_received_at": (source.context.acknowledgement_received_at),
+            "clock": clock,
+        }
 
-    harness.dispatcher.verify_recovery.side_effect = verify_without_transaction
+        return harness.evidence
 
-    def read_completion_clock():
-        harness.session.close.assert_called_once_with()
+    dispatcher.verify_recovery.side_effect = verify_without_transaction
 
-        if harness.factory.call_count == 1:
-            return harness.clock.return_value
+    original_execution = snapshot_record(
+        executions[0],
+    )
 
-        assert harness.factory.call_count == 2
+    original_intents = [snapshot_record(intent) for intent in intents]
 
-        assert_completion_records_loaded(harness)
+    yield harness
 
-        harness.finalization_session.commit.assert_not_called()
+    dispatcher.execute.assert_not_called()
 
-        return harness.finalized_at
+    dispatcher.get_fault_state.assert_not_called()
 
-    harness.clock.side_effect = read_completion_clock
+    dispatcher.collect_reset_evidence.assert_not_called()
 
-    return harness
+    assert (
+        snapshot_record(
+            executions[0],
+        )
+        == original_execution
+    )
+
+    assert (
+        snapshot_record(
+            intents[0],
+        )
+        == original_intents[0]
+    )
 
 
 def complete_recovery(harness):
     return harness.service.complete_recovery(
-        execution_id=harness.execution.id,
+        execution_id=harness.execution_id,
     )
 
 
-def assert_completion_records_loaded(harness):
-    assert harness.finalization_session.get.call_args_list == [
-        call(
-            RemediationExecution,
-            harness.execution.id,
-            with_for_update=True,
-            populate_existing=True,
-        ),
-        call(
-            RemediationResetIntent,
-            harness.execution.id,
-            populate_existing=True,
-        ),
-    ]
+def assert_completion_reservation_committed(harness):
+    reservation = harness.sessions[0]
 
+    reservation.commit.assert_called_once_with()
 
-def assert_completion_does_not_replay_reset(harness):
-    harness.dispatcher.execute.assert_not_called()
+    reservation.close.assert_called_once_with()
 
-    harness.dispatcher.get_fault_state.assert_not_called()
+    reservation.rollback.assert_not_called()
 
-    harness.dispatcher.collect_reset_evidence.assert_not_called()
+    assert harness.attempts[0].status == "running"
 
-    harness.session.commit.assert_not_called()
-
-    harness.session.flush.assert_not_called()
-
-    harness.session.close.assert_called_once_with()
+    assert harness.attempts[0].finished_at is None
 
 
 def test_complete_recovery_commits_validated_success(
@@ -2777,272 +2852,318 @@ def test_complete_recovery_commits_validated_success(
 ):
     harness = recovery_completion_harness
 
+    settlement = harness.sessions[1]
+
     original_execution = snapshot_record(
-        harness.execution,
+        harness.executions[1],
     )
 
     original_intent = snapshot_record(
-        harness.intent,
+        harness.intents[1],
     )
 
-    evidence = harness.recovery_evidence
+    assert complete_recovery(harness) == "succeeded"
 
-    def verify_commit():
-        harness.finalization_session.flush.assert_called_once_with()
+    assert_completion_reservation_committed(harness)
 
-        assert harness.finalization_execution.status == "succeeded"
+    harness.dispatcher.verify_recovery.assert_called_once()
 
-        assert harness.finalization_execution.finished_at == harness.finalized_at
+    execution = harness.executions[1]
 
-        assert harness.finalization_execution.error_code is None
+    attempt = harness.attempts[1]
 
-        assert (
-            harness.finalization_execution.verification_result["status"] == "verified"
-        )
+    assert execution.status == "succeeded"
 
-        assert harness.finalization_execution.verification_result["evidence"][
-            "fault"
-        ] == evidence.fault.model_dump(mode="json")
+    assert execution.finished_at == harness.finished_at
 
-        harness.finalization_session.close.assert_not_called()
+    assert execution.error_code is None
 
-    harness.finalization_session.commit.side_effect = verify_commit
+    assert execution.verification_result["status"] == "verified"
 
-    result = complete_recovery(harness)
+    assert execution.verification_result["evidence"]["fault"] == (
+        harness.evidence.fault.model_dump(mode="json")
+    )
 
-    assert result == evidence
+    assert execution.action_results == (original_execution["action_results"])
 
-    assert isinstance(result, RecoveryEvidence)
+    assert execution.started_at == (original_execution["started_at"])
 
-    assert harness.factory.call_args_list == [
-        call(),
-        call(),
-    ]
+    assert (
+        execution.acknowledgement_received_at
+        == (original_execution["acknowledgement_received_at"])
+    )
 
-    assert_recovery_records_loaded(harness)
+    assert attempt.status == "succeeded"
 
-    assert_completion_records_loaded(harness)
+    assert attempt.finished_at == harness.finished_at
 
-    assert_independent_verifier_called(harness)
+    assert attempt.error_code is None
 
-    assert harness.clock.call_count == 3
+    assert attempt.claim_token == (harness.attempts[0].claim_token)
 
     assert (
         snapshot_record(
-            harness.execution,
+            harness.intents[1],
+        )
+        == original_intent
+    )
+
+    assert settlement.flush.call_count == 2
+
+    settlement.commit.assert_called_once_with()
+
+    settlement.close.assert_called_once_with()
+
+    settlement.rollback.assert_not_called()
+
+    assert harness.factory.call_count == 2
+
+    assert harness.clock.call_count == 3
+
+    assert harness.sessions[2].mock_calls == []
+
+
+def test_complete_recovery_waits_for_observation_window(
+    recovery_completion_harness,
+):
+    harness = recovery_completion_harness
+
+    harness.clock.side_effect = [
+        harness.context.earliest_verification_at - timedelta(microseconds=1),
+    ]
+
+    assert complete_recovery(harness) == ("waiting_for_window")
+
+    harness.sessions[0].add.assert_not_called()
+
+    harness.sessions[0].flush.assert_not_called()
+
+    harness.sessions[0].commit.assert_not_called()
+
+    harness.sessions[0].close.assert_called_once_with()
+
+    assert harness.factory.call_count == 1
+
+    assert harness.dispatcher.mock_calls == []
+
+
+def test_complete_recovery_settles_verification_failure(
+    recovery_completion_harness,
+):
+    harness = recovery_completion_harness
+
+    harness.dispatcher.verify_recovery.side_effect = ExecutionSafetyError(
+        "recovery_fault_state_changed",
+    )
+
+    harness.clock.side_effect = [
+        harness.started_at,
+        harness.finished_at,
+    ]
+
+    assert complete_recovery(harness) == "indeterminate"
+
+    assert_completion_reservation_committed(harness)
+
+    assert harness.executions[1].status == "indeterminate"
+
+    assert harness.attempts[1].status == "indeterminate"
+
+    assert harness.attempts[1].error_code == ("recovery_fault_state_changed")
+
+    assert harness.executions[1].error_code == (harness.attempts[1].error_code)
+
+    harness.sessions[1].flush.assert_called_once_with()
+
+    harness.sessions[1].commit.assert_called_once_with()
+
+    harness.sessions[1].close.assert_called_once_with()
+
+    assert harness.factory.call_count == 2
+
+    harness.dispatcher.verify_recovery.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "invalid_returned_evidence",
+        "expired_evidence",
+    ],
+)
+def test_complete_recovery_settles_rejected_evidence(
+    recovery_completion_harness,
+    scenario,
+):
+    harness = recovery_completion_harness
+
+    if scenario == "invalid_returned_evidence":
+        harness.evidence = replace(
+            harness.evidence,
+            error_rate_percent=10.0,
+        )
+
+        expected_error = "recovery_error_rate_elevated"
+
+    else:
+        finalized_at = harness.evidence.scraped_at + timedelta(
+            seconds=15,
+            microseconds=1,
+        )
+
+        harness.clock.side_effect = [
+            harness.started_at,
+            harness.completed_at,
+            finalized_at,
+            finalized_at + timedelta(seconds=1),
+        ]
+
+        expected_error = "recovery_evidence_expired"
+
+    original_execution = snapshot_record(
+        harness.executions[1],
+    )
+
+    assert complete_recovery(harness) == "retry"
+
+    assert_completion_reservation_committed(harness)
+
+    assert (
+        snapshot_record(
+            harness.executions[1],
         )
         == original_execution
     )
 
-    assert (
-        snapshot_record(
-            harness.intent,
-        )
-        == original_intent
-    )
+    assert harness.attempts[1].status == "running"
 
-    assert (
-        snapshot_record(
-            harness.finalization_intent,
-        )
-        == original_intent
-    )
+    harness.sessions[1].flush.assert_not_called()
 
-    assert (
-        harness.finalization_execution.action_results
-        == original_execution["action_results"]
-    )
+    harness.sessions[1].commit.assert_not_called()
 
-    assert (
-        harness.finalization_execution.acknowledgement_received_at
-        == original_execution["acknowledgement_received_at"]
-    )
+    harness.sessions[1].rollback.assert_called_once_with()
 
-    assert harness.finalization_execution.started_at == original_execution["started_at"]
+    harness.sessions[1].close.assert_called_once_with()
 
-    harness.finalization_session.flush.assert_called_once_with()
+    assert harness.executions[2].status == "pending_recovery"
 
-    harness.finalization_session.commit.assert_called_once_with()
+    assert harness.attempts[2].status == "retry"
 
-    harness.finalization_session.close.assert_called_once_with()
+    assert harness.attempts[2].error_code == expected_error
 
-    harness.finalization_session.rollback.assert_not_called()
+    harness.sessions[2].flush.assert_called_once_with()
 
-    harness.session.rollback.assert_not_called()
+    harness.sessions[2].commit.assert_called_once_with()
 
-    assert_completion_does_not_replay_reset(harness)
+    harness.sessions[2].close.assert_called_once_with()
+
+    assert harness.factory.call_count == 3
+
+    harness.dispatcher.verify_recovery.assert_called_once()
 
 
 @pytest.mark.parametrize(
     ("scenario", "expected_error"),
     [
         (
-            "premature_verification",
-            "recovery_window_incomplete",
-        ),
-        (
-            "verification_failure",
-            "recovery_fault_state_changed",
-        ),
-        (
-            "invalid_returned_evidence",
-            "recovery_error_rate_elevated",
-        ),
-    ],
-)
-def test_complete_recovery_stops_before_finalization(
-    recovery_completion_harness,
-    scenario,
-    expected_error,
-):
-    harness = recovery_completion_harness
-
-    if scenario == "premature_verification":
-        harness.clock.return_value = VERIFICATION_AT - timedelta(microseconds=1)
-
-    elif scenario == "verification_failure":
-        harness.dispatcher.verify_recovery.side_effect = ExecutionSafetyError(
-            expected_error
-        )
-
-    else:
-        harness.recovery_evidence = replace(
-            harness.recovery_evidence,
-            error_rate_percent=10.0,
-        )
-
-    original_execution = snapshot_record(
-        harness.execution,
-    )
-
-    with pytest.raises(
-        ExecutionSafetyError,
-        match=expected_error,
-    ) as captured:
-        complete_recovery(harness)
-
-    assert captured.value.code == expected_error
-
-    assert (
-        snapshot_record(
-            harness.execution,
-        )
-        == original_execution
-    )
-
-    harness.factory.assert_called_once_with()
-
-    assert harness.finalization_session.mock_calls == []
-
-    if scenario == "premature_verification":
-        assert harness.dispatcher.mock_calls == []
-
-    else:
-        assert_independent_verifier_called(harness)
-
-    assert_completion_does_not_replay_reset(harness)
-
-
-@pytest.mark.parametrize(
-    ("scenario", "expected_exception", "expected_error"),
-    [
-        (
-            "expired_evidence",
-            ExecutionSafetyError,
-            "recovery_evidence_expired",
-        ),
-        (
             "changed_context",
-            ExecutionSafetyError,
-            "recovery_context_changed",
+            "recovery_claim_mismatch",
         ),
         (
             "already_finalized",
-            ExecutionConflictError,
-            "Execution is not pending recovery",
+            "execution_not_pending_recovery",
         ),
     ],
 )
 def test_complete_recovery_rejects_invalid_finalization(
     recovery_completion_harness,
     scenario,
-    expected_exception,
     expected_error,
 ):
     harness = recovery_completion_harness
 
-    if scenario == "expired_evidence":
-        harness.finalized_at = harness.recovery_evidence.scraped_at + timedelta(
-            seconds=15, microseconds=1
-        )
-
-    elif scenario == "changed_context":
-        harness.finalization_intent.evidence_snapshot["request_rate"] = 6.0
+    if scenario == "changed_context":
+        harness.intents[1].evidence_snapshot["request_rate"] = 6.0
 
     else:
-        harness.finalization_execution.status = "succeeded"
+        harness.executions[1].status = "succeeded"
 
     original_execution = snapshot_record(
-        harness.finalization_execution,
+        harness.executions[1],
     )
 
     original_intent = snapshot_record(
-        harness.finalization_intent,
+        harness.intents[1],
     )
 
     with pytest.raises(
-        expected_exception,
+        ExecutionSafetyError,
         match=expected_error,
     ):
         complete_recovery(harness)
 
+    assert_completion_reservation_committed(harness)
+
     assert (
         snapshot_record(
-            harness.finalization_execution,
+            harness.executions[1],
         )
         == original_execution
     )
 
     assert (
         snapshot_record(
-            harness.finalization_intent,
+            harness.intents[1],
         )
         == original_intent
     )
 
+    assert harness.attempts[1].status == "running"
+
+    harness.sessions[1].flush.assert_not_called()
+
+    harness.sessions[1].commit.assert_not_called()
+
+    harness.sessions[1].rollback.assert_called_once_with()
+
+    harness.sessions[1].close.assert_called_once_with()
+
     assert harness.factory.call_count == 2
-
-    assert_independent_verifier_called(harness)
-
-    harness.finalization_session.flush.assert_not_called()
-
-    harness.finalization_session.commit.assert_not_called()
-
-    harness.finalization_session.rollback.assert_called_once_with()
-
-    harness.finalization_session.close.assert_called_once_with()
-
-    assert_completion_does_not_replay_reset(harness)
 
 
 @pytest.mark.parametrize(
-    "finalized_at",
+    "clock_problem",
     [
-        None,
-        VERIFICATION_COMPLETED_AT.replace(tzinfo=None),
-        VERIFICATION_COMPLETED_AT - timedelta(microseconds=1),
+        "missing",
+        "naive",
+        "regression",
     ],
 )
 def test_complete_recovery_rejects_invalid_finalization_clock(
     recovery_completion_harness,
-    finalized_at,
+    clock_problem,
 ):
     harness = recovery_completion_harness
 
-    harness.finalized_at = finalized_at
+    if clock_problem == "missing":
+        finalized_at = None
+
+    elif clock_problem == "naive":
+        finalized_at = harness.finished_at.replace(
+            tzinfo=None,
+        )
+
+    else:
+        finalized_at = harness.completed_at - timedelta(microseconds=1)
+
+    harness.clock.side_effect = [
+        harness.started_at,
+        harness.completed_at,
+        finalized_at,
+    ]
 
     original_execution = snapshot_record(
-        harness.finalization_execution,
+        harness.executions[1],
     )
 
     with pytest.raises(
@@ -3051,30 +3172,28 @@ def test_complete_recovery_rejects_invalid_finalization_clock(
     ):
         complete_recovery(harness)
 
+    assert_completion_reservation_committed(harness)
+
     assert (
         snapshot_record(
-            harness.finalization_execution,
+            harness.executions[1],
         )
         == original_execution
     )
 
+    assert harness.attempts[1].status == "running"
+
+    harness.sessions[1].flush.assert_not_called()
+
+    harness.sessions[1].commit.assert_not_called()
+
+    harness.sessions[1].rollback.assert_called_once_with()
+
+    harness.sessions[1].close.assert_called_once_with()
+
     assert harness.factory.call_count == 2
 
     assert harness.clock.call_count == 3
-
-    assert_completion_records_loaded(harness)
-
-    assert_independent_verifier_called(harness)
-
-    harness.finalization_session.flush.assert_not_called()
-
-    harness.finalization_session.commit.assert_not_called()
-
-    harness.finalization_session.rollback.assert_called_once_with()
-
-    harness.finalization_session.close.assert_called_once_with()
-
-    assert_completion_does_not_replay_reset(harness)
 
 
 @pytest.mark.parametrize(
@@ -3082,6 +3201,7 @@ def test_complete_recovery_rejects_invalid_finalization_clock(
     [
         "get",
         "flush",
+        "second_flush",
         "commit",
     ],
 )
@@ -3091,18 +3211,23 @@ def test_complete_recovery_propagates_transaction_failure(
 ):
     harness = recovery_completion_harness
 
-    original_execution = snapshot_record(
-        harness.execution,
+    settlement = harness.sessions[1]
+
+    error = SQLAlchemyError(
+        "Synthetic recovery completion transaction failure",
     )
 
-    error = SQLAlchemyError("Synthetic recovery completion transaction failure")
+    if failed_operation == "second_flush":
+        settlement.flush.side_effect = [
+            None,
+            error,
+        ]
 
-    operation = getattr(
-        harness.finalization_session,
-        failed_operation,
-    )
-
-    operation.side_effect = error
+    else:
+        getattr(
+            settlement,
+            failed_operation,
+        ).side_effect = error
 
     with pytest.raises(
         SQLAlchemyError,
@@ -3112,34 +3237,32 @@ def test_complete_recovery_propagates_transaction_failure(
 
     assert captured.value is error
 
-    assert (
-        snapshot_record(
-            harness.execution,
-        )
-        == original_execution
-    )
+    assert_completion_reservation_committed(harness)
+
+    if failed_operation == "get":
+        settlement.flush.assert_not_called()
+
+    elif failed_operation == "flush":
+        settlement.flush.assert_called_once_with()
+
+    else:
+        assert settlement.flush.call_count == 2
+
+    if failed_operation == "commit":
+        settlement.commit.assert_called_once_with()
+
+    else:
+        settlement.commit.assert_not_called()
+
+    settlement.rollback.assert_called_once_with()
+
+    settlement.close.assert_called_once_with()
 
     assert harness.factory.call_count == 2
 
-    assert_independent_verifier_called(harness)
+    harness.dispatcher.verify_recovery.assert_called_once()
 
-    if failed_operation == "get":
-        harness.finalization_session.flush.assert_not_called()
-
-    else:
-        harness.finalization_session.flush.assert_called_once_with()
-
-    if failed_operation == "commit":
-        harness.finalization_session.commit.assert_called_once_with()
-
-    else:
-        harness.finalization_session.commit.assert_not_called()
-
-    harness.finalization_session.rollback.assert_called_once_with()
-
-    harness.finalization_session.close.assert_called_once_with()
-
-    assert_completion_does_not_replay_reset(harness)
+    assert harness.sessions[2].mock_calls == []
 
 
 @pytest.fixture
@@ -5261,10 +5384,18 @@ def test_recovery_orchestration_completes_verification(
 
     harness.dispatcher.verify_recovery.assert_called_once()
 
+    settlement_clock = harness.settlement_repository.record_success.call_args.kwargs[
+        "clock"
+    ]
+
+    assert callable(settlement_clock)
+
+    assert settlement_clock is not harness.clock
+
     harness.settlement_repository.record_success.assert_called_once_with(
         claim=harness.claim,
         evidence=harness.evidence,
-        clock=harness.clock,
+        clock=settlement_clock,
     )
 
     harness.settlement_repository.record_failure.assert_not_called()
@@ -5774,10 +5905,18 @@ def test_recovery_orchestration_classifies_final_evidence_rejection(
 
         harness.settlement_session.close.assert_called_once_with()
 
+        settlement_clock = (
+            harness.settlement_repository.record_success.call_args.kwargs["clock"]
+        )
+
+        assert callable(settlement_clock)
+
+        assert settlement_clock is not harness.clock
+
         assert kwargs == {
             "claim": harness.claim,
             "error_code": error_code,
-            "clock": harness.clock,
+            "clock": settlement_clock,
         }
 
         return decision
@@ -5865,3 +6004,109 @@ def test_recovery_orchestration_preserves_final_ownership_rejection(
     assert_reconciliation_never_dispatches_reset(
         harness,
     )
+
+
+@pytest.mark.parametrize(
+    "clock_problem",
+    [
+        "missing",
+        "naive",
+        "regression",
+        "before_evidence",
+    ],
+)
+def test_complete_recovery_rejects_invalid_verification_completion_clock(
+    recovery_completion_harness,
+    clock_problem,
+):
+    harness = recovery_completion_harness
+
+    if clock_problem == "missing":
+        completed_at = None
+
+    elif clock_problem == "naive":
+        completed_at = harness.completed_at.replace(
+            tzinfo=None,
+        )
+
+    elif clock_problem == "regression":
+        completed_at = harness.started_at - timedelta(microseconds=1)
+
+    else:
+        completed_at = harness.evidence.evaluation_time - timedelta(microseconds=1)
+
+    harness.clock.side_effect = [
+        harness.started_at,
+        completed_at,
+    ]
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="invalid_recovery_timestamp",
+    ):
+        complete_recovery(harness)
+
+    assert_completion_reservation_committed(
+        harness,
+    )
+
+    harness.dispatcher.verify_recovery.assert_called_once()
+
+    assert harness.factory.call_count == 1
+
+    assert harness.clock.call_count == 2
+
+    assert harness.sessions[1].mock_calls == []
+
+    assert harness.sessions[2].mock_calls == []
+
+
+def test_complete_recovery_rejects_failure_settlement_clock_regression(
+    recovery_completion_harness,
+):
+    harness = recovery_completion_harness
+
+    harness.evidence = replace(
+        harness.evidence,
+        error_rate_percent=10.0,
+    )
+
+    harness.clock.side_effect = [
+        harness.started_at,
+        harness.completed_at,
+        harness.finished_at,
+        harness.finished_at - timedelta(microseconds=1),
+    ]
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="invalid_recovery_timestamp",
+    ):
+        complete_recovery(harness)
+
+    assert_completion_reservation_committed(
+        harness,
+    )
+
+    for index in (1, 2):
+        session = harness.sessions[index]
+
+        session.flush.assert_not_called()
+
+        session.commit.assert_not_called()
+
+        session.rollback.assert_called_once_with()
+
+        session.close.assert_called_once_with()
+
+        assert harness.executions[index].status == ("pending_recovery")
+
+        assert harness.attempts[index].status == "running"
+
+        assert harness.attempts[index].finished_at is None
+
+    assert harness.factory.call_count == 3
+
+    assert harness.clock.call_count == 4
+
+    harness.dispatcher.verify_recovery.assert_called_once()

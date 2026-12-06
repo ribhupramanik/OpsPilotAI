@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
@@ -12,6 +12,8 @@ from app.remediation.recovery_attempt_repository import (
     RecoveryAttemptRepository,
     RecoveryClaim,
 )
+from app.remediation.recovery_evidence import RecoveryEvidence
+from app.remediation.reset_evidence import _is_aware_datetime
 
 ReconciliationResult = Literal[
     "waiting_for_window",
@@ -59,6 +61,7 @@ class RecoveryReconciliationService:
         *,
         claim: RecoveryClaim,
         error_code: str,
+        clock: Callable[[], datetime],
     ) -> ReconciliationResult:
         with session_scope(
             self._session_factory,
@@ -70,7 +73,7 @@ class RecoveryReconciliationService:
             decision = repository.record_failure(
                 claim=claim,
                 error_code=error_code,
-                clock=self._clock,
+                clock=clock,
             )
 
             session.commit()
@@ -133,6 +136,8 @@ class RecoveryReconciliationService:
 
         context = claim.context
 
+        context = claim.context
+
         try:
             evidence = self._dispatcher.verify_recovery(
                 reset_evidence=context.reset_evidence,
@@ -145,7 +150,49 @@ class RecoveryReconciliationService:
             return self._settle_failure(
                 claim=claim,
                 error_code=error.code,
+                clock=self._clock,
             )
+
+        completed_at = self._clock()
+
+        if not _is_aware_datetime(completed_at) or completed_at.astimezone(
+            UTC
+        ) < claim.started_at.astimezone(UTC):
+            raise ExecutionSafetyError(
+                "invalid_recovery_timestamp",
+            )
+
+        latest_observed_at = completed_at.astimezone(UTC)
+
+        if (
+            isinstance(evidence, RecoveryEvidence)
+            and _is_aware_datetime(evidence.evaluation_time)
+            and evidence.evaluation_time.astimezone(UTC) > latest_observed_at
+        ):
+            raise ExecutionSafetyError(
+                "invalid_recovery_timestamp",
+            )
+
+        def settlement_clock() -> datetime:
+            nonlocal latest_observed_at
+
+            finished_at = self._clock()
+
+            if not _is_aware_datetime(finished_at):
+                raise ExecutionSafetyError(
+                    "invalid_recovery_timestamp",
+                )
+
+            finished_at = finished_at.astimezone(UTC)
+
+            if finished_at < latest_observed_at:
+                raise ExecutionSafetyError(
+                    "invalid_recovery_timestamp",
+                )
+
+            latest_observed_at = finished_at
+
+            return finished_at
 
         try:
             with session_scope(
@@ -158,7 +205,7 @@ class RecoveryReconciliationService:
                 repository.record_success(
                     claim=claim,
                     evidence=evidence,
-                    clock=self._clock,
+                    clock=settlement_clock,
                 )
 
                 session.commit()
@@ -170,6 +217,7 @@ class RecoveryReconciliationService:
             return self._settle_failure(
                 claim=claim,
                 error_code=error.code,
+                clock=settlement_clock,
             )
 
         return "succeeded"
