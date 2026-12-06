@@ -8687,12 +8687,19 @@ def test_recovery_attempt_migration_lifecycle(
             "ck_remediation_recovery_attempts_valid_error_code",
         }
 
+    def read_attempt_history():
+        table = RemediationRecoveryAttempt.__table__
+
         with app_engine.connect() as connection:
-            assert (
+            return (
                 connection.execute(
-                    text("SELECT COUNT(*) FROM opspilot.remediation_recovery_attempts"),
-                ).scalar_one()
-                == 0
+                    select(table).order_by(
+                        table.c.execution_id,
+                        table.c.attempt_number,
+                    ),
+                )
+                .mappings()
+                .all()
             )
 
     try:
@@ -8702,11 +8709,36 @@ def test_recovery_attempt_migration_lifecycle(
 
         assert_revision("0009_recovery_attempts")
 
+        original_history = read_attempt_history()
+
         command.upgrade(config, "head")
 
         assert_recovery_attempt_schema()
 
         assert_revision("0009_recovery_attempts")
+
+        assert read_attempt_history() == original_history
+
+        if original_history:
+            with pytest.raises(DBAPIError) as captured:
+                command.downgrade(
+                    config,
+                    "0008_execution_recovery",
+                )
+
+            assert captured.value.orig.sqlstate == "55000"
+
+            assert "Cannot discard persisted recovery attempt records" in str(
+                captured.value.orig
+            )
+
+            assert_revision("0009_recovery_attempts")
+
+            assert_recovery_attempt_schema()
+
+            assert read_attempt_history() == original_history
+
+            return
 
         command.downgrade(
             config,
@@ -8737,6 +8769,8 @@ def test_recovery_attempt_migration_lifecycle(
         assert_revision("0009_recovery_attempts")
 
         assert_recovery_attempt_schema()
+
+        assert read_attempt_history() == []
 
     finally:
         app_engine.dispose()
