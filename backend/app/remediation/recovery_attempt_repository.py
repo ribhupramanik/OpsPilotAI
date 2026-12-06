@@ -14,8 +14,10 @@ from app.models import (
 )
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.reconciliation_policy import (
+    DEFINITIVE_RECOVERY_ERRORS,
     MAX_RECOVERY_ATTEMPTS,
     MAX_RECOVERY_DURATION,
+    RETRYABLE_RECOVERY_ERRORS,
     RecoveryFailureDecision,
     classify_recovery_failure,
     evaluate_recovery_schedule,
@@ -24,6 +26,7 @@ from app.remediation.recovery_context import (
     RecoveryContext,
     reconstruct_recovery_context,
 )
+from app.remediation.recovery_evidence import RecoveryEvidence
 from app.remediation.reset_evidence import _is_aware_datetime
 
 RECOVERY_ATTEMPT_LEASE = timedelta(seconds=60)
@@ -38,6 +41,24 @@ RECOVERY_SCHEDULE_ERRORS = {
 RETRYABLE_ATTEMPT_STATUSES = (
     "retry",
     "interrupted",
+)
+
+PERSISTABLE_RECOVERY_ERRORS = (
+    RETRYABLE_RECOVERY_ERRORS
+    | DEFINITIVE_RECOVERY_ERRORS
+    | frozenset(
+        {
+            "invalid_recovery_acknowledgement",
+            "invalid_recovery_evidence",
+            "invalid_recovery_timestamp",
+            "invalid_recovery_metrics",
+            "invalid_scrape_evidence",
+            "invalid_recovery_context",
+            "recovery_context_changed",
+            "invalid_recovery_attempt_history",
+            "execution_not_pending_recovery",
+        }
+    )
 )
 
 
@@ -191,12 +212,17 @@ class RecoveryAttemptRepository:
     ) -> None:
         self._session = session
 
-    def reserve(
+    def _load_locked_recovery(
         self,
         execution_id: UUID,
         *,
         clock: Callable[[], datetime],
-    ) -> RecoveryClaim:
+    ) -> tuple[
+        RemediationExecution,
+        RecoveryContext,
+        Sequence[RemediationRecoveryAttempt],
+        datetime,
+    ]:
         execution = self._session.get(
             RemediationExecution,
             execution_id,
@@ -262,6 +288,105 @@ class RecoveryAttemptRepository:
             attempts=attempts,
             evaluation_time=evaluation_time,
         )
+
+        return (
+            execution,
+            context,
+            attempts,
+            evaluation_time,
+        )
+
+    def _require_active_claim(
+        self,
+        *,
+        claim: RecoveryClaim,
+        clock: Callable[[], datetime],
+    ) -> tuple[
+        RemediationExecution,
+        RemediationRecoveryAttempt,
+        datetime,
+    ]:
+        if (
+            not isinstance(claim, RecoveryClaim)
+            or not isinstance(
+                claim.context,
+                RecoveryContext,
+            )
+            or not isinstance(
+                claim.context.execution_id,
+                UUID,
+            )
+            or type(claim.attempt_number) is not int
+            or not isinstance(claim.claim_token, UUID)
+            or not _is_aware_datetime(claim.started_at)
+            or not _is_aware_datetime(
+                claim.lease_expires_at,
+            )
+        ):
+            raise ExecutionSafetyError(
+                "invalid_recovery_claim",
+            )
+
+        (
+            execution,
+            context,
+            attempts,
+            evaluation_time,
+        ) = self._load_locked_recovery(
+            claim.context.execution_id,
+            clock=clock,
+        )
+
+        if not attempts or context != claim.context:
+            raise ExecutionSafetyError(
+                "recovery_claim_mismatch",
+            )
+
+        attempt = attempts[-1]
+
+        if (
+            attempt.attempt_number != claim.attempt_number
+            or attempt.claim_token != claim.claim_token
+            or attempt.started_at != claim.started_at
+            or attempt.lease_expires_at != claim.lease_expires_at
+        ):
+            raise ExecutionSafetyError(
+                "recovery_claim_mismatch",
+            )
+
+        if attempt.status != "running":
+            raise ExecutionSafetyError(
+                "recovery_attempt_not_running",
+            )
+
+        if evaluation_time >= attempt.lease_expires_at:
+            raise ExecutionSafetyError(
+                "recovery_attempt_lease_expired",
+            )
+
+        return (
+            execution,
+            attempt,
+            evaluation_time,
+        )
+
+    def reserve(
+        self,
+        execution_id: UUID,
+        *,
+        clock: Callable[[], datetime],
+    ) -> RecoveryClaim:
+        (
+            _,
+            context,
+            attempts,
+            evaluation_time,
+        ) = self._load_locked_recovery(
+            execution_id,
+            clock=clock,
+        )
+
+        recovery_started_at = context.recovery_started_at.astimezone(UTC)
 
         latest_attempt = attempts[-1] if attempts else None
 
@@ -333,4 +458,51 @@ class RecoveryAttemptRepository:
         error_code: object,
         clock: Callable[[], datetime],
     ) -> RecoveryFailureDecision:
+        (
+            execution,
+            attempt,
+            finished_at,
+        ) = self._require_active_claim(
+            claim=claim,
+            clock=clock,
+        )
+
+        decision = classify_recovery_failure(
+            error_code=error_code,
+        )
+
+        persisted_error = (
+            error_code
+            if type(error_code) is str and error_code in PERSISTABLE_RECOVERY_ERRORS
+            else "unclassified_recovery_failure"
+        )
+
+        attempt.status = decision
+        attempt.finished_at = finished_at
+        attempt.error_code = persisted_error
+
+        if decision != "retry":
+            execution.status = "indeterminate"
+            execution.finished_at = finished_at
+            execution.error_code = persisted_error
+
+        self._session.flush()
+
+        return decision
+
+    def record_success(
+        self,
+        *,
+        claim: RecoveryClaim,
+        evidence: RecoveryEvidence,
+        clock: Callable[[], datetime],
+    ) -> None:
+        raise NotImplementedError
+
+    def reconcile_expired_attempt(
+        self,
+        execution_id: UUID,
+        *,
+        clock: Callable[[], datetime],
+    ) -> None:
         raise NotImplementedError
