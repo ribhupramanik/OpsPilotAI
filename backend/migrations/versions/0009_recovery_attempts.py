@@ -115,6 +115,70 @@ def upgrade() -> None:
         ),
     )
 
+    op.execute(
+        """
+        CREATE FUNCTION opspilot.enforce_recovery_attempt_lifecycle()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            IF TG_OP <> 'UPDATE' THEN
+                RAISE EXCEPTION
+                    'Recovery attempt records cannot be removed'
+                    USING ERRCODE = '55000';
+            END IF;
+
+            IF OLD.status <> 'running' THEN
+                RAISE EXCEPTION
+                    'Completed recovery attempts are immutable'
+                    USING ERRCODE = '55000';
+            END IF;
+
+            IF NEW.execution_id IS DISTINCT FROM OLD.execution_id
+                OR NEW.attempt_number IS DISTINCT FROM OLD.attempt_number
+                OR NEW.claim_token IS DISTINCT FROM OLD.claim_token
+                OR NEW.started_at IS DISTINCT FROM OLD.started_at
+                OR NEW.lease_expires_at IS DISTINCT FROM OLD.lease_expires_at
+            THEN
+                RAISE EXCEPTION
+                    'Recovery attempt ownership and identity are immutable'
+                    USING ERRCODE = '55000';
+            END IF;
+
+            IF NEW.status = 'running' THEN
+                RAISE EXCEPTION
+                    'Recovery attempt must transition to a settled state'
+                    USING ERRCODE = '55000';
+            END IF;
+
+            RETURN NEW;
+        END;
+        $$;
+        """
+    )
+
+    op.execute(
+        """
+        CREATE TRIGGER enforce_recovery_attempt_update
+        BEFORE UPDATE
+        ON opspilot.remediation_recovery_attempts
+        FOR EACH ROW
+        EXECUTE FUNCTION
+            opspilot.enforce_recovery_attempt_lifecycle()
+        """
+    )
+
+    op.execute(
+        """
+        CREATE TRIGGER prevent_recovery_attempt_removal
+        BEFORE DELETE OR TRUNCATE
+        ON opspilot.remediation_recovery_attempts
+        FOR EACH STATEMENT
+        EXECUTE FUNCTION
+            opspilot.enforce_recovery_attempt_lifecycle()
+        """
+    )
+
 
 def downgrade() -> None:
     op.execute(
@@ -147,4 +211,11 @@ def downgrade() -> None:
     op.drop_table(
         TABLE,
         schema=SCHEMA,
+    )
+
+    op.execute(
+        """
+        DROP FUNCTION
+            opspilot.enforce_recovery_attempt_lifecycle()
+        """
     )
