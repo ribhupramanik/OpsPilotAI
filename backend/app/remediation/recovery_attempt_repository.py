@@ -12,6 +12,7 @@ from app.models import (
     RemediationRecoveryAttempt,
     RemediationResetIntent,
 )
+from app.remediation.execution_repository import ExecutionRepository
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.reconciliation_policy import (
     DEFINITIVE_RECOVERY_ERRORS,
@@ -497,7 +498,57 @@ class RecoveryAttemptRepository:
         evidence: RecoveryEvidence,
         clock: Callable[[], datetime],
     ) -> None:
-        raise NotImplementedError
+        (
+            execution,
+            attempt,
+            finished_at,
+        ) = self._require_active_claim(
+            claim=claim,
+            clock=clock,
+        )
+
+        if not isinstance(
+            evidence,
+            RecoveryEvidence,
+        ):
+            raise ExecutionSafetyError(
+                "invalid_recovery_evidence",
+            )
+
+        if not _is_aware_datetime(
+            evidence.evaluation_time,
+        ):
+            raise ExecutionSafetyError(
+                "invalid_recovery_timestamp",
+            )
+
+        started_at = attempt.started_at.astimezone(
+            UTC,
+        )
+
+        earliest_query_time = started_at.replace(
+            microsecond=(started_at.microsecond // 1000 * 1000),
+        )
+
+        if evidence.evaluation_time < earliest_query_time:
+            raise ExecutionSafetyError(
+                "invalid_recovery_timestamp",
+            )
+
+        ExecutionRepository(
+            self._session,
+        ).finalize_verified_recovery(
+            execution.id,
+            expected_context=claim.context,
+            evidence=evidence,
+            clock=lambda: finished_at,
+        )
+
+        attempt.status = "succeeded"
+        attempt.finished_at = finished_at
+        attempt.error_code = None
+
+        self._session.flush()
 
     def reconcile_expired_attempt(
         self,
@@ -505,4 +556,30 @@ class RecoveryAttemptRepository:
         *,
         clock: Callable[[], datetime],
     ) -> None:
-        raise NotImplementedError
+        (
+            _,
+            _,
+            attempts,
+            evaluation_time,
+        ) = self._load_locked_recovery(
+            execution_id,
+            clock=clock,
+        )
+
+        if not attempts or attempts[-1].status != "running":
+            raise ExecutionSafetyError(
+                "recovery_attempt_not_running",
+            )
+
+        attempt = attempts[-1]
+
+        if evaluation_time < attempt.lease_expires_at:
+            raise ExecutionSafetyError(
+                "recovery_attempt_in_progress",
+            )
+
+        attempt.status = "interrupted"
+        attempt.finished_at = evaluation_time
+        attempt.error_code = "recovery_attempt_interrupted"
+
+        self._session.flush()

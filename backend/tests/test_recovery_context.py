@@ -4732,3 +4732,200 @@ def test_recovery_success_settlement_propagates_flush_failure(
     harness.session.commit.assert_not_called()
 
     harness.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "offset",
+    [
+        timedelta(0),
+        timedelta(microseconds=1),
+        timedelta(seconds=30),
+    ],
+)
+def test_recovery_expiry_reconciliation_settles_interruption(
+    recovery_settlement_harness,
+    offset,
+):
+    harness = recovery_settlement_harness
+
+    harness.clock.return_value = harness.claim.lease_expires_at + offset
+
+    original_attempt = snapshot_record(
+        harness.attempt,
+    )
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    harness.repository.reconcile_expired_attempt(
+        harness.execution.id,
+        clock=harness.clock,
+    )
+
+    assert snapshot_record(harness.attempt) == {
+        **original_attempt,
+        "status": "interrupted",
+        "finished_at": harness.clock.return_value,
+        "error_code": "recovery_attempt_interrupted",
+    }
+
+    assert (
+        snapshot_record(
+            harness.execution,
+        )
+        == original_execution
+    )
+
+    assert (
+        snapshot_record(
+            harness.intent,
+        )
+        == original_intent
+    )
+
+    harness.session.flush.assert_called_once_with()
+
+    harness.session.commit.assert_not_called()
+
+    harness.session.rollback.assert_not_called()
+
+    harness.session.add.assert_not_called()
+
+    harness.session.delete.assert_not_called()
+
+    harness.clock.assert_called_once_with()
+
+
+def assert_recovery_expiry_rejected(
+    harness,
+    error_code,
+):
+    original_attempt = snapshot_record(
+        harness.attempt,
+    )
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match=error_code,
+    ) as captured:
+        harness.repository.reconcile_expired_attempt(
+            harness.execution.id,
+            clock=harness.clock,
+        )
+
+    assert captured.value.code == error_code
+
+    assert (
+        snapshot_record(
+            harness.attempt,
+        )
+        == original_attempt
+    )
+
+    assert (
+        snapshot_record(
+            harness.execution,
+        )
+        == original_execution
+    )
+
+    assert (
+        snapshot_record(
+            harness.intent,
+        )
+        == original_intent
+    )
+
+    assert_no_recovery_reservation(harness)
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    [
+        timedelta(microseconds=1),
+        timedelta(seconds=5),
+    ],
+)
+def test_recovery_expiry_reconciliation_preserves_active_worker(
+    recovery_settlement_harness,
+    remaining,
+):
+    harness = recovery_settlement_harness
+
+    harness.clock.return_value = harness.claim.lease_expires_at - remaining
+
+    assert_recovery_expiry_rejected(
+        harness,
+        "recovery_attempt_in_progress",
+    )
+
+
+@pytest.mark.parametrize(
+    "history_problem",
+    [
+        "missing_history",
+        "completed_attempt",
+    ],
+)
+def test_recovery_expiry_reconciliation_requires_running_attempt(
+    recovery_settlement_harness,
+    history_problem,
+):
+    harness = recovery_settlement_harness
+
+    harness.clock.return_value = harness.claim.lease_expires_at
+
+    if history_problem == "missing_history":
+        harness.session.scalars.return_value.all.return_value = []
+
+    else:
+        harness.attempt.status = "retry"
+
+        harness.attempt.finished_at = harness.attempt.started_at + timedelta(seconds=5)
+
+        harness.attempt.error_code = "recovery_health_check_failed"
+
+    assert_recovery_expiry_rejected(
+        harness,
+        "recovery_attempt_not_running",
+    )
+
+
+def test_recovery_expiry_reconciliation_propagates_flush_failure(
+    recovery_settlement_harness,
+):
+    harness = recovery_settlement_harness
+
+    harness.clock.return_value = harness.claim.lease_expires_at
+
+    harness.session.flush.side_effect = SQLAlchemyError(
+        "Synthetic interruption settlement failure",
+    )
+
+    with pytest.raises(
+        SQLAlchemyError,
+        match="Synthetic interruption settlement failure",
+    ):
+        harness.repository.reconcile_expired_attempt(
+            harness.execution.id,
+            clock=harness.clock,
+        )
+
+    harness.session.flush.assert_called_once_with()
+
+    harness.session.commit.assert_not_called()
+
+    harness.session.rollback.assert_not_called()
