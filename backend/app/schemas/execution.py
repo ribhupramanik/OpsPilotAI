@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.remediation.execution_schemas import ExecutionStatus
 from app.remediation.reconciliation_policy import MAX_RECOVERY_ATTEMPTS
+from app.remediation.reconciliation_service import ReconciliationResult
 
 RecoveryAttemptStatus = Literal[
     "running",
@@ -59,3 +60,8 @@ class RecoveryAttemptResponse(BaseModel):
     lease_expires_at: datetime
     finished_at: datetime | None
     error_code: str | None
+
+
+class RecoveryReconciliationResponse(BaseModel):
+    execution_id: UUID
+    result: ReconciliationResult

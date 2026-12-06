@@ -13,21 +13,29 @@ from fastapi import (
 from httpx import Client as HTTPClient
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.agents.tools import InvestigationTools
+from app.api.dependencies import get_database_session
 from app.api.operator_auth import require_operator
 from app.monitoring.runtime import MonitoringSettings
 from app.observability.loki import LokiClient
 from app.observability.metrics import MetricsCollector
 from app.observability.prometheus import PrometheusClient
 from app.remediation.action_dispatcher import ActionDispatcher
+from app.remediation.execution_read_repository import ExecutionReadRepository
 from app.remediation.execution_repository import ExecutionConflictError
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import FaultControlClient
 from app.remediation.fault_config import FaultCaptureSettings
-from app.schemas.execution import ExecutionCreatedResponse
+from app.schemas.execution import (
+    ExecutionCreatedResponse,
+    ExecutionResponse,
+    RecoveryAttemptResponse,
+    RecoveryReconciliationResponse,
+)
 
 router = APIRouter(
     tags=["Execution"],
@@ -181,3 +189,171 @@ def create_execution(
     return ExecutionCreatedResponse(
         execution_id=execution_id,
     )
+
+
+@router.get(
+    "/executions/{execution_id}",
+    response_model=ExecutionResponse,
+)
+def retrieve_execution(
+    execution_id: UUID,
+    response: Response,
+    session: Annotated[
+        Session,
+        Depends(get_database_session),
+    ],
+) -> ExecutionResponse:
+    repository = ExecutionReadRepository(session)
+
+    try:
+        execution = repository.get_execution(
+            execution_id,
+        )
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Execution data unavailable",
+        ) from None
+
+    if execution is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Execution not found",
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return ExecutionResponse.model_validate(
+        execution,
+    )
+
+
+@router.get(
+    "/remediation-attempts/{attempt_id}/execution",
+    response_model=ExecutionResponse,
+)
+def retrieve_execution_for_attempt(
+    attempt_id: UUID,
+    response: Response,
+    session: Annotated[
+        Session,
+        Depends(get_database_session),
+    ],
+) -> ExecutionResponse:
+    repository = ExecutionReadRepository(session)
+
+    try:
+        execution = repository.get_execution_for_attempt(
+            attempt_id,
+        )
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Execution data unavailable",
+        ) from None
+
+    if execution is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Execution not found",
+        )
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return ExecutionResponse.model_validate(
+        execution,
+    )
+
+
+@router.get(
+    "/executions/{execution_id}/recovery-attempts",
+    response_model=list[RecoveryAttemptResponse],
+)
+def retrieve_recovery_attempts(
+    execution_id: UUID,
+    response: Response,
+    session: Annotated[
+        Session,
+        Depends(get_database_session),
+    ],
+) -> list[RecoveryAttemptResponse]:
+    repository = ExecutionReadRepository(session)
+
+    try:
+        attempts = repository.list_recovery_attempts(
+            execution_id,
+        )
+
+    except LookupError:
+        raise HTTPException(
+            status_code=404,
+            detail="Execution not found",
+        ) from None
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Execution data unavailable",
+        ) from None
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return [
+        RecoveryAttemptResponse.model_validate(
+            attempt,
+        )
+        for attempt in attempts
+    ]
+
+
+@router.post(
+    "/executions/{execution_id}/recovery/reconcile",
+    response_model=RecoveryReconciliationResponse,
+)
+def reconcile_execution_recovery(
+    execution_id: UUID,
+    response: Response,
+    service: Annotated[
+        ExecutionService,
+        Depends(get_execution_service),
+    ],
+) -> RecoveryReconciliationResponse:
+    try:
+        result = service.complete_recovery(
+            execution_id=execution_id,
+        )
+
+        reconciliation_response = RecoveryReconciliationResponse(
+            execution_id=execution_id,
+            result=result,
+        )
+
+    except LookupError:
+        raise HTTPException(
+            status_code=404,
+            detail="Execution not found",
+        ) from None
+
+    except ExecutionSafetyError:
+        raise HTTPException(
+            status_code=409,
+            detail="Execution recovery rejected",
+        ) from None
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Execution data unavailable",
+        ) from None
+
+    except ValueError:
+        raise HTTPException(
+            status_code=500,
+            detail="Recovery processing failed",
+        ) from None
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return reconciliation_response
