@@ -14,6 +14,7 @@ from app.models import (
     RemediationRecoveryAttempt,
     RemediationResetIntent,
 )
+from app.remediation import reconciliation_service
 from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_repository import (
     ExecutionConflictError,
@@ -22,6 +23,9 @@ from app.remediation.execution_repository import (
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import FaultState
+from app.remediation.reconciliation_service import (
+    RecoveryReconciliationService,
+)
 from app.remediation.recovery_attempt_repository import (
     RecoveryAttemptRepository,
     RecoveryClaim,
@@ -4929,3 +4933,627 @@ def test_recovery_expiry_reconciliation_propagates_flush_failure(
     harness.session.commit.assert_not_called()
 
     harness.session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("deadline", "recovery_deadline_exceeded"),
+        ("attempts", "recovery_attempts_exhausted"),
+        (
+            "interrupted_deadline",
+            "recovery_deadline_exceeded",
+        ),
+    ],
+)
+def test_recovery_budget_finalizes_execution(
+    recovery_reservation_harness,
+    scenario,
+    expected_error,
+):
+    harness = recovery_reservation_harness
+
+    attempts = []
+
+    elapsed = 300
+
+    if scenario == "attempts":
+        attempts = [
+            make_historical_recovery_attempt(
+                harness,
+                attempt_number=number,
+                started_offset=75 + (number - 1) * 35,
+                finished_offset=80 + (number - 1) * 35,
+            )
+            for number in range(1, 6)
+        ]
+
+        elapsed = 250
+
+    elif scenario == "interrupted_deadline":
+        attempts = [
+            make_historical_recovery_attempt(
+                harness,
+                status="interrupted",
+                finished_offset=300,
+                error_code="recovery_attempt_interrupted",
+            ),
+        ]
+
+    harness.session.scalars.return_value.all.return_value = attempts
+
+    harness.clock.return_value = harness.context.recovery_started_at + timedelta(
+        seconds=elapsed
+    )
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_intent = snapshot_record(
+        harness.intent,
+    )
+
+    original_attempts = [snapshot_record(attempt) for attempt in attempts]
+
+    harness.repository.finalize_exhausted_recovery(
+        harness.execution.id,
+        clock=harness.clock,
+    )
+
+    assert snapshot_record(harness.execution) == {
+        **original_execution,
+        "status": "indeterminate",
+        "finished_at": harness.clock.return_value,
+        "error_code": expected_error,
+    }
+
+    assert (
+        snapshot_record(
+            harness.intent,
+        )
+        == original_intent
+    )
+
+    assert [snapshot_record(attempt) for attempt in attempts] == original_attempts
+
+    harness.session.flush.assert_called_once_with()
+
+    harness.session.commit.assert_not_called()
+
+    harness.session.rollback.assert_not_called()
+
+    harness.session.add.assert_not_called()
+
+    harness.session.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error_code"),
+    [
+        (
+            "observation_window",
+            "recovery_budget_not_exhausted",
+        ),
+        (
+            "eligible",
+            "recovery_budget_not_exhausted",
+        ),
+        (
+            "cooldown",
+            "recovery_budget_not_exhausted",
+        ),
+        (
+            "active_claim",
+            "recovery_attempt_in_progress",
+        ),
+        (
+            "expired_claim",
+            "recovery_attempt_lease_expired",
+        ),
+        (
+            "terminal_history",
+            "recovery_attempt_history_terminal",
+        ),
+    ],
+)
+def test_recovery_budget_rejects_premature_finalization(
+    recovery_reservation_harness,
+    scenario,
+    error_code,
+):
+    harness = recovery_reservation_harness
+
+    attempts = []
+
+    elapsed = 75
+
+    if scenario == "observation_window":
+        elapsed = 74
+
+    elif scenario == "cooldown":
+        attempts = [
+            make_historical_recovery_attempt(
+                harness,
+            ),
+        ]
+
+        elapsed = 90
+
+    elif scenario in (
+        "active_claim",
+        "expired_claim",
+    ):
+        attempts = [
+            make_historical_recovery_attempt(
+                harness,
+                status="running",
+                finished_offset=None,
+                error_code=None,
+            ),
+        ]
+
+        elapsed = 90 if scenario == "active_claim" else 300
+
+    elif scenario == "terminal_history":
+        attempts = [
+            make_historical_recovery_attempt(
+                harness,
+                status="succeeded",
+                error_code=None,
+            ),
+        ]
+
+        elapsed = 300
+
+    harness.session.scalars.return_value.all.return_value = attempts
+
+    harness.clock.return_value = harness.context.recovery_started_at + timedelta(
+        seconds=elapsed
+    )
+
+    original_execution = snapshot_record(
+        harness.execution,
+    )
+
+    original_attempts = [snapshot_record(attempt) for attempt in attempts]
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match=error_code,
+    ) as captured:
+        harness.repository.finalize_exhausted_recovery(
+            harness.execution.id,
+            clock=harness.clock,
+        )
+
+    assert captured.value.code == error_code
+
+    assert (
+        snapshot_record(
+            harness.execution,
+        )
+        == original_execution
+    )
+
+    assert [snapshot_record(attempt) for attempt in attempts] == original_attempts
+
+    assert_no_recovery_reservation(harness)
+
+
+@pytest.fixture
+def reconciliation_service_harness(
+    successful_settlement_harness,
+    monkeypatch,
+):
+    source = successful_settlement_harness
+
+    reservation_session = Mock(spec=Session)
+
+    settlement_session = Mock(spec=Session)
+
+    reservation_repository = Mock(
+        spec=RecoveryAttemptRepository,
+    )
+
+    settlement_repository = Mock(
+        spec=RecoveryAttemptRepository,
+    )
+
+    reservation_repository.reserve.return_value = source.claim
+
+    session_factory = Mock(
+        side_effect=[
+            reservation_session,
+            settlement_session,
+        ],
+    )
+
+    def create_repository(session):
+        if session is reservation_session:
+            return reservation_repository
+
+        assert session is settlement_session
+
+        return settlement_repository
+
+    repository_factory = Mock(
+        side_effect=create_repository,
+    )
+
+    monkeypatch.setattr(
+        reconciliation_service,
+        "RecoveryAttemptRepository",
+        repository_factory,
+        raising=False,
+    )
+
+    dispatcher = Mock(
+        spec=ActionDispatcher,
+    )
+
+    def verify_recovery(**kwargs):
+        reservation_session.commit.assert_called_once_with()
+
+        reservation_session.close.assert_called_once_with()
+
+        settlement_session.commit.assert_not_called()
+
+        assert session_factory.call_count == 1
+
+        assert kwargs == {
+            "reset_evidence": source.context.reset_evidence,
+            "acknowledged_fault": (source.context.acknowledged_fault),
+            "acknowledgement_received_at": (source.context.acknowledgement_received_at),
+            "clock": source.clock,
+        }
+
+        return source.evidence
+
+    dispatcher.verify_recovery.side_effect = verify_recovery
+
+    service = RecoveryReconciliationService(
+        session_factory=session_factory,
+        dispatcher=dispatcher,
+        clock=source.clock,
+    )
+
+    return SimpleNamespace(
+        service=service,
+        execution_id=source.execution.id,
+        claim=source.claim,
+        evidence=source.evidence,
+        clock=source.clock,
+        dispatcher=dispatcher,
+        session_factory=session_factory,
+        repository_factory=repository_factory,
+        reservation_session=reservation_session,
+        settlement_session=settlement_session,
+        reservation_repository=reservation_repository,
+        settlement_repository=settlement_repository,
+    )
+
+
+def assert_reconciliation_never_dispatches_reset(harness):
+    harness.dispatcher.execute.assert_not_called()
+
+    harness.dispatcher.get_fault_state.assert_not_called()
+
+    harness.dispatcher.collect_reset_evidence.assert_not_called()
+
+
+def test_recovery_orchestration_completes_verification(
+    reconciliation_service_harness,
+):
+    harness = reconciliation_service_harness
+
+    result = harness.service.reconcile(
+        harness.execution_id,
+    )
+
+    assert result == "succeeded"
+
+    harness.reservation_repository.reserve.assert_called_once_with(
+        harness.execution_id,
+        clock=harness.clock,
+    )
+
+    harness.dispatcher.verify_recovery.assert_called_once()
+
+    harness.settlement_repository.record_success.assert_called_once_with(
+        claim=harness.claim,
+        evidence=harness.evidence,
+        clock=harness.clock,
+    )
+
+    harness.settlement_repository.record_failure.assert_not_called()
+
+    harness.reservation_session.commit.assert_called_once_with()
+
+    harness.reservation_session.close.assert_called_once_with()
+
+    harness.settlement_session.commit.assert_called_once_with()
+
+    harness.settlement_session.close.assert_called_once_with()
+
+    harness.reservation_session.rollback.assert_not_called()
+
+    harness.settlement_session.rollback.assert_not_called()
+
+    assert harness.session_factory.call_count == 2
+
+    assert_reconciliation_never_dispatches_reset(
+        harness,
+    )
+
+
+@pytest.mark.parametrize(
+    ("error_code", "decision"),
+    [
+        (
+            "recovery_health_check_failed",
+            "retry",
+        ),
+        (
+            "recovery_fault_state_changed",
+            "indeterminate",
+        ),
+        (
+            "invalid_recovery_metrics",
+            "manual_review",
+        ),
+    ],
+)
+def test_recovery_orchestration_settles_verification_failure(
+    reconciliation_service_harness,
+    error_code,
+    decision,
+):
+    harness = reconciliation_service_harness
+
+    def fail_verification(**kwargs):
+        harness.reservation_session.commit.assert_called_once_with()
+
+        harness.reservation_session.close.assert_called_once_with()
+
+        assert harness.session_factory.call_count == 1
+
+        raise ExecutionSafetyError(
+            error_code,
+        )
+
+    harness.dispatcher.verify_recovery.side_effect = fail_verification
+
+    harness.settlement_repository.record_failure.return_value = decision
+
+    result = harness.service.reconcile(
+        harness.execution_id,
+    )
+
+    assert result == decision
+
+    harness.dispatcher.verify_recovery.assert_called_once()
+
+    harness.settlement_repository.record_failure.assert_called_once_with(
+        claim=harness.claim,
+        error_code=error_code,
+        clock=harness.clock,
+    )
+
+    harness.settlement_repository.record_success.assert_not_called()
+
+    harness.settlement_session.commit.assert_called_once_with()
+
+    harness.settlement_session.close.assert_called_once_with()
+
+    harness.reservation_session.rollback.assert_not_called()
+
+    harness.settlement_session.rollback.assert_not_called()
+
+    assert harness.session_factory.call_count == 2
+
+    assert_reconciliation_never_dispatches_reset(
+        harness,
+    )
+
+
+@pytest.mark.parametrize(
+    ("error_code", "expected_result"),
+    [
+        (
+            "recovery_window_incomplete",
+            "waiting_for_window",
+        ),
+        (
+            "recovery_retry_not_due",
+            "waiting_for_retry",
+        ),
+        (
+            "recovery_attempt_in_progress",
+            "in_progress",
+        ),
+        (
+            "recovery_attempt_lease_expired",
+            "interrupted",
+        ),
+        (
+            "recovery_deadline_exceeded",
+            "indeterminate",
+        ),
+        (
+            "recovery_attempts_exhausted",
+            "indeterminate",
+        ),
+    ],
+)
+def test_recovery_orchestration_handles_scheduling_decisions(
+    reconciliation_service_harness,
+    error_code,
+    expected_result,
+):
+    harness = reconciliation_service_harness
+
+    harness.reservation_repository.reserve.side_effect = ExecutionSafetyError(
+        error_code
+    )
+
+    result = harness.service.reconcile(
+        harness.execution_id,
+    )
+
+    assert result == expected_result
+
+    if expected_result == "interrupted":
+        harness.reservation_repository.reconcile_expired_attempt.assert_called_once_with(
+            harness.execution_id,
+            clock=harness.clock,
+        )
+
+        harness.reservation_repository.finalize_exhausted_recovery.assert_not_called()
+
+        harness.reservation_session.commit.assert_called_once_with()
+
+    elif expected_result == "indeterminate":
+        harness.reservation_repository.finalize_exhausted_recovery.assert_called_once_with(
+            harness.execution_id,
+            clock=harness.clock,
+        )
+
+        harness.reservation_repository.reconcile_expired_attempt.assert_not_called()
+
+        harness.reservation_session.commit.assert_called_once_with()
+
+    else:
+        harness.reservation_repository.reconcile_expired_attempt.assert_not_called()
+
+        harness.reservation_repository.finalize_exhausted_recovery.assert_not_called()
+
+        harness.reservation_session.commit.assert_not_called()
+
+    harness.reservation_session.close.assert_called_once_with()
+
+    harness.reservation_session.rollback.assert_not_called()
+
+    assert harness.session_factory.call_count == 1
+
+    assert harness.dispatcher.mock_calls == []
+
+
+def test_recovery_orchestration_propagates_integrity_failure(
+    reconciliation_service_harness,
+):
+    harness = reconciliation_service_harness
+
+    harness.reservation_repository.reserve.side_effect = ExecutionSafetyError(
+        "invalid_recovery_attempt_history",
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match="invalid_recovery_attempt_history",
+    ):
+        harness.service.reconcile(
+            harness.execution_id,
+        )
+
+    harness.reservation_session.rollback.assert_called_once_with()
+
+    harness.reservation_session.close.assert_called_once_with()
+
+    harness.reservation_session.commit.assert_not_called()
+
+    assert harness.session_factory.call_count == 1
+
+    assert harness.dispatcher.mock_calls == []
+
+
+def test_recovery_orchestration_blocks_uncommitted_reservation(
+    reconciliation_service_harness,
+):
+    harness = reconciliation_service_harness
+
+    harness.reservation_session.commit.side_effect = SQLAlchemyError(
+        "Synthetic reservation commit failure",
+    )
+
+    with pytest.raises(
+        SQLAlchemyError,
+        match="Synthetic reservation commit failure",
+    ):
+        harness.service.reconcile(
+            harness.execution_id,
+        )
+
+    harness.reservation_session.rollback.assert_called_once_with()
+
+    harness.reservation_session.close.assert_called_once_with()
+
+    assert harness.session_factory.call_count == 1
+
+    assert harness.dispatcher.mock_calls == []
+
+
+def test_recovery_orchestration_preserves_unknown_interruption(
+    reconciliation_service_harness,
+):
+    harness = reconciliation_service_harness
+
+    harness.dispatcher.verify_recovery.side_effect = RuntimeError(
+        "Synthetic unexpected interruption",
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Synthetic unexpected interruption",
+    ):
+        harness.service.reconcile(
+            harness.execution_id,
+        )
+
+    harness.reservation_session.commit.assert_called_once_with()
+
+    harness.reservation_session.close.assert_called_once_with()
+
+    assert harness.session_factory.call_count == 1
+
+    assert harness.settlement_repository.mock_calls == []
+
+    assert_reconciliation_never_dispatches_reset(
+        harness,
+    )
+
+
+def test_recovery_orchestration_rolls_back_failed_settlement(
+    reconciliation_service_harness,
+):
+    harness = reconciliation_service_harness
+
+    harness.settlement_session.commit.side_effect = SQLAlchemyError(
+        "Synthetic settlement commit failure",
+    )
+
+    with pytest.raises(
+        SQLAlchemyError,
+        match="Synthetic settlement commit failure",
+    ):
+        harness.service.reconcile(
+            harness.execution_id,
+        )
+
+    harness.reservation_session.commit.assert_called_once_with()
+
+    harness.reservation_session.close.assert_called_once_with()
+
+    harness.settlement_repository.record_success.assert_called_once()
+
+    harness.settlement_session.rollback.assert_called_once_with()
+
+    harness.settlement_session.close.assert_called_once_with()
+
+    harness.dispatcher.verify_recovery.assert_called_once()
+
+    assert harness.session_factory.call_count == 2
+
+    assert_reconciliation_never_dispatches_reset(
+        harness,
+    )

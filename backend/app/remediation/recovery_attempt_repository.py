@@ -583,3 +583,61 @@ class RecoveryAttemptRepository:
         attempt.error_code = "recovery_attempt_interrupted"
 
         self._session.flush()
+
+    def finalize_exhausted_recovery(
+        self,
+        execution_id: UUID,
+        *,
+        clock: Callable[[], datetime],
+    ) -> None:
+        (
+            execution,
+            context,
+            attempts,
+            evaluation_time,
+        ) = self._load_locked_recovery(
+            execution_id,
+            clock=clock,
+        )
+
+        latest_attempt = attempts[-1] if attempts else None
+
+        if latest_attempt is not None:
+            if latest_attempt.status == "running":
+                error_code = (
+                    "recovery_attempt_in_progress"
+                    if evaluation_time < latest_attempt.lease_expires_at
+                    else "recovery_attempt_lease_expired"
+                )
+
+                raise ExecutionSafetyError(
+                    error_code,
+                )
+
+            if latest_attempt.status not in RETRYABLE_ATTEMPT_STATUSES:
+                raise ExecutionSafetyError(
+                    "recovery_attempt_history_terminal",
+                )
+
+        decision = evaluate_recovery_schedule(
+            recovery_started_at=(context.recovery_started_at),
+            evaluation_time=evaluation_time,
+            attempts_used=len(attempts),
+            last_attempt_finished_at=(
+                latest_attempt.finished_at if latest_attempt is not None else None
+            ),
+        )
+
+        if decision not in (
+            "deadline_exceeded",
+            "attempts_exhausted",
+        ):
+            raise ExecutionSafetyError(
+                "recovery_budget_not_exhausted",
+            )
+
+        execution.status = "indeterminate"
+        execution.finished_at = evaluation_time
+        execution.error_code = RECOVERY_SCHEDULE_ERRORS[decision]
+
+        self._session.flush()
