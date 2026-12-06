@@ -14,6 +14,7 @@ from app.models import (
     RemediationRecoveryAttempt,
     RemediationResetIntent,
 )
+from app.remediation import execution_service as execution_service_module
 from app.remediation import reconciliation_service
 from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_repository import (
@@ -5553,6 +5554,313 @@ def test_recovery_orchestration_rolls_back_failed_settlement(
     harness.dispatcher.verify_recovery.assert_called_once()
 
     assert harness.session_factory.call_count == 2
+
+    assert_reconciliation_never_dispatches_reset(
+        harness,
+    )
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "waiting_for_window",
+        "waiting_for_retry",
+        "in_progress",
+        "interrupted",
+        "retry",
+        "succeeded",
+        "indeterminate",
+        "manual_review",
+    ],
+)
+def test_execution_completion_delegates_to_reconciliation(
+    monkeypatch,
+    result,
+):
+    execution_id = uuid4()
+
+    session_factory = Mock()
+
+    dispatcher = Mock(spec=ActionDispatcher)
+
+    clock = Mock()
+
+    reconciliation = Mock(
+        spec=RecoveryReconciliationService,
+    )
+
+    reconciliation.reconcile.return_value = result
+
+    reconciliation_factory = Mock(
+        return_value=reconciliation,
+    )
+
+    monkeypatch.setattr(
+        execution_service_module,
+        "RecoveryReconciliationService",
+        reconciliation_factory,
+        raising=False,
+    )
+
+    service = ExecutionService(
+        session_factory=session_factory,
+        dispatcher=dispatcher,
+        clock=clock,
+    )
+
+    legacy_verifier = Mock(
+        side_effect=AssertionError(
+            "Legacy unclaimed recovery path invoked",
+        ),
+    )
+
+    monkeypatch.setattr(
+        service,
+        "_verify_recovery",
+        legacy_verifier,
+    )
+
+    assert (
+        service.complete_recovery(
+            execution_id=execution_id,
+        )
+        == result
+    )
+
+    reconciliation_factory.assert_called_once_with(
+        session_factory=session_factory,
+        dispatcher=dispatcher,
+        clock=clock,
+    )
+
+    reconciliation.reconcile.assert_called_once_with(
+        execution_id,
+    )
+
+    legacy_verifier.assert_not_called()
+
+    session_factory.assert_not_called()
+
+    assert dispatcher.mock_calls == []
+
+    clock.assert_not_called()
+
+
+def test_execution_completion_propagates_reconciliation_failure(
+    monkeypatch,
+):
+    execution_id = uuid4()
+
+    session_factory = Mock()
+
+    dispatcher = Mock(spec=ActionDispatcher)
+
+    clock = Mock()
+
+    error = SQLAlchemyError(
+        "Synthetic reconciliation failure",
+    )
+
+    reconciliation = Mock(
+        spec=RecoveryReconciliationService,
+    )
+
+    reconciliation.reconcile.side_effect = error
+
+    reconciliation_factory = Mock(
+        return_value=reconciliation,
+    )
+
+    monkeypatch.setattr(
+        execution_service_module,
+        "RecoveryReconciliationService",
+        reconciliation_factory,
+        raising=False,
+    )
+
+    service = ExecutionService(
+        session_factory=session_factory,
+        dispatcher=dispatcher,
+        clock=clock,
+    )
+
+    legacy_verifier = Mock(
+        side_effect=AssertionError(
+            "Legacy unclaimed recovery path invoked",
+        ),
+    )
+
+    monkeypatch.setattr(
+        service,
+        "_verify_recovery",
+        legacy_verifier,
+    )
+
+    with pytest.raises(
+        SQLAlchemyError,
+        match="Synthetic reconciliation failure",
+    ) as captured:
+        service.complete_recovery(
+            execution_id=execution_id,
+        )
+
+    assert captured.value is error
+
+    reconciliation.reconcile.assert_called_once_with(
+        execution_id,
+    )
+
+    legacy_verifier.assert_not_called()
+
+    session_factory.assert_not_called()
+
+    assert dispatcher.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    ("error_code", "decision"),
+    [
+        (
+            "recovery_evidence_expired",
+            "retry",
+        ),
+        (
+            "recovery_error_rate_elevated",
+            "retry",
+        ),
+        (
+            "recovery_fault_state_changed",
+            "indeterminate",
+        ),
+        (
+            "invalid_recovery_evidence",
+            "manual_review",
+        ),
+    ],
+)
+def test_recovery_orchestration_classifies_final_evidence_rejection(
+    reconciliation_service_harness,
+    error_code,
+    decision,
+):
+    harness = reconciliation_service_harness
+
+    failure_session = Mock(spec=Session)
+
+    failure_repository = Mock(
+        spec=RecoveryAttemptRepository,
+    )
+
+    failure_repository.record_failure.return_value = decision
+
+    harness.session_factory.side_effect = [
+        harness.reservation_session,
+        harness.settlement_session,
+        failure_session,
+    ]
+
+    harness.repository_factory.side_effect = [
+        harness.reservation_repository,
+        harness.settlement_repository,
+        failure_repository,
+    ]
+
+    harness.settlement_repository.record_success.side_effect = ExecutionSafetyError(
+        error_code
+    )
+
+    def settle_failure(**kwargs):
+        harness.settlement_session.rollback.assert_called_once_with()
+
+        harness.settlement_session.close.assert_called_once_with()
+
+        assert kwargs == {
+            "claim": harness.claim,
+            "error_code": error_code,
+            "clock": harness.clock,
+        }
+
+        return decision
+
+    failure_repository.record_failure.side_effect = settle_failure
+
+    result = harness.service.reconcile(
+        harness.execution_id,
+    )
+
+    assert result == decision
+
+    harness.reservation_session.commit.assert_called_once_with()
+
+    harness.settlement_session.commit.assert_not_called()
+
+    harness.settlement_session.rollback.assert_called_once_with()
+
+    harness.settlement_session.close.assert_called_once_with()
+
+    failure_repository.record_failure.assert_called_once()
+
+    failure_repository.record_success.assert_not_called()
+
+    failure_session.commit.assert_called_once_with()
+
+    failure_session.close.assert_called_once_with()
+
+    failure_session.rollback.assert_not_called()
+
+    harness.dispatcher.verify_recovery.assert_called_once()
+
+    assert harness.session_factory.call_count == 3
+
+    assert_reconciliation_never_dispatches_reset(
+        harness,
+    )
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        "recovery_claim_mismatch",
+        "recovery_attempt_lease_expired",
+        "recovery_attempt_not_running",
+        "execution_not_pending_recovery",
+        "invalid_recovery_attempt_history",
+        "recovery_context_changed",
+    ],
+)
+def test_recovery_orchestration_preserves_final_ownership_rejection(
+    reconciliation_service_harness,
+    error_code,
+):
+    harness = reconciliation_service_harness
+
+    harness.settlement_repository.record_success.side_effect = ExecutionSafetyError(
+        error_code
+    )
+
+    with pytest.raises(
+        ExecutionSafetyError,
+        match=error_code,
+    ) as captured:
+        harness.service.reconcile(
+            harness.execution_id,
+        )
+
+    assert captured.value.code == error_code
+
+    harness.reservation_session.commit.assert_called_once_with()
+
+    harness.settlement_session.commit.assert_not_called()
+
+    harness.settlement_session.rollback.assert_called_once_with()
+
+    harness.settlement_session.close.assert_called_once_with()
+
+    harness.settlement_repository.record_failure.assert_not_called()
+
+    assert harness.session_factory.call_count == 2
+
+    harness.dispatcher.verify_recovery.assert_called_once()
 
     assert_reconciliation_never_dispatches_reset(
         harness,

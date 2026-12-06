@@ -23,6 +23,10 @@ from app.remediation.execution_safety import (
 )
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.fault_client import FaultStateError
+from app.remediation.reconciliation_service import (
+    ReconciliationResult,
+    RecoveryReconciliationService,
+)
 from app.remediation.recovery_context import (
     RecoveryContext,
     reconstruct_recovery_context,
@@ -152,38 +156,16 @@ class ExecutionService:
         self,
         *,
         execution_id: UUID,
-    ) -> RecoveryEvidence:
-        context, evidence, completed_at = self._verify_recovery(
-            execution_id=execution_id,
+    ) -> ReconciliationResult:
+        reconciliation = RecoveryReconciliationService(
+            session_factory=self._session_factory,
+            dispatcher=self._dispatcher,
+            clock=self._clock,
         )
 
-        def finalization_clock() -> datetime:
-            finished_at = self._clock()
-
-            if (
-                not isinstance(finished_at, datetime)
-                or finished_at.utcoffset() is None
-                or finished_at < completed_at
-            ):
-                raise ExecutionSafetyError(
-                    "invalid_recovery_timestamp",
-                )
-
-            return finished_at
-
-        with session_scope(self._session_factory) as session:
-            repository = ExecutionRepository(session)
-
-            repository.finalize_verified_recovery(
-                execution_id,
-                expected_context=context,
-                evidence=evidence,
-                clock=finalization_clock,
-            )
-
-            session.commit()
-
-        return evidence
+        return reconciliation.reconcile(
+            execution_id,
+        )
 
     def run(
         self,

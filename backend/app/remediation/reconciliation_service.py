@@ -10,6 +10,7 @@ from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_safety import ExecutionSafetyError
 from app.remediation.recovery_attempt_repository import (
     RecoveryAttemptRepository,
+    RecoveryClaim,
 )
 
 ReconciliationResult = Literal[
@@ -23,6 +24,23 @@ ReconciliationResult = Literal[
     "manual_review",
 ]
 
+FINAL_EVIDENCE_REJECTION_ERRORS = frozenset(
+    {
+        "invalid_recovery_evidence",
+        "invalid_recovery_acknowledgement",
+        "invalid_recovery_metrics",
+        "recovery_fault_state_changed",
+        "recovery_window_incomplete",
+        "recovery_evidence_expired",
+        "recovery_target_mismatch",
+        "recovery_health_check_failed",
+        "recovery_target_unavailable",
+        "insufficient_recovery_traffic",
+        "recovery_error_rate_elevated",
+        "recovery_latency_elevated",
+    }
+)
+
 
 class RecoveryReconciliationService:
     def __init__(
@@ -35,6 +53,29 @@ class RecoveryReconciliationService:
         self._session_factory = session_factory
         self._dispatcher = dispatcher
         self._clock = clock
+
+    def _settle_failure(
+        self,
+        *,
+        claim: RecoveryClaim,
+        error_code: str,
+    ) -> ReconciliationResult:
+        with session_scope(
+            self._session_factory,
+        ) as session:
+            repository = RecoveryAttemptRepository(
+                session,
+            )
+
+            decision = repository.record_failure(
+                claim=claim,
+                error_code=error_code,
+                clock=self._clock,
+            )
+
+            session.commit()
+
+        return decision
 
     def reconcile(
         self,
@@ -101,6 +142,12 @@ class RecoveryReconciliationService:
             )
 
         except ExecutionSafetyError as error:
+            return self._settle_failure(
+                claim=claim,
+                error_code=error.code,
+            )
+
+        try:
             with session_scope(
                 self._session_factory,
             ) as session:
@@ -108,29 +155,21 @@ class RecoveryReconciliationService:
                     session,
                 )
 
-                decision = repository.record_failure(
+                repository.record_success(
                     claim=claim,
-                    error_code=error.code,
+                    evidence=evidence,
                     clock=self._clock,
                 )
 
                 session.commit()
 
-            return decision
+        except ExecutionSafetyError as error:
+            if error.code not in FINAL_EVIDENCE_REJECTION_ERRORS:
+                raise
 
-        with session_scope(
-            self._session_factory,
-        ) as session:
-            repository = RecoveryAttemptRepository(
-                session,
-            )
-
-            repository.record_success(
+            return self._settle_failure(
                 claim=claim,
-                evidence=evidence,
-                clock=self._clock,
+                error_code=error.code,
             )
-
-            session.commit()
 
         return "succeeded"
