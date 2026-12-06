@@ -9,17 +9,39 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import select
 
 from app.agents.tools import InvestigationTools
 from app.core.config import PROJECT_ROOT
+from app.core.database import (
+    create_database_engine,
+    create_session_factory,
+    session_scope,
+)
+from app.core.database_config import DatabaseSettings
+from app.models import (
+    Incident,
+    Investigation,
+    RemediationApproval,
+    RemediationAttempt,
+    RemediationExecution,
+    RemediationRecoveryAttempt,
+    RemediationResetIntent,
+)
 from app.observability.metrics import MetricsCollector
 from app.observability.prometheus import PrometheusClient
 from app.remediation.action_dispatcher import ActionDispatcher
 from app.remediation.execution_safety import ExecutionSafetyError
+from app.remediation.execution_schemas import ExecutionRequest
+from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import (
     FaultControlClient,
     FaultState,
 )
+from app.remediation.integrity import compute_review_fingerprint
+from app.remediation.recovery_context import reconstruct_recovery_context
 from app.remediation.recovery_evidence import RecoveryEvidence
 
 pytestmark = pytest.mark.skipif(
@@ -53,12 +75,184 @@ P95_LATENCY = (
 TOTAL_REQUESTS = f'sum({REQUEST_METRIC}{{job="demo-api"}})'
 
 
-def test_prometheus_incident_observability():
+def seed_live_recovery(
+    *,
+    factory,
+    fault,
+    error_rate,
+):
+    observed_at = datetime.now(UTC)
+
+    incident_id = uuid4()
+
+    investigation_id = uuid4()
+
+    attempt_id = uuid4()
+
+    operator_id = "live-integration-operator"
+
+    actions = (
+        "check_service_health",
+        "inspect_service_metrics",
+        "reset_demo_fault",
+    )
+
+    with session_scope(factory) as session:
+        incident = Incident(
+            id=incident_id,
+            title="Live dependency failure incident",
+            description="Observed dependency failure in the demo service",
+            service_name="demo-api",
+            severity="critical",
+            status="open",
+            incident_kind="elevated_error_rate",
+            first_observed_at=observed_at,
+            last_observed_at=observed_at,
+            created_at=observed_at,
+        )
+
+        session.add(incident)
+
+        session.flush()
+
+        investigation = Investigation(
+            id=investigation_id,
+            incident_id=incident_id,
+            model_name="openai/gpt-oss-20b",
+            status="completed",
+            incident_context={
+                "incident_id": str(incident_id),
+                "service_name": "demo-api",
+                "incident_kind": "elevated_error_rate",
+                "severity": "critical",
+                "title": incident.title,
+                "first_observed_at": observed_at.isoformat(),
+                "last_observed_at": observed_at.isoformat(),
+                "fault_state": fault.model_dump(mode="json"),
+            },
+            report={
+                "status": "completed",
+                "summary": "Dependency failure observed",
+                "hypotheses": [
+                    {
+                        "statement": (
+                            "The active dependency fault is causing "
+                            "elevated request failures"
+                        ),
+                        "confidence": "high",
+                        "evidence_ids": ["E1"],
+                    },
+                ],
+                "recommended_actions": [
+                    "Inspect operational metrics",
+                ],
+                "limitations": [
+                    "Recovery requires independent verification",
+                ],
+            },
+            evidence=[
+                {
+                    "evidence_id": "E1",
+                    "source": "prometheus",
+                    "observed_at": observed_at.isoformat(),
+                    "summary": (f"error_rate_percent={error_rate:.3f}"),
+                },
+            ],
+            tool_calls_used=1,
+            created_at=observed_at,
+        )
+
+        session.add(investigation)
+
+        session.flush()
+
+        attempt = RemediationAttempt(
+            id=attempt_id,
+            investigation_id=investigation_id,
+            model_name="openai/gpt-oss-20b",
+            status="planned",
+            plan={
+                "summary": "Recover the sandbox dependency fault",
+                "actions": [
+                    {
+                        "action": action,
+                        "target_service": "demo-api",
+                        "reason": "Inspect and recover the sandbox",
+                        "evidence_ids": ["E1"],
+                    }
+                    for action in actions
+                ],
+                "limitations": [
+                    "Recovery requires independent verification",
+                ],
+            },
+            risk_level="medium",
+            changes_state=True,
+            requires_approval=True,
+            created_at=observed_at,
+        )
+
+        session.add(attempt)
+
+        session.flush()
+
+        fingerprint = compute_review_fingerprint(
+            attempt=attempt,
+            investigation=investigation,
+        )
+
+        approval = RemediationApproval(
+            id=uuid4(),
+            remediation_attempt_id=attempt_id,
+            reviewer_id=operator_id,
+            decision="approved",
+            reason="Approved sandbox recovery integration test",
+            review_fingerprint=fingerprint,
+            fingerprint_version=1,
+            decided_at=observed_at,
+        )
+
+        session.add(approval)
+
+        session.commit()
+
+    return attempt_id, fingerprint, operator_id
+
+
+def test_prometheus_incident_observability(monkeypatch):
     project = f"opspilot-prometheus-integration-{uuid4().hex[:12]}"
     token = secrets.token_hex(32)
 
     environment = os.environ.copy()
     environment["OPSPILOT_DEMO_FAULT_TOKEN"] = token
+
+    environment["OPSPILOT_POSTGRES_PASSWORD"] = secrets.token_hex(24)
+
+    environment["OPSPILOT_POSTGRES_MIGRATOR_PASSWORD"] = secrets.token_hex(24)
+
+    environment["OPSPILOT_POSTGRES_APP_PASSWORD"] = secrets.token_hex(24)
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        "127.0.0.1",
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        "5433",
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        "opspilot",
+    )
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        environment["OPSPILOT_POSTGRES_MIGRATOR_PASSWORD"],
+    )
+
+    app_engine = None
 
     def compose(*arguments, check=True):
         return subprocess.run(
@@ -69,6 +263,8 @@ def test_prometheus_incident_observability():
                 project,
                 "-f",
                 "compose.yaml",
+                "-f",
+                "compose.database.yaml",
                 "-f",
                 "compose.demo.yaml",
                 "-f",
@@ -109,8 +305,35 @@ def test_prometheus_incident_observability():
             "90",
             "demo-api",
             "prometheus",
+            "postgres",
+        )
+        config = Config(
+            str(PROJECT_ROOT / "backend" / "alembic.ini"),
         )
 
+        command.upgrade(
+            config,
+            "head",
+        )
+
+        database_settings = DatabaseSettings(
+            host="127.0.0.1",
+            port=5433,
+            database="opspilot",
+            username="opspilot_app",
+            app_password=(environment["OPSPILOT_POSTGRES_APP_PASSWORD"]),
+            _env_file=None,
+        )
+
+        app_engine = create_database_engine(
+            database_settings,
+        )
+
+        factory = create_session_factory(
+            app_engine,
+        )
+
+        print("PASS: PostgreSQL recovery schema initialized")
         with httpx.Client(
             timeout=10,
             trust_env=False,
@@ -333,11 +556,92 @@ def test_prometheus_incident_observability():
 
                 print("PASS: Live pre-reset evidence collected")
 
-                reset_result = fault_client.reset_demo_fault(
+                (
+                    attempt_id,
+                    fingerprint,
+                    operator_id,
+                ) = seed_live_recovery(
+                    factory=factory,
+                    fault=fault_before_reset,
+                    error_rate=reset_evidence.error_rate_percent,
+                )
+
+                reset_spy = Mock(
+                    wraps=fault_client.reset_demo_fault,
+                )
+
+                monkeypatch.setattr(
+                    fault_client,
+                    "reset_demo_fault",
+                    reset_spy,
+                )
+
+                execution_service = ExecutionService(
+                    session_factory=factory,
+                    dispatcher=dispatcher,
+                    clock=lambda: datetime.now(UTC),
+                )
+
+                execution_id = execution_service.run(
+                    attempt_id=attempt_id,
+                    request=ExecutionRequest(
+                        review_fingerprint=fingerprint,
+                    ),
+                    operator_id=operator_id,
+                )
+
+                reset_spy.assert_called_once_with(
                     expected_state=fault_before_reset,
                 )
 
-                acknowledgement_received_at = datetime.now(UTC)
+                with session_scope(factory) as observer:
+                    execution = observer.get(
+                        RemediationExecution,
+                        execution_id,
+                    )
+
+                    intent = observer.get(
+                        RemediationResetIntent,
+                        execution_id,
+                    )
+
+                    assert execution is not None
+
+                    assert intent is not None
+
+                    assert execution.status == "pending_recovery", (
+                        execution.status,
+                        execution.error_code,
+                        execution.action_results,
+                    )
+
+                    assert execution.finished_at is None
+
+                    assert execution.verification_result is None
+
+                    assert len(execution.action_results) == 3
+
+                    assert all(
+                        result["status"] == "succeeded"
+                        for result in execution.action_results
+                    )
+
+                    context = reconstruct_recovery_context(
+                        execution=execution,
+                        intent=intent,
+                    )
+
+                    reset_result = execution.action_results[-1]
+
+                    acknowledgement_received_at = context.acknowledgement_received_at
+
+                    reset_evidence = context.reset_evidence
+
+                assert app_engine.pool.checkedout() == 0
+
+                print("PASS: Approved execution completed")
+                print("PASS: Durable reset intent persisted")
+                print("PASS: Reset acknowledgement persisted")
 
                 assert reset_result["status"] == "succeeded"
 
@@ -377,6 +681,37 @@ def test_prometheus_incident_observability():
                 assert fault_client.get_state() == acknowledged_fault
 
                 print("PASS: Premature recovery verification rejected")
+
+                assert (
+                    execution_service.complete_recovery(
+                        execution_id=execution_id,
+                    )
+                    == "waiting_for_window"
+                )
+
+                with session_scope(factory) as observer:
+                    attempts = observer.scalars(
+                        select(RemediationRecoveryAttempt).where(
+                            RemediationRecoveryAttempt.execution_id == execution_id
+                        ),
+                    ).all()
+
+                    assert attempts == []
+
+                    execution = observer.get(
+                        RemediationExecution,
+                        execution_id,
+                    )
+
+                    assert execution.status == "pending_recovery"
+
+                    assert execution.verification_result is None
+
+                reset_spy.assert_called_once()
+
+                assert app_engine.pool.checkedout() == 0
+
+                print("PASS: Premature recovery reservation rejected")
 
                 recovery, historical_timestamp = observe_mode(
                     "normal",
@@ -446,6 +781,167 @@ def test_prometheus_incident_observability():
                 print("PASS: Dispatcher recovery verification succeeded")
                 print("PASS: Operational recovery detected")
 
+                restarted_service = ExecutionService(
+                    session_factory=create_session_factory(
+                        app_engine,
+                    ),
+                    dispatcher=dispatcher,
+                    clock=lambda: datetime.now(UTC),
+                )
+
+                result = restarted_service.complete_recovery(
+                    execution_id=execution_id,
+                )
+
+                assert result == "succeeded"
+
+                with session_scope(factory) as observer:
+                    execution = observer.get(
+                        RemediationExecution,
+                        execution_id,
+                        with_for_update={"nowait": True},
+                    )
+
+                    intent = observer.get(
+                        RemediationResetIntent,
+                        execution_id,
+                    )
+
+                    attempts = observer.scalars(
+                        select(RemediationRecoveryAttempt).where(
+                            RemediationRecoveryAttempt.execution_id == execution_id
+                        ),
+                    ).all()
+
+                    assert execution is not None
+
+                    assert intent is not None
+
+                    assert execution.status == "succeeded"
+
+                    assert execution.error_code is None
+
+                    assert execution.finished_at is not None
+
+                    assert len(attempts) == 1
+
+                    attempt = attempts[0]
+
+                    assert attempt.attempt_number == 1
+
+                    assert attempt.status == "succeeded"
+
+                    assert attempt.error_code is None
+
+                    assert attempt.finished_at == (execution.finished_at)
+
+                    assert (
+                        attempt.started_at
+                        <= attempt.finished_at
+                        < attempt.lease_expires_at
+                    )
+
+                    assert execution.verification_result["status"] == "verified"
+
+                    persisted_evidence = execution.verification_result["evidence"]
+
+                    assert (
+                        FaultState.model_validate(
+                            persisted_evidence["fault"],
+                        )
+                        == acknowledged_fault
+                    )
+
+                    assert persisted_evidence["health_endpoint_ok"] is True
+
+                    assert persisted_evidence["availability"] == 1.0
+
+                    assert persisted_evidence["request_rate"] >= 0.2
+
+                    assert persisted_evidence["error_rate_percent"] == pytest.approx(0)
+
+                    assert persisted_evidence["p95_latency_seconds"] < 0.5
+
+                    assert persisted_evidence["minimum_sample_count"] >= 8
+
+                    assert persisted_evidence["target_instance"] == (
+                        reset_evidence.target_instance
+                    )
+
+                    original_execution = {
+                        column.name: getattr(
+                            execution,
+                            column.name,
+                        )
+                        for column in execution.__table__.columns
+                    }
+
+                    original_attempt = {
+                        column.name: getattr(
+                            attempt,
+                            column.name,
+                        )
+                        for column in attempt.__table__.columns
+                    }
+
+                assert app_engine.pool.checkedout() == 0
+
+                reset_spy.assert_called_once()
+
+                print("PASS: Live claim-based recovery succeeded")
+                print("PASS: Recovery attempt persisted")
+                print("PASS: Verified execution evidence persisted")
+                print("PASS: Atomic recovery settlement verified")
+
+                with pytest.raises(
+                    ExecutionSafetyError,
+                    match="execution_not_pending_recovery",
+                ):
+                    restarted_service.complete_recovery(
+                        execution_id=execution_id,
+                    )
+
+                with session_scope(factory) as observer:
+                    execution = observer.get(
+                        RemediationExecution,
+                        execution_id,
+                    )
+
+                    attempts = observer.scalars(
+                        select(RemediationRecoveryAttempt).where(
+                            RemediationRecoveryAttempt.execution_id == execution_id
+                        ),
+                    ).all()
+
+                    assert len(attempts) == 1
+
+                    assert {
+                        column.name: getattr(
+                            execution,
+                            column.name,
+                        )
+                        for column in execution.__table__.columns
+                    } == original_execution
+
+                    assert {
+                        column.name: getattr(
+                            attempts[0],
+                            column.name,
+                        )
+                        for column in attempts[0].__table__.columns
+                    } == original_attempt
+
+                reset_spy.assert_called_once()
+
+                assert fault_client.get_state() == acknowledged_fault
+
+                assert app_engine.pool.checkedout() == 0
+
+                print("PASS: Duplicate recovery completion rejected")
+                print("PASS: Reset replay prevented")
+                print("PASS: Terminal recovery history preserved")
+                print("PASS: Complete live recovery lifecycle verified")
+
                 set_mode("normal")
 
                 changed_fault = fault_client.get_state()
@@ -509,6 +1005,8 @@ def test_prometheus_incident_observability():
         raise
 
     finally:
+        if app_engine is not None:
+            app_engine.dispose()
         compose(
             "down",
             "--volumes",
