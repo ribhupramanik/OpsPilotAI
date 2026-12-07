@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.agents.tools import InvestigationTools
 from app.api.dependencies import get_database_session
 from app.api.operator_auth import require_operator
+from app.core.service_endpoints import ServiceEndpoints
 from app.monitoring.runtime import MonitoringSettings
 from app.observability.loki import LokiClient
 from app.observability.metrics import MetricsCollector
@@ -61,6 +62,7 @@ def get_execution_service(
     try:
         monitoring_settings = MonitoringSettings()
         fault_settings = FaultCaptureSettings()
+        endpoints = ServiceEndpoints()
 
     except ValidationError:
         raise HTTPException(
@@ -76,19 +78,19 @@ def get_execution_service(
 
     with (
         HTTPClient(
-            base_url="http://127.0.0.1:8002",
+            base_url=endpoints.demo_url,
             timeout=monitoring_settings.http_timeout_seconds,
             trust_env=False,
             follow_redirects=False,
         ) as demo_http,
         HTTPClient(
-            base_url="http://127.0.0.1:9090",
+            base_url=endpoints.prometheus_url,
             timeout=monitoring_settings.http_timeout_seconds,
             trust_env=False,
             follow_redirects=False,
         ) as prometheus_http,
         HTTPClient(
-            base_url="http://127.0.0.1:3100",
+            base_url=endpoints.loki_url,
             timeout=monitoring_settings.http_timeout_seconds,
             trust_env=False,
             follow_redirects=False,
