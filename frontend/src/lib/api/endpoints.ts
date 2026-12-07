@@ -6,11 +6,13 @@ import {
   incidentSchema,
   incidentListSchema,
   incidentFiltersSchema,
+  dashboardSummarySchema,
   type HealthResponse,
   type ReadinessResponse,
   type Incident,
   type IncidentFilters,
   type IncidentListResponse,
+  type DashboardSummaryResponse,
 } from "./schemas";
 
 export async function getHealth(
@@ -75,6 +77,20 @@ export async function getIncident(
   return apiRequest(
     `/incidents/${result.data}`,
     incidentSchema,
+    {
+      token,
+      signal,
+    },
+  );
+}
+
+export async function getDashboardSummary(
+  token: string,
+  signal?: AbortSignal,
+): Promise<DashboardSummaryResponse> {
+  return apiRequest(
+    "/dashboard/summary",
+    dashboardSummarySchema,
     {
       token,
       signal,

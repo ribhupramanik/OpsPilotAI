@@ -1,12 +1,6 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
-import {
+  getDashboardSummary,
   getHealth,
   getIncident,
   getReadiness,
@@ -28,6 +22,22 @@ const incident = {
   first_observed_at: "2026-12-07T05:00:00Z",
   last_observed_at: "2026-12-07T05:05:00Z",
   created_at: "2026-12-07T05:00:00Z",
+};
+
+const dashboardSummary = {
+  active_incidents: 4,
+  pending_approvals: 2,
+  active_recoveries: 1,
+  incident_activity: [
+    { date: "2026-12-01", count: 1 },
+    { date: "2026-12-02", count: 2 },
+    { date: "2026-12-03", count: 0 },
+    { date: "2026-12-04", count: 3 },
+    { date: "2026-12-05", count: 0 },
+    { date: "2026-12-06", count: 1 },
+    { date: "2026-12-07", count: 2 },
+  ],
+  generated_at: "2026-12-07T08:30:00Z",
 };
 
 function jsonResponse(body: unknown, status = 200) {
@@ -234,6 +244,132 @@ describe("Incident endpoints", () => {
 
     expect(fetchMock).toHaveBeenCalledWith(
       `/api/incidents/${incident.id}`,
+      expect.objectContaining({
+        signal: controller.signal,
+      }),
+    );
+  });
+});
+
+describe("Dashboard endpoints", () => {
+  it("retrieves authenticated operational statistics", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(dashboardSummary));
+
+    await expect(getDashboardSummary(token)).resolves.toEqual(dashboardSummary);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/dashboard/summary",
+      expect.any(Object),
+    );
+
+    const [, options] = fetchMock.mock.calls[0];
+
+    expect(new Headers(options?.headers).get("Authorization")).toBe(
+      `Bearer ${token}`,
+    );
+
+    expect(options?.method).toBe("GET");
+
+    expect(options?.cache).toBe("no-store");
+  });
+
+  it("accepts an empty operational history", async () => {
+    const payload = {
+      ...dashboardSummary,
+      active_incidents: 0,
+      pending_approvals: 0,
+      active_recoveries: 0,
+      incident_activity: dashboardSummary.incident_activity.map((point) => ({
+        ...point,
+        count: 0,
+      })),
+    };
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(payload));
+
+    await expect(getDashboardSummary(token)).resolves.toEqual(payload);
+  });
+
+  it.each([
+    { active_incidents: -1 },
+    { pending_approvals: -1 },
+    { active_recoveries: 1.5 },
+    { active_incidents: "4" },
+    { pending_approvals: null },
+    { generated_at: "invalid-timestamp" },
+    { generated_at: "2026-12-07T08:30:00" },
+    { generated_at: "2026-12-07T08:30:00+05:30" },
+    { incident_activity: [] },
+    {
+      incident_activity: dashboardSummary.incident_activity.slice(0, 6),
+    },
+    {
+      incident_activity: [
+        ...dashboardSummary.incident_activity,
+        { date: "2026-12-08", count: 1 },
+      ],
+    },
+    {
+      incident_activity: dashboardSummary.incident_activity.map(
+        (point, index) => (index === 0 ? { ...point, count: -1 } : point),
+      ),
+    },
+    {
+      incident_activity: dashboardSummary.incident_activity.map(
+        (point, index) => (index === 0 ? { ...point, count: 1.5 } : point),
+      ),
+    },
+    {
+      incident_activity: dashboardSummary.incident_activity.map(
+        (point, index) =>
+          index === 0 ? { ...point, date: "2026-02-30" } : point,
+      ),
+    },
+    {
+      incident_activity: dashboardSummary.incident_activity.map(
+        (point, index) =>
+          index === 0 ? { ...point, date: "2026-12-02" } : point,
+      ),
+    },
+    {
+      incident_activity: [...dashboardSummary.incident_activity].reverse(),
+    },
+    {
+      generated_at: "2026-12-08T08:30:00Z",
+    },
+  ])("rejects malformed dashboard data: %j", async (overrides) => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        ...dashboardSummary,
+        ...overrides,
+      }),
+    );
+
+    await expect(getDashboardSummary(token)).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
+  it.each([401, 403, 503])("preserves HTTP %i failures", async (status) => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ detail: "Request failed" }, status),
+    );
+
+    await expect(getDashboardSummary(token)).rejects.toMatchObject({
+      code: "http_error",
+      status,
+    });
+  });
+
+  it("forwards request cancellation signals", async () => {
+    const controller = new AbortController();
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(dashboardSummary));
+
+    await getDashboardSummary(token, controller.signal);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/dashboard/summary",
       expect.objectContaining({
         signal: controller.signal,
       }),

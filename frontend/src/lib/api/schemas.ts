@@ -58,3 +58,47 @@ export type Incident = z.infer<typeof incidentSchema>;
 export type IncidentListResponse = z.infer<typeof incidentListSchema>;
 
 export type IncidentFilters = z.input<typeof incidentFiltersSchema>;
+
+export const incidentActivityPointSchema = z.object({
+  date: z.iso.date(),
+  count: z.number().int().nonnegative(),
+});
+
+export const dashboardSummarySchema = z
+  .object({
+    active_incidents: z.number().int().nonnegative(),
+    pending_approvals: z.number().int().nonnegative(),
+    active_recoveries: z.number().int().nonnegative(),
+    incident_activity: z.array(incidentActivityPointSchema).length(7),
+    generated_at: z.iso.datetime(),
+  })
+  .refine(
+    (summary) => {
+      const snapshotDay = Date.parse(
+        `${summary.generated_at.slice(0, 10)}T00:00:00Z`,
+      );
+
+      return summary.incident_activity.every((point, index) => {
+        const expectedDay =
+          snapshotDay - (6 - index) * 86400000;
+
+        const actualDay = Date.parse(
+          `${point.date}T00:00:00Z`,
+        );
+
+        return actualDay === expectedDay;
+      });
+    },
+    {
+      message: "Invalid incident activity timeline",
+      path: ["incident_activity"],
+    },
+  );
+
+export type IncidentActivityPoint = z.infer<
+  typeof incidentActivityPointSchema
+>;
+
+export type DashboardSummaryResponse = z.infer<
+  typeof dashboardSummarySchema
+>;
