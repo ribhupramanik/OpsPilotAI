@@ -8,6 +8,9 @@ from app.models import (
     RemediationRecoveryAttempt,
 )
 
+DEFAULT_RECOVERY_BATCH_SIZE = 50
+MAX_RECOVERY_BATCH_SIZE = 100
+
 
 class ExecutionReadRepository:
     def __init__(self, session: Session) -> None:
@@ -52,6 +55,44 @@ class ExecutionReadRepository:
                 RemediationRecoveryAttempt.attempt_number,
             )
         )
+
+        return list(
+            self._session.scalars(statement).all(),
+        )
+
+    def list_pending_recovery_ids(
+        self,
+        *,
+        limit: int = DEFAULT_RECOVERY_BATCH_SIZE,
+        after_id: UUID | None = None,
+    ) -> list[UUID]:
+        if type(limit) is not int or not 1 <= limit <= MAX_RECOVERY_BATCH_SIZE:
+            raise ValueError(
+                "Invalid recovery candidate batch size",
+            )
+
+        if after_id is not None and not isinstance(
+            after_id,
+            UUID,
+        ):
+            raise ValueError(
+                "Invalid recovery candidate cursor",
+            )
+
+        statement = select(
+            RemediationExecution.id,
+        ).where(
+            RemediationExecution.status == "pending_recovery",
+        )
+
+        if after_id is not None:
+            statement = statement.where(
+                RemediationExecution.id > after_id,
+            )
+
+        statement = statement.order_by(
+            RemediationExecution.id,
+        ).limit(limit)
 
         return list(
             self._session.scalars(statement).all(),

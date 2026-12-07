@@ -1,5 +1,5 @@
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
@@ -351,6 +351,229 @@ def test_list_recovery_attempts_propagates_result_loading_failure(
         repository.list_recovery_attempts(
             execution.id,
         )
+
+    assert captured.value is error
+
+    assert_read_only(session)
+
+
+def test_list_pending_recovery_ids_uses_default_batch(
+    repository,
+    session,
+):
+    execution_ids = [
+        uuid4(),
+        uuid4(),
+    ]
+
+    session.scalars.return_value.all.return_value = execution_ids
+
+    result = repository.list_pending_recovery_ids()
+
+    assert result == execution_ids
+
+    session.scalars.assert_called_once()
+
+    statement = session.scalars.call_args.args[0]
+
+    expected = (
+        select(RemediationExecution.id)
+        .where(
+            RemediationExecution.status == "pending_recovery",
+        )
+        .order_by(
+            RemediationExecution.id,
+        )
+        .limit(50)
+    )
+
+    assert statement.compare(expected)
+
+    session.scalars.return_value.all.assert_called_once_with()
+
+    session.get.assert_not_called()
+    session.scalar.assert_not_called()
+
+    assert_read_only(session)
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [1, 10, 100],
+)
+def test_list_pending_recovery_ids_accepts_valid_batch_size(
+    repository,
+    session,
+    limit,
+):
+    session.scalars.return_value.all.return_value = []
+
+    result = repository.list_pending_recovery_ids(
+        limit=limit,
+    )
+
+    assert result == []
+
+    statement = session.scalars.call_args.args[0]
+
+    expected = (
+        select(RemediationExecution.id)
+        .where(
+            RemediationExecution.status == "pending_recovery",
+        )
+        .order_by(
+            RemediationExecution.id,
+        )
+        .limit(limit)
+    )
+
+    assert statement.compare(expected)
+
+    assert_read_only(session)
+
+
+def test_list_pending_recovery_ids_supports_cursor_pagination(
+    repository,
+    session,
+):
+    cursor = UUID(int=100)
+
+    execution_ids = [
+        UUID(int=101),
+        UUID(int=102),
+    ]
+
+    session.scalars.return_value.all.return_value = execution_ids
+
+    result = repository.list_pending_recovery_ids(
+        limit=2,
+        after_id=cursor,
+    )
+
+    assert result == execution_ids
+
+    statement = session.scalars.call_args.args[0]
+
+    expected = (
+        select(RemediationExecution.id)
+        .where(
+            RemediationExecution.status == "pending_recovery",
+            RemediationExecution.id > cursor,
+        )
+        .order_by(
+            RemediationExecution.id,
+        )
+        .limit(2)
+    )
+
+    assert statement.compare(expected)
+
+    assert_read_only(session)
+
+
+def test_list_pending_recovery_ids_returns_empty_batch(
+    repository,
+    session,
+):
+    session.scalars.return_value.all.return_value = []
+
+    result = repository.list_pending_recovery_ids()
+
+    assert result == []
+
+    session.scalars.assert_called_once()
+
+    assert_read_only(session)
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        -1,
+        0,
+        101,
+        True,
+        False,
+        1.5,
+        "50",
+        None,
+    ],
+)
+def test_list_pending_recovery_ids_rejects_invalid_batch_size(
+    repository,
+    session,
+    limit,
+):
+    with pytest.raises(
+        ValueError,
+        match="Invalid recovery candidate batch size",
+    ):
+        repository.list_pending_recovery_ids(
+            limit=limit,
+        )
+
+    session.scalars.assert_not_called()
+
+    assert_read_only(session)
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "",
+        "invalid-uuid",
+        100,
+        True,
+    ],
+)
+def test_list_pending_recovery_ids_rejects_invalid_cursor(
+    repository,
+    session,
+    cursor,
+):
+    with pytest.raises(
+        ValueError,
+        match="Invalid recovery candidate cursor",
+    ):
+        repository.list_pending_recovery_ids(
+            after_id=cursor,
+        )
+
+    session.scalars.assert_not_called()
+
+    assert_read_only(session)
+
+
+def test_list_pending_recovery_ids_propagates_query_failure(
+    repository,
+    session,
+):
+    error = SQLAlchemyError(
+        "Synthetic recovery candidate query failure",
+    )
+
+    session.scalars.side_effect = error
+
+    with pytest.raises(SQLAlchemyError) as captured:
+        repository.list_pending_recovery_ids()
+
+    assert captured.value is error
+
+    assert_read_only(session)
+
+
+def test_list_pending_recovery_ids_propagates_loading_failure(
+    repository,
+    session,
+):
+    error = SQLAlchemyError(
+        "Synthetic recovery candidate loading failure",
+    )
+
+    session.scalars.return_value.all.side_effect = error
+
+    with pytest.raises(SQLAlchemyError) as captured:
+        repository.list_pending_recovery_ids()
 
     assert captured.value is error
 
