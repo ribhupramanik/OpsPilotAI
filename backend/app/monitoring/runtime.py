@@ -12,6 +12,7 @@ from app.core.database import (
 )
 from app.core.database_config import DatabaseSettings
 from app.core.logging import configure_logging
+from app.core.service_endpoints import ServiceEndpoints
 from app.incidents.detector import IncidentDetector
 from app.monitoring.cycle import MonitoringCycle
 from app.monitoring.runner import MonitoringRunner
@@ -53,6 +54,7 @@ def run_monitoring(
     if not database_settings.app_password.get_secret_value().strip():
         raise ValueError("Database application password must not be blank")
 
+    endpoints = ServiceEndpoints()
     engine = create_database_engine(database_settings)
 
     try:
@@ -60,12 +62,12 @@ def run_monitoring(
 
         with (
             httpx.Client(
-                base_url="http://127.0.0.1:9090",
+                base_url=endpoints.prometheus_url,
                 timeout=settings.http_timeout_seconds,
                 trust_env=False,
             ) as prometheus_http,
             httpx.Client(
-                base_url="http://127.0.0.1:3100",
+                base_url=endpoints.loki_url,
                 timeout=settings.http_timeout_seconds,
                 trust_env=False,
             ) as loki_http,

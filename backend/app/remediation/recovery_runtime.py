@@ -14,6 +14,7 @@ from app.core.database import (
 )
 from app.core.database_config import DatabaseSettings
 from app.core.logging import configure_logging
+from app.core.service_endpoints import ServiceEndpoints
 from app.observability.loki import LokiClient
 from app.observability.metrics import MetricsCollector
 from app.observability.prometheus import PrometheusClient
@@ -82,6 +83,8 @@ def run_recovery(
             "Recovery requires a fault control token",
         )
 
+    endpoints = ServiceEndpoints()
+
     engine = create_database_engine(database_settings)
 
     try:
@@ -89,19 +92,19 @@ def run_recovery(
 
         with (
             httpx.Client(
-                base_url="http://127.0.0.1:8002",
+                base_url=endpoints.demo_url,
                 timeout=settings.http_timeout_seconds,
                 trust_env=False,
                 follow_redirects=False,
             ) as demo_http,
             httpx.Client(
-                base_url="http://127.0.0.1:9090",
+                base_url=endpoints.prometheus_url,
                 timeout=settings.http_timeout_seconds,
                 trust_env=False,
                 follow_redirects=False,
             ) as prometheus_http,
             httpx.Client(
-                base_url="http://127.0.0.1:3100",
+                base_url=endpoints.loki_url,
                 timeout=settings.http_timeout_seconds,
                 trust_env=False,
                 follow_redirects=False,
