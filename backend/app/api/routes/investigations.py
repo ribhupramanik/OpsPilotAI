@@ -22,6 +22,7 @@ from app.agents.service import InvestigationService
 from app.agents.tools import InvestigationTools
 from app.api.dependencies import get_database_session
 from app.api.operator_auth import require_operator
+from app.core.service_endpoints import ServiceEndpoints
 from app.models.investigation import Investigation
 from app.monitoring.runtime import MonitoringSettings
 from app.observability.loki import LokiClient
@@ -79,6 +80,7 @@ def get_investigation_service(
         llm_settings = LLMSettings()
         monitoring_settings = MonitoringSettings()
         fault_settings = FaultCaptureSettings()
+        endpoints = ServiceEndpoints()
 
     except ValidationError:
         raise HTTPException(
@@ -88,12 +90,12 @@ def get_investigation_service(
 
     with (
         HTTPClient(
-            base_url="http://127.0.0.1:9090",
+            base_url=endpoints.prometheus_url,
             timeout=monitoring_settings.http_timeout_seconds,
             trust_env=False,
         ) as prometheus_http,
         HTTPClient(
-            base_url="http://127.0.0.1:3100",
+            base_url=endpoints.loki_url,
             timeout=monitoring_settings.http_timeout_seconds,
             trust_env=False,
         ) as loki_http,
@@ -104,7 +106,7 @@ def get_investigation_service(
         if fault_settings.fault_token is not None:
             demo_http = stack.enter_context(
                 HTTPClient(
-                    base_url="http://127.0.0.1:8002",
+                    base_url=endpoints.demo_url,
                     timeout=monitoring_settings.http_timeout_seconds,
                     trust_env=False,
                     follow_redirects=False,
