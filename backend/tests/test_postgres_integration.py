@@ -2103,6 +2103,12 @@ def test_remediation_service_persistence(
         "title": "Remediation service integration incident",
         "first_observed_at": observed_at.isoformat(),
         "last_observed_at": observed_at.isoformat(),
+        "fault_state": FaultState(
+            instance_id=uuid4(),
+            generation=1,
+            mode="dependency_failure",
+            changed_at=observed_at - timedelta(seconds=30),
+        ).model_dump(mode="json"),
     }
 
     report = {
@@ -3503,6 +3509,12 @@ def test_authenticated_remediation_approval_api_workflow(
         "title": "Elevated HTTP error rate",
         "first_observed_at": observed_at.isoformat(),
         "last_observed_at": observed_at.isoformat(),
+        "fault_state": FaultState(
+            instance_id=uuid4(),
+            generation=1,
+            mode="dependency_failure",
+            changed_at=observed_at - timedelta(seconds=30),
+        ).model_dump(mode="json"),
     }
 
     report = {
