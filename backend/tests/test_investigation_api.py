@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -537,6 +537,21 @@ def test_investigation_session_lifecycle(
 
 
 @pytest.mark.parametrize(
+    "network,prometheus_url,loki_url",
+    [
+        (
+            "host",
+            "http://127.0.0.1:9090",
+            "http://127.0.0.1:3100",
+        ),
+        (
+            "compose",
+            "http://prometheus:9090",
+            "http://loki:3100",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     ("outcome", "expected_status"),
     [
         ("success", 201),
@@ -552,7 +567,15 @@ def test_investigation_service_dependency_wiring(
     monkeypatch,
     outcome,
     expected_status,
+    network,
+    prometheus_url,
+    loki_url,
 ):
+    monkeypatch.setenv(
+        "OPSPILOT_SERVICE_NETWORK",
+        network,
+    )
+
     application.dependency_overrides.pop(get_investigation_service)
 
     factory = Mock()
@@ -716,12 +739,12 @@ def test_investigation_service_dependency_wiring(
 
     assert http_client.call_args_list == [
         call(
-            base_url="http://127.0.0.1:9090",
+            base_url=prometheus_url,
             timeout=5.0,
             trust_env=False,
         ),
         call(
-            base_url="http://127.0.0.1:3100",
+            base_url=loki_url,
             timeout=5.0,
             trust_env=False,
         ),
@@ -814,6 +837,223 @@ def test_investigation_service_handles_invalid_configuration(
         "MonitoringSettings",
         monitoring_config,
     )
+
+    monkeypatch.setattr(
+        investigations,
+        "HTTPClient",
+        http_client,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "create_llm",
+        llm_factory,
+    )
+
+    with TestClient(application) as client:
+        application.state.session_factory = Mock()
+
+        response = client.post(
+            f"/incidents/{investigation.incident_id}/investigations",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Investigation service unavailable",
+    }
+
+    http_client.assert_not_called()
+    llm_factory.assert_not_called()
+    service.run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "network,demo_url",
+    [
+        ("host", "http://127.0.0.1:8002"),
+        ("compose", "http://demo-api:8000"),
+    ],
+)
+def test_investigation_fault_client_uses_configured_network(
+    application,
+    service,
+    investigation,
+    monkeypatch,
+    network,
+    demo_url,
+):
+    monkeypatch.setenv(
+        "OPSPILOT_SERVICE_NETWORK",
+        network,
+    )
+
+    application.dependency_overrides.pop(
+        get_investigation_service,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "LLMSettings",
+        Mock(
+            return_value=SimpleNamespace(
+                model="openai/gpt-oss-20b",
+            ),
+        ),
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "MonitoringSettings",
+        Mock(
+            return_value=SimpleNamespace(
+                http_timeout_seconds=5.0,
+            ),
+        ),
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "FaultCaptureSettings",
+        Mock(
+            return_value=SimpleNamespace(
+                fault_token=SecretStr("test-fault-token"),
+            ),
+        ),
+    )
+
+    clients = [MagicMock() for _ in range(3)]
+
+    for client in clients:
+        client.__enter__.return_value = client
+
+    http_client = Mock(side_effect=clients)
+
+    monkeypatch.setattr(
+        investigations,
+        "HTTPClient",
+        http_client,
+    )
+
+    fault_client = Mock()
+
+    fault_constructor = Mock(
+        return_value=fault_client,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "FaultControlClient",
+        fault_constructor,
+    )
+
+    for name in (
+        "create_llm",
+        "PrometheusClient",
+        "LokiClient",
+        "MetricsCollector",
+        "InvestigationTools",
+        "InvestigationAgent",
+    ):
+        monkeypatch.setattr(
+            investigations,
+            name,
+            Mock(),
+        )
+
+    service_constructor = Mock(
+        return_value=service,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "InvestigationService",
+        service_constructor,
+    )
+
+    with TestClient(application) as client:
+        application.state.session_factory = Mock()
+
+        response = client.post(
+            f"/incidents/{investigation.incident_id}/investigations",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 201
+
+    assert http_client.call_count == 3
+
+    assert http_client.call_args_list[-1] == call(
+        base_url=demo_url,
+        timeout=5.0,
+        trust_env=False,
+        follow_redirects=False,
+    )
+
+    fault_constructor.assert_called_once_with(
+        demo_http=clients[2],
+        fault_token="test-fault-token",
+    )
+
+    assert service_constructor.call_args.kwargs["fault_client"] is fault_client
+
+    for client in clients:
+        client.__exit__.assert_called_once()
+
+
+def test_investigation_dependency_rejects_invalid_service_network(
+    application,
+    service,
+    investigation,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "OPSPILOT_SERVICE_NETWORK",
+        "invalid",
+    )
+
+    application.dependency_overrides.pop(
+        get_investigation_service,
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "LLMSettings",
+        Mock(
+            return_value=SimpleNamespace(
+                model="openai/gpt-oss-20b",
+            ),
+        ),
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "MonitoringSettings",
+        Mock(
+            return_value=SimpleNamespace(
+                http_timeout_seconds=5.0,
+            ),
+        ),
+    )
+
+    monkeypatch.setattr(
+        investigations,
+        "FaultCaptureSettings",
+        Mock(
+            return_value=SimpleNamespace(
+                fault_token=None,
+            ),
+        ),
+    )
+
+    http_client = Mock(
+        side_effect=AssertionError(
+            "HTTP initialization must not occur",
+        ),
+    )
+
+    llm_factory = Mock()
 
     monkeypatch.setattr(
         investigations,

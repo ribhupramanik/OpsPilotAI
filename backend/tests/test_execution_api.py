@@ -605,9 +605,37 @@ def test_execution_dependency_requires_fault_token(
         constructor.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "network,urls",
+    [
+        (
+            "host",
+            (
+                "http://127.0.0.1:8002",
+                "http://127.0.0.1:9090",
+                "http://127.0.0.1:3100",
+            ),
+        ),
+        (
+            "compose",
+            (
+                "http://demo-api:8000",
+                "http://prometheus:9090",
+                "http://loki:3100",
+            ),
+        ),
+    ],
+)
 def test_execution_dependency_constructs_service(
     execution_dependency_harness,
+    monkeypatch,
+    network,
+    urls,
 ):
+    monkeypatch.setenv(
+        "OPSPILOT_SERVICE_NETWORK",
+        network,
+    )
     harness = execution_dependency_harness
 
     dependency = get_execution_service(
@@ -635,11 +663,7 @@ def test_execution_dependency_constructs_service(
                 "trust_env": False,
                 "follow_redirects": False,
             }
-            for url in (
-                "http://127.0.0.1:8002",
-                "http://127.0.0.1:9090",
-                "http://127.0.0.1:3100",
-            )
+            for url in urls
         ]
 
         demo_http, prometheus_http, loki_http = harness.clients
@@ -813,3 +837,35 @@ def test_create_execution_without_database_configuration(
     assert response.json() == {
         "detail": "Execution data unavailable",
     }
+
+
+def test_execution_dependency_rejects_invalid_service_network(
+    execution_dependency_harness,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "OPSPILOT_SERVICE_NETWORK",
+        "invalid",
+    )
+
+    harness = execution_dependency_harness
+
+    dependency = get_execution_service(
+        harness.request,
+    )
+
+    try:
+        with pytest.raises(HTTPException) as captured:
+            next(dependency)
+
+        assert captured.value.status_code == 503
+
+        assert captured.value.detail == ("Execution service unavailable")
+
+        harness.http_factory.assert_not_called()
+
+        for constructor in harness.constructors.values():
+            constructor.assert_not_called()
+
+    finally:
+        dependency.close()
