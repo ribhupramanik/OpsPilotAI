@@ -19,6 +19,7 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import ValidationError
 
+from app.agents.llm import provider_error_detail
 from app.agents.schemas import (
     EvidenceRecord,
     IncidentContext,
@@ -57,9 +58,11 @@ class InvestigationExecutionError(RuntimeError):
         *,
         code: ExecutionErrorCode,
         stage: ExecutionStage,
+        detail: str | None = None,
     ) -> None:
         self.code = code
         self.stage = stage
+        self.detail = detail
 
         super().__init__(f"Investigation failed at {stage}: {code}")
 
@@ -279,10 +282,11 @@ class InvestigationAgent:
         try:
             response = self._reasoning_model.invoke(state["messages"])
 
-        except APIError:
+        except APIError as exc:
             raise InvestigationExecutionError(
                 code="provider_error",
                 stage="reason",
+                detail=provider_error_detail(exc),
             ) from None
 
         self._check_deadline(
@@ -490,10 +494,11 @@ class InvestigationAgent:
                     ]
                 )
 
-            except APIError:
+            except APIError as exc:
                 raise InvestigationExecutionError(
                     code="provider_error",
                     stage="finalize",
+                    detail=provider_error_detail(exc),
                 ) from None
 
             except (OutputParserException, ValidationError):
