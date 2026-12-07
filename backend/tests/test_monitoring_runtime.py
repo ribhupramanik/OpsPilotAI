@@ -91,14 +91,25 @@ def test_invalid_monitoring_configuration_is_rejected(
         MonitoringSettings(_env_file=None)
 
 
-@pytest.mark.parametrize(
-    "fails",
-    [False, True],
-)
+@pytest.mark.parametrize("network", ["host", "compose"])
+@pytest.mark.parametrize("fails", [False, True])
 def test_runtime_wires_dependencies_and_releases_resources(
     database_settings,
     fails,
+    network,
+    monkeypatch,
 ):
+
+    monkeypatch.setenv(
+        "OPSPILOT_SERVICE_NETWORK",
+        network,
+    )
+
+    prometheus_url = (
+        "http://prometheus:9090" if network == "compose" else "http://127.0.0.1:9090"
+    )
+
+    loki_url = "http://loki:3100" if network == "compose" else "http://127.0.0.1:3100"
     settings = MonitoringSettings(
         interval_seconds=30.0,
         http_timeout_seconds=8.0,
@@ -169,12 +180,12 @@ def test_runtime_wires_dependencies_and_releases_resources(
 
         assert create_http_client.call_args_list == [
             call(
-                base_url="http://127.0.0.1:9090",
+                base_url=prometheus_url,
                 timeout=8.0,
                 trust_env=False,
             ),
             call(
-                base_url="http://127.0.0.1:3100",
+                base_url=loki_url,
                 timeout=8.0,
                 trust_env=False,
             ),

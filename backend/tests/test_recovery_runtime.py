@@ -191,6 +191,7 @@ def test_recovery_configuration_accepts_boundaries(
     assert settings.http_timeout_seconds == timeout
 
 
+@pytest.mark.parametrize("network", ["host", "compose"])
 @pytest.mark.parametrize("fails", [False, True])
 def test_recovery_runtime_wires_dependencies_and_releases_resources(
     settings,
@@ -198,7 +199,24 @@ def test_recovery_runtime_wires_dependencies_and_releases_resources(
     fault_settings,
     dependencies,
     fails,
+    network,
+    monkeypatch,
 ):
+
+    monkeypatch.setenv(
+        "OPSPILOT_SERVICE_NETWORK",
+        network,
+    )
+
+    demo_url = (
+        "http://demo-api:8000" if network == "compose" else "http://127.0.0.1:8002"
+    )
+
+    prometheus_url = (
+        "http://prometheus:9090" if network == "compose" else "http://127.0.0.1:9090"
+    )
+
+    loki_url = "http://loki:3100" if network == "compose" else "http://127.0.0.1:3100"
     stop_event = Event()
 
     engine = dependencies.create_database_engine.return_value
@@ -241,19 +259,19 @@ def test_recovery_runtime_wires_dependencies_and_releases_resources(
 
     assert dependencies.http_client.call_args_list == [
         call(
-            base_url="http://127.0.0.1:8002",
+            base_url=demo_url,
             timeout=8.0,
             trust_env=False,
             follow_redirects=False,
         ),
         call(
-            base_url="http://127.0.0.1:9090",
+            base_url=prometheus_url,
             timeout=8.0,
             trust_env=False,
             follow_redirects=False,
         ),
         call(
-            base_url="http://127.0.0.1:3100",
+            base_url=loki_url,
             timeout=8.0,
             trust_env=False,
             follow_redirects=False,
