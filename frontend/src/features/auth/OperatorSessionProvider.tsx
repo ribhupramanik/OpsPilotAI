@@ -4,7 +4,6 @@ import {
   useRef,
   useState,
   type ReactNode,
-  type RefObject,
 } from "react";
 import {
   MutationCache,
@@ -23,23 +22,22 @@ type OperatorSessionProviderProps = {
 type SessionQueryProviderProps = {
   children: ReactNode;
   authenticated: boolean;
-  activeClient: RefObject<QueryClient | null>;
+  isActiveClient: (client: QueryClient) => boolean;
+  activateClient: (client: QueryClient) => () => void;
   disconnect: () => void;
 };
 
 function SessionQueryProvider({
   children,
   authenticated,
-  activeClient,
+  isActiveClient,
+  activateClient,
   disconnect,
 }: SessionQueryProviderProps) {
   const [queryClient] = useState(() => {
-    function handleUnauthorized(
-      error: unknown,
-      requiresOperator: unknown,
-    ) {
+    function handleUnauthorized(error: unknown, requiresOperator: unknown) {
       if (
-        activeClient.current === client &&
+        isActiveClient(client) &&
         authenticated &&
         requiresOperator === true &&
         error instanceof ApiError &&
@@ -53,23 +51,12 @@ function SessionQueryProvider({
     const client = new QueryClient({
       queryCache: new QueryCache({
         onError: (error, query) => {
-          handleUnauthorized(
-            error,
-            query.meta?.requiresOperator,
-          );
+          handleUnauthorized(error, query.meta?.requiresOperator);
         },
       }),
       mutationCache: new MutationCache({
-        onError: (
-          error,
-          _variables,
-          _context,
-          mutation,
-        ) => {
-          handleUnauthorized(
-            error,
-            mutation.meta?.requiresOperator,
-          );
+        onError: (error, _variables, _context, mutation) => {
+          handleUnauthorized(error, mutation.meta?.requiresOperator);
         },
       }),
       defaultOptions: {
@@ -86,19 +73,11 @@ function SessionQueryProvider({
   });
 
   useLayoutEffect(() => {
-    activeClient.current = queryClient;
-
-    return () => {
-      activeClient.current = null;
-
-      queryClient.clear();
-    };
-  }, [activeClient, queryClient]);
+    return activateClient(queryClient);
+  }, [activateClient, queryClient]);
 
   return (
-    <QueryClientProvider client={queryClient}>
-      {children}
-    </QueryClientProvider>
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   );
 }
 
@@ -111,14 +90,30 @@ export function OperatorSessionProvider({
     ...state
   } = useOperatorSession();
 
-  const activeClient = useRef<QueryClient | null>(null);
+  const activeClientRef = useRef<QueryClient | null>(null);
 
   const [generation, setGeneration] = useState(0);
 
-  const resetQueryScope = useCallback(() => {
-    const previousClient = activeClient.current;
+  const isActiveClient = useCallback((client: QueryClient) => {
+    return activeClientRef.current === client;
+  }, []);
 
-    activeClient.current = null;
+  const activateClient = useCallback((client: QueryClient) => {
+    activeClientRef.current = client;
+
+    return () => {
+      if (activeClientRef.current === client) {
+        activeClientRef.current = null;
+      }
+
+      client.clear();
+    };
+  }, []);
+
+  const resetQueryScope = useCallback(() => {
+    const previousClient = activeClientRef.current;
+
+    activeClientRef.current = null;
 
     previousClient?.clear();
 
@@ -151,7 +146,8 @@ export function OperatorSessionProvider({
       <SessionQueryProvider
         key={`${generation}:${state.status}`}
         authenticated={state.status === "connected"}
-        activeClient={activeClient}
+        isActiveClient={isActiveClient}
+        activateClient={activateClient}
         disconnect={disconnect}
       >
         {children}
