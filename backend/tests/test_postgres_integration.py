@@ -20,6 +20,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from fastapi import Response
 from fastapi.testclient import TestClient
 from groq import APIError
 from sqlalchemy import create_engine, event, inspect, pool, select, text
@@ -40,7 +41,7 @@ from app.agents.schemas import (
 )
 from app.agents.service import InvestigationService
 from app.agents.state import initialize_investigation
-from app.api.routes import remediation
+from app.api.routes import dashboard, remediation
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.database import (
     create_database_engine,
@@ -4713,6 +4714,11 @@ def test_remediation_execution_migration_lifecycle(
                     "23514",
                 )
 
+                recovery_count_before = dashboard.get_dashboard_summary(
+                    response=Response(),
+                    session=session,
+                ).active_recoveries
+
                 session.execute(
                     update_execution(
                         recovery_id,
@@ -4723,6 +4729,14 @@ def test_remediation_execution_migration_lifecycle(
                 )
 
                 pending_recovery = load_execution(recovery_id)
+
+                assert (
+                    dashboard.get_dashboard_summary(
+                        response=Response(),
+                        session=session,
+                    ).active_recoveries
+                    == recovery_count_before + 1
+                )
 
                 assert pending_recovery["status"] == "pending_recovery"
 
@@ -4946,6 +4960,14 @@ def test_remediation_execution_migration_lifecycle(
                 )
 
                 terminal_recovery = load_execution(recovery_id)
+
+                assert (
+                    dashboard.get_dashboard_summary(
+                        response=Response(),
+                        session=session,
+                    ).active_recoveries
+                    == recovery_count_before
+                )
 
                 assert terminal_recovery["status"] == "indeterminate"
 
@@ -9222,3 +9244,315 @@ def _verify_recovery_attempt_constraints(
         assert load_attempts(connection) == []
 
     assert engine.pool.checkedout() == 0
+
+
+def test_dashboard_summary_postgres_aggregation(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_HOST",
+        settings.host,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_PORT",
+        str(settings.port),
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_DATABASE",
+        settings.database,
+    )
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+    )
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    fixed_now = datetime.now(UTC).replace(
+        hour=12,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = fixed_now
+
+    monkeypatch.setattr(dashboard, "datetime", clock)
+
+    today = fixed_now.replace(hour=0)
+    oldest_day = today - timedelta(days=6)
+
+    try:
+        with session_scope(factory) as session:
+            baseline = dashboard.get_dashboard_summary(
+                response=Response(),
+                session=session,
+            )
+
+            service_name = f"dashboard-test-{uuid4().hex}"
+
+            def create_incident(status, created_at):
+                incident = Incident(
+                    id=uuid4(),
+                    title="Dashboard aggregation incident",
+                    description="Synthetic aggregation verification",
+                    service_name=service_name,
+                    severity="high",
+                    status=status,
+                    created_at=created_at,
+                )
+
+                session.add(incident)
+                session.flush()
+
+                return incident
+
+            create_incident(
+                "resolved",
+                oldest_day - timedelta(microseconds=1),
+            )
+
+            create_incident(
+                "open",
+                oldest_day - timedelta(days=2),
+            )
+
+            open_incident = create_incident(
+                "open",
+                oldest_day,
+            )
+
+            investigating_incident = create_incident(
+                "investigating",
+                oldest_day + timedelta(days=1),
+            )
+
+            resolved_incident = create_incident(
+                "resolved",
+                today - timedelta(microseconds=1),
+            )
+
+            create_incident("open", today)
+
+            create_incident(
+                "resolved",
+                today + timedelta(hours=1),
+            )
+
+            create_incident(
+                "resolved",
+                today + timedelta(days=1),
+            )
+
+            def create_investigation(incident):
+                investigation = Investigation(
+                    id=uuid4(),
+                    incident_id=incident.id,
+                    model_name="openai/gpt-oss-20b",
+                    status="completed",
+                    incident_context={
+                        "incident_id": str(incident.id),
+                        "service_name": service_name,
+                        "severity": incident.severity,
+                        "title": incident.title,
+                    },
+                    report={
+                        "status": "completed",
+                        "summary": "Synthetic operational incident",
+                        "hypotheses": [
+                            {
+                                "statement": "Requests are failing",
+                                "confidence": "high",
+                                "evidence_ids": ["E1"],
+                            }
+                        ],
+                        "recommended_actions": [
+                            "Inspect operational metrics",
+                        ],
+                        "limitations": [
+                            "Synthetic evidence",
+                        ],
+                    },
+                    evidence=[
+                        {
+                            "evidence_id": "E1",
+                            "source": "prometheus",
+                            "observed_at": fixed_now.isoformat(),
+                            "summary": "error_rate_percent=100%",
+                        }
+                    ],
+                    tool_calls_used=1,
+                )
+
+                session.add(investigation)
+                session.flush()
+
+                return investigation
+
+            open_investigation = create_investigation(
+                open_incident,
+            )
+
+            investigating = create_investigation(
+                investigating_incident,
+            )
+
+            resolved_investigation = create_investigation(
+                resolved_incident,
+            )
+
+            def create_attempt(
+                investigation,
+                *,
+                requires_approval=True,
+                decision=None,
+            ):
+                actions = [
+                    "check_service_health",
+                    "inspect_service_metrics",
+                ]
+
+                if requires_approval:
+                    actions.append("reset_demo_fault")
+
+                attempt = RemediationAttempt(
+                    id=uuid4(),
+                    investigation_id=investigation.id,
+                    model_name="openai/gpt-oss-20b",
+                    status="planned",
+                    plan={
+                        "summary": "Synthetic remediation proposal",
+                        "actions": [
+                            {
+                                "action": action,
+                                "target_service": "demo-api",
+                                "reason": "Verify dashboard aggregation",
+                                "evidence_ids": ["E1"],
+                            }
+                            for action in actions
+                        ],
+                        "limitations": [
+                            "Integration testing only",
+                        ],
+                    },
+                    risk_level=("medium" if requires_approval else "low"),
+                    changes_state=requires_approval,
+                    requires_approval=requires_approval,
+                )
+
+                session.add(attempt)
+                session.flush()
+
+                if decision is not None:
+                    fingerprint = compute_review_fingerprint(
+                        attempt=attempt,
+                        investigation=investigation,
+                    )
+
+                    session.add(
+                        RemediationApproval(
+                            id=uuid4(),
+                            remediation_attempt_id=attempt.id,
+                            reviewer_id="dashboard-test",
+                            decision=decision,
+                            reason="Aggregation verification",
+                            review_fingerprint=fingerprint,
+                            fingerprint_version=1,
+                        )
+                    )
+
+                    session.flush()
+
+                return attempt
+
+            create_attempt(open_investigation)
+            create_attempt(investigating)
+
+            create_attempt(resolved_investigation)
+
+            create_attempt(
+                open_investigation,
+                decision="approved",
+            )
+
+            create_attempt(
+                open_investigation,
+                decision="rejected",
+            )
+
+            create_attempt(
+                open_investigation,
+                requires_approval=False,
+            )
+
+            session.add_all(
+                [
+                    RemediationAttempt(
+                        id=uuid4(),
+                        investigation_id=open_investigation.id,
+                        model_name="openai/gpt-oss-20b",
+                        status="abstained",
+                        abstention={
+                            "reason": "Insufficient evidence",
+                        },
+                    ),
+                    RemediationAttempt(
+                        id=uuid4(),
+                        investigation_id=open_investigation.id,
+                        model_name="openai/gpt-oss-20b",
+                        status="failed",
+                        error_code="planning_failed",
+                    ),
+                ]
+            )
+
+            session.flush()
+
+            response = Response()
+
+            summary = dashboard.get_dashboard_summary(
+                response=response,
+                session=session,
+            )
+
+            assert response.headers["cache-control"] == "no-store"
+
+            assert summary.generated_at == fixed_now
+
+            assert summary.active_incidents == baseline.active_incidents + 4
+
+            assert summary.pending_approvals == baseline.pending_approvals + 2
+
+            assert summary.active_recoveries == baseline.active_recoveries
+
+            assert [point.date for point in summary.incident_activity] == [
+                oldest_day.date() + timedelta(days=index) for index in range(7)
+            ]
+
+            activity_deltas = [
+                current.count - previous.count
+                for current, previous in zip(
+                    summary.incident_activity,
+                    baseline.incident_activity,
+                    strict=True,
+                )
+            ]
+
+            assert activity_deltas == [1, 1, 0, 0, 0, 1, 2]
+
+            session.rollback()
+
+    finally:
+        engine.dispose()
