@@ -29,10 +29,10 @@ export default function OperatorConnection() {
 
   if (session.status === "connected") {
     return (
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex min-h-9 flex-wrap items-center gap-3">
         <div
           role="status"
-          className="flex items-center gap-2 text-sm text-success"
+          className="inline-flex h-9 items-center gap-2 whitespace-nowrap text-xs font-medium text-success"
         >
           <CheckCircle2 className="h-4 w-4" />
 
@@ -42,7 +42,7 @@ export default function OperatorConnection() {
         <button
           type="button"
           onClick={session.disconnect}
-          className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-muted transition-colors hover:border-danger/40 hover:text-danger"
+          className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-md border border-border bg-background px-3 text-xs font-medium text-muted transition-colors hover:border-danger/40 hover:text-danger"
         >
           <LogOut className="h-4 w-4" />
           Disconnect
@@ -53,10 +53,10 @@ export default function OperatorConnection() {
 
   if (session.status === "connecting") {
     return (
-      <div className="flex items-center gap-3">
+      <div className="flex min-h-9 items-center gap-3">
         <div
           role="status"
-          className="flex items-center gap-2 text-sm text-muted"
+          className="inline-flex h-9 items-center gap-2 whitespace-nowrap text-xs font-medium text-muted"
         >
           <LoaderCircle className="h-4 w-4 animate-spin" />
 
@@ -66,7 +66,7 @@ export default function OperatorConnection() {
         <button
           type="button"
           onClick={session.disconnect}
-          className="rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-muted hover:text-foreground"
+          className="inline-flex h-9 items-center justify-center rounded-md border border-border bg-background px-3 text-xs font-medium text-muted transition-colors hover:text-foreground"
         >
           Cancel
         </button>
@@ -75,43 +75,51 @@ export default function OperatorConnection() {
   }
 
   return (
-    <div className="flex flex-col items-start gap-2">
-      <div role="status" className="flex items-center gap-2 text-xs text-muted">
-        <UserCircle className="h-4 w-4" />
+    <div className="flex w-full min-w-0 flex-col gap-2 sm:w-auto">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div
+          role="status"
+          className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap text-xs font-medium text-muted"
+        >
+          <UserCircle className="h-4 w-4" />
 
-        <span>Not connected</span>
+          <span>Not connected</span>
+        </div>
+
+        <form
+          onSubmit={handleSubmit}
+          className="flex w-full min-w-0 items-center gap-2 sm:w-auto"
+        >
+          <label htmlFor="operator-token" className="sr-only">
+            Operator token
+          </label>
+
+          <input
+            id="operator-token"
+            type="password"
+            value={draftToken}
+            onChange={(event) => setDraftToken(event.target.value)}
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            placeholder="Enter operator token"
+            className="h-9 min-w-0 flex-1 rounded-md border border-border bg-background px-3 text-sm text-foreground transition-colors placeholder:text-muted hover:border-muted/40 focus:border-accent sm:w-52 sm:flex-none"
+          />
+
+          <button
+            type="submit"
+            className="inline-flex h-9 shrink-0 items-center justify-center rounded-md bg-accent px-4 text-xs font-semibold text-background transition-colors hover:bg-accent/80"
+          >
+            Connect
+          </button>
+        </form>
       </div>
 
-      <form
-        onSubmit={handleSubmit}
-        className="flex flex-wrap items-center gap-2"
-      >
-        <label htmlFor="operator-token" className="sr-only">
-          Operator token
-        </label>
-
-        <input
-          id="operator-token"
-          type="password"
-          value={draftToken}
-          onChange={(event) => setDraftToken(event.target.value)}
-          autoComplete="off"
-          autoCapitalize="none"
-          spellCheck={false}
-          placeholder="Enter operator token"
-          className="w-full min-w-0 rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted focus:border-accent sm:w-56"
-        />
-
-        <button
-          type="submit"
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-background transition-colors hover:bg-accent/80"
-        >
-          Connect
-        </button>
-      </form>
-
       {session.error !== null && (
-        <p role="alert" className="text-xs text-danger">
+        <p
+          role="alert"
+          className="text-xs leading-relaxed text-danger sm:text-right"
+        >
           {errorMessages[session.error]}
         </p>
       )}
