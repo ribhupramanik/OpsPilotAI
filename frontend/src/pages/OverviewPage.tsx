@@ -1,8 +1,8 @@
+import { skipToken, useQuery } from "@tanstack/react-query";
 import {
   Activity,
   AlertTriangle,
   BrainCircuit,
-  ChartNoAxesCombined,
   RefreshCw,
   ShieldCheck,
   Zap,
@@ -11,22 +11,31 @@ import MetricCard from "../components/ui/MetricCard";
 import PageHeading from "../components/ui/PageHeading";
 import { useOperatorSessionContext } from "../features/auth/operatorSessionContext";
 import ApiReadinessCard from "../features/dashboard/ApiReadinessCard";
+import IncidentActivity from "../features/dashboard/IncidentActivity";
 import RecentIncidents from "../features/dashboard/RecentIncidents";
+import { getDashboardSummary } from "../lib/api/endpoints";
+import type { DashboardSummaryResponse } from "../lib/api/schemas";
 
 const metrics = [
   {
     title: "Active incidents",
     icon: AlertTriangle,
+    key: "active_incidents",
+    description: "Open or investigating",
   },
   {
     title: "Pending approvals",
     icon: ShieldCheck,
+    key: "pending_approvals",
+    description: "Plans awaiting a decision",
   },
   {
     title: "Active recoveries",
     icon: RefreshCw,
+    key: "active_recoveries",
+    description: "Awaiting recovery verification",
   },
-];
+] as const;
 
 const stages = [
   {
@@ -59,6 +68,21 @@ const stages = [
 export default function OverviewPage() {
   const { token } = useOperatorSessionContext();
 
+  const summary = useQuery<DashboardSummaryResponse>({
+    queryKey: ["dashboard", "summary"],
+    queryFn:
+      token === null
+        ? skipToken
+        : ({ signal }) => getDashboardSummary(token, signal),
+    enabled: token !== null,
+    meta: {
+      requiresOperator: true,
+    },
+    refetchInterval: 15000,
+  });
+
+  const data = summary.isSuccess ? summary.data : undefined;
+
   return (
     <div className="mx-auto max-w-400">
       <PageHeading
@@ -68,7 +92,21 @@ export default function OverviewPage() {
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {metrics.map((metric) => (
-          <MetricCard key={metric.title} {...metric} />
+          <MetricCard
+            key={metric.key}
+            title={metric.title}
+            icon={metric.icon}
+            value={data === undefined ? "—" : String(data[metric.key])}
+            description={
+              token === null
+                ? "Awaiting data"
+                : summary.isPending
+                  ? "Loading statistics"
+                  : summary.isError
+                    ? "Statistics unavailable"
+                    : metric.description
+            }
+          />
         ))}
 
         {token === null ? (
@@ -78,23 +116,22 @@ export default function OverviewPage() {
         )}
       </div>
 
-      {token === null ? (
-        <section className="mt-6 rounded-xl border border-border bg-surface p-6">
-          <h2 className="text-base font-semibold">Incident activity</h2>
+      <IncidentActivity
+        state={
+          token === null
+            ? { status: "disconnected" }
+            : summary.isPending
+              ? { status: "loading" }
+              : summary.isError
+                ? { status: "unavailable" }
+                : {
+                    status: "ready",
+                    summary: summary.data,
+                  }
+        }
+      />
 
-          <p className="mt-1 text-sm text-muted">
-            Operational incident activity over time
-          </p>
-
-          <div className="flex min-h-64 flex-col items-center justify-center gap-3">
-            <ChartNoAxesCombined className="h-10 w-10 text-muted/50" />
-
-            <p className="text-sm text-muted">Awaiting operational metrics</p>
-          </div>
-        </section>
-      ) : (
-        <RecentIncidents token={token} />
-      )}
+      {token !== null && <RecentIncidents token={token} />}
 
       <section className="mt-6 rounded-xl border border-border bg-surface p-6">
         <h2 className="text-base font-semibold">Remediation lifecycle</h2>
