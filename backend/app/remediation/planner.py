@@ -10,6 +10,7 @@ from langchain_groq import ChatGroq
 from langsmith import tracing_context
 from pydantic import ValidationError
 
+from app.agents.llm import provider_error_detail
 from app.agents.schemas import (
     EvidenceRecord,
     IncidentContext,
@@ -17,6 +18,9 @@ from app.agents.schemas import (
     validate_report_evidence,
 )
 from app.remediation.catalogue import ACTION_CATALOGUE
+from app.remediation.execution_safety import (
+    FAULT_INCIDENT_COMPATIBILITY,
+)
 from app.remediation.policy import (
     RemediationPolicyEngine,
     RemediationPolicyError,
@@ -57,6 +61,16 @@ PLANNING_PROMPT = (
     "Before proposing reset_demo_fault, include check_service_health "
     "and inspect_service_metrics for the same target service. "
     "Propose a reset only as a conditional sandbox recovery action. "
+    "The supplied action catalogue is the authoritative list of "
+    "actions permitted for this investigation. "
+    "If reset_demo_fault is absent from the supplied catalogue, "
+    "do not propose it under any circumstances. "
+    "An elevated error rate, HTTP 503 responses, high latency, "
+    "or an unavailable monitoring target do not independently "
+    "establish that a sandbox fault is active. "
+    "Do not infer a fault state from operational symptoms. "
+    "Use diagnostic actions when a compatible captured fault "
+    "state is unavailable. "
     "State-changing actions require separate human authorization "
     "and execution-time verification. "
     "Do not generate commands, execution parameters or approval decisions. "
@@ -71,8 +85,10 @@ class RemediationPlanningError(RuntimeError):
         self,
         *,
         code: PlanningErrorCode,
+        detail: str | None = None,
     ) -> None:
         self.code = code
+        self.detail = detail
 
         super().__init__(f"Remediation planning failed: {code}")
 
@@ -130,6 +146,23 @@ class RemediationPlanner:
         except ValueError:
             raise RemediationPlanningError(code="invalid_input") from None
 
+        fault_state = context.fault_state
+
+        reset_eligible = (
+            fault_state is not None
+            and fault_state.changed_at <= context.first_observed_at
+            and FAULT_INCIDENT_COMPATIBILITY.get(
+                fault_state.mode,
+            )
+            == context.incident_kind
+        )
+
+        allowed_catalogue = {
+            name: definition
+            for name, definition in ACTION_CATALOGUE.items()
+            if not definition.changes_state or reset_eligible
+        }
+
         payload = {
             "incident_context": context.model_dump(
                 mode="json",
@@ -145,7 +178,7 @@ class RemediationPlanner:
                     "changes_state": definition.changes_state,
                     "requires_approval": definition.requires_approval,
                 }
-                for definition in ACTION_CATALOGUE.values()
+                for definition in allowed_catalogue.values()
             ],
         }
 
@@ -156,16 +189,52 @@ class RemediationPlanner:
 
         try:
             with tracing_context(enabled=False):
-                result = self._model.invoke(messages)
+                try:
+                    result = self._model.invoke(messages)
 
-        except APIError:
-            raise RemediationPlanningError(code="provider_error") from None
+                except (OutputParserException, ValidationError):
+                    result = self._model.invoke(
+                        [
+                            *messages,
+                            HumanMessage(
+                                content=(
+                                    "The previous response did not satisfy "
+                                    "the required structured output schema. "
+                                    "Generate a corrected structured proposal. "
+                                    "Include all required fields. "
+                                    "Use only permitted actions and existing "
+                                    "evidence identifiers. "
+                                    "Ensure actions are unique and correctly "
+                                    "ordered. "
+                                    "Preserve all safety restrictions."
+                                ),
+                            ),
+                        ],
+                    )
 
-        except (OutputParserException, ValidationError):
-            raise RemediationPlanningError(code="invalid_plan") from None
+        except APIError as exc:
+            raise RemediationPlanningError(
+                code="provider_error",
+                detail=provider_error_detail(exc),
+            ) from None
+
+        except OutputParserException:
+            raise RemediationPlanningError(
+                code="invalid_plan",
+                detail="structured_output_error",
+            ) from None
+
+        except ValidationError:
+            raise RemediationPlanningError(
+                code="invalid_plan",
+                detail="schema_validation_error",
+            ) from None
 
         if not isinstance(result, RemediationProposal):
-            raise RemediationPlanningError(code="invalid_plan")
+            raise RemediationPlanningError(
+                code="invalid_plan",
+                detail="unexpected_output_type",
+            )
 
         try:
             proposal = RemediationProposal.model_validate(
@@ -183,13 +252,26 @@ class RemediationPlanner:
             )
 
         except ValidationError:
-            raise RemediationPlanningError(code="invalid_plan") from None
+            raise RemediationPlanningError(
+                code="invalid_plan",
+                detail="schema_validation_error",
+            ) from None
 
         known_evidence_ids = {record.evidence_id for record in evidence}
 
         for action in validated_plan.actions:
-            if not set(action.evidence_ids).issubset(known_evidence_ids):
-                raise RemediationPlanningError(code="invalid_plan")
+            if not set(action.evidence_ids).issubset(
+                known_evidence_ids,
+            ):
+                raise RemediationPlanningError(
+                    code="invalid_plan",
+                    detail="unknown_evidence_reference",
+                )
+
+            if action.action not in allowed_catalogue:
+                raise RemediationPlanningError(
+                    code="policy_rejected",
+                )
 
         try:
             self._policy_engine.evaluate(validated_plan)
