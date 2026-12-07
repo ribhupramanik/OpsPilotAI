@@ -232,6 +232,18 @@ def test_prometheus_incident_observability(monkeypatch):
 
     environment["OPSPILOT_POSTGRES_APP_PASSWORD"] = secrets.token_hex(24)
 
+    environment["OPSPILOT_OPERATOR_TOKEN"] = secrets.token_urlsafe(48)
+
+    environment["OPSPILOT_OPERATOR_REVIEWER_ID"] = "integration-operator"
+
+    environment["GROQ_API_KEY"] = "unused-integration-test-key"
+
+    environment["OPSPILOT_RECOVERY_INTERVAL_SECONDS"] = "2"
+
+    environment["OPSPILOT_RECOVERY_BATCH_SIZE"] = "10"
+
+    environment["OPSPILOT_RECOVERY_HTTP_TIMEOUT_SECONDS"] = "5"
+
     monkeypatch.setenv(
         "OPSPILOT_POSTGRES_HOST",
         "127.0.0.1",
@@ -269,6 +281,12 @@ def test_prometheus_incident_observability(monkeypatch):
                 "compose.demo.yaml",
                 "-f",
                 "compose.prometheus.yaml",
+                "-f",
+                "compose.migrations.yaml",
+                "-f",
+                "compose.loki.yaml",
+                "-f",
+                "compose.runtime.yaml",
                 *arguments,
             ],
             cwd=PROJECT_ROOT,
@@ -306,6 +324,7 @@ def test_prometheus_incident_observability(monkeypatch):
             "demo-api",
             "prometheus",
             "postgres",
+            "loki",
         )
         config = Config(
             str(PROJECT_ROOT / "backend" / "alembic.ini"),
@@ -789,11 +808,54 @@ def test_prometheus_incident_observability(monkeypatch):
                     clock=lambda: datetime.now(UTC),
                 )
 
-                result = restarted_service.complete_recovery(
-                    execution_id=execution_id,
+                compose(
+                    "up",
+                    "-d",
+                    "--no-deps",
+                    "--wait",
+                    "--wait-timeout",
+                    "30",
+                    "recovery",
                 )
 
-                assert result == "succeeded"
+                deadline = monotonic() + 120
+
+                while monotonic() < deadline:
+                    assert request_order() == 200
+
+                    with session_scope(factory) as observer:
+                        execution = observer.get(
+                            RemediationExecution,
+                            execution_id,
+                        )
+
+                        assert execution is not None
+
+                        status = execution.status
+
+                    if status == "succeeded":
+                        break
+
+                    assert status == "pending_recovery", status
+
+                    sleep(0.2)
+
+                else:
+                    pytest.fail(
+                        "Recovery worker did not settle the execution",
+                    )
+
+                assert fault_client.get_state() == acknowledged_fault
+
+                print(
+                    "PASS: Containerized recovery worker "
+                    "automatically settled the pending execution"
+                )
+
+                compose(
+                    "stop",
+                    "recovery",
+                )
 
                 with session_scope(factory) as observer:
                     execution = observer.get(
@@ -999,6 +1061,7 @@ def test_prometheus_incident_observability(monkeypatch):
             "--tail=100",
             "prometheus",
             "demo-api",
+            "recovery",
             check=False,
         )
 
