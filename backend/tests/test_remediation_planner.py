@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -43,6 +43,29 @@ def make_context(**overrides):
     values.update(overrides)
 
     return IncidentContext(**values)
+
+
+def make_fault_context(
+    *,
+    mode="error_rate",
+    incident_kind="elevated_error_rate",
+    changed_seconds=-10,
+):
+    context = make_context(
+        incident_kind=incident_kind,
+    )
+
+    return make_context(
+        incident_kind=incident_kind,
+        fault_state={
+            "instance_id": uuid4(),
+            "generation": 3,
+            "mode": mode,
+            "changed_at": (
+                context.first_observed_at + timedelta(seconds=changed_seconds)
+            ),
+        },
+    )
 
 
 def make_evidence():
@@ -392,8 +415,10 @@ def test_planner_rejects_policy_violating_plan():
     planner = RemediationPlanner(model=model)
 
     with pytest.raises(RemediationPlanningError) as error:
-        propose(planner)
-
+        propose(
+            planner,
+            context=make_fault_context(),
+        )
     assert error.value.code == "policy_rejected"
 
 
@@ -423,7 +448,10 @@ def test_planner_accepts_policy_compliant_reset_proposal():
 
     planner = RemediationPlanner(model=model)
 
-    result = propose(planner)
+    result = propose(
+        planner,
+        context=make_fault_context(),
+    )
 
     assert [action.action for action in result.actions] == actions
 
@@ -470,7 +498,10 @@ def test_planner_supplies_trusted_action_catalogue():
     model = make_model()
     planner = RemediationPlanner(model=model)
 
-    propose(planner)
+    propose(
+        planner,
+        context=make_fault_context(),
+    )
 
     messages = model.with_structured_output.return_value.invoke.call_args.args[0]
 
@@ -562,3 +593,327 @@ def test_planner_rejects_mutated_abstention_without_limitations():
         propose(planner)
 
     assert error.value.code == "invalid_plan"
+
+
+FAULT_CONTEXT_CASES = [
+    (None, "elevated_error_rate", -10, False),
+    ("normal", "elevated_error_rate", -10, False),
+    ("error_rate", "high_latency", -10, False),
+    ("high_latency", "elevated_error_rate", -10, False),
+    ("dependency_failure", "high_latency", -10, False),
+    ("error_rate", "target_unavailable", -10, False),
+    ("error_rate", "elevated_error_rate", 1, False),
+    ("error_rate", "elevated_error_rate", 0, True),
+    ("error_rate", "elevated_error_rate", -10, True),
+    ("dependency_failure", "elevated_error_rate", -10, True),
+    ("high_latency", "high_latency", -10, True),
+]
+
+
+def build_fault_context(
+    mode,
+    incident_kind,
+    changed_seconds,
+):
+    if mode is None:
+        return make_context(
+            incident_kind=incident_kind,
+        )
+
+    return make_fault_context(
+        mode=mode,
+        incident_kind=incident_kind,
+        changed_seconds=changed_seconds,
+    )
+
+
+def make_reset_proposal():
+    return RemediationProposal(
+        summary="Inspect the service before conditional recovery",
+        actions=[
+            {
+                "action": action,
+                "target_service": "demo-api",
+                "reason": "Inspect and conditionally recover the service",
+                "evidence_ids": ["E1"],
+            }
+            for action in (
+                "check_service_health",
+                "inspect_service_metrics",
+                "reset_demo_fault",
+            )
+        ],
+        limitations=[
+            "Current fault conditions require independent verification",
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "incident_kind", "changed_seconds", "eligible"),
+    FAULT_CONTEXT_CASES,
+)
+def test_planner_filters_catalogue_by_fault_context(
+    mode,
+    incident_kind,
+    changed_seconds,
+    eligible,
+):
+    context = build_fault_context(
+        mode,
+        incident_kind,
+        changed_seconds,
+    )
+
+    model = make_model()
+
+    planner = RemediationPlanner(
+        model=model,
+    )
+
+    propose(
+        planner,
+        context=context,
+    )
+
+    messages = model.with_structured_output.return_value.invoke.call_args.args[0]
+
+    payload = json.loads(
+        messages[1].content,
+    )
+
+    actions = {definition["action"] for definition in payload["action_catalogue"]}
+
+    expected = {
+        "check_service_health",
+        "inspect_service_metrics",
+        "inspect_service_logs",
+    }
+
+    if eligible:
+        expected.add("reset_demo_fault")
+
+    assert actions == expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "incident_kind", "changed_seconds", "eligible"),
+    FAULT_CONTEXT_CASES,
+)
+def test_planner_enforces_contextual_reset_eligibility(
+    mode,
+    incident_kind,
+    changed_seconds,
+    eligible,
+):
+    context = build_fault_context(
+        mode,
+        incident_kind,
+        changed_seconds,
+    )
+
+    model = make_model()
+
+    model.with_structured_output.return_value.invoke.return_value = (
+        make_reset_proposal()
+    )
+
+    planner = RemediationPlanner(
+        model=model,
+    )
+
+    if eligible:
+        result = propose(
+            planner,
+            context=context,
+        )
+
+        assert isinstance(
+            result,
+            RemediationPlan,
+        )
+
+        assert [action.action for action in result.actions] == [
+            "check_service_health",
+            "inspect_service_metrics",
+            "reset_demo_fault",
+        ]
+
+    else:
+        with pytest.raises(
+            RemediationPlanningError,
+        ) as captured:
+            propose(
+                planner,
+                context=context,
+            )
+
+        assert captured.value.code == "policy_rejected"
+
+
+def test_planner_recovers_from_structured_output_failure():
+    model = make_model()
+
+    invoke = model.with_structured_output.return_value.invoke
+
+    invoke.side_effect = [
+        OutputParserException(
+            "Sensitive invalid generated content",
+        ),
+        make_plan(),
+    ]
+
+    planner = RemediationPlanner(
+        model=model,
+    )
+
+    result = propose(planner)
+
+    assert isinstance(result, RemediationPlan)
+
+    assert invoke.call_count == 2
+
+    initial_messages = invoke.call_args_list[0].args[0]
+
+    corrected_messages = invoke.call_args_list[1].args[0]
+
+    assert corrected_messages[:-1] == initial_messages
+
+    assert isinstance(
+        corrected_messages[-1],
+        HumanMessage,
+    )
+
+    assert "Sensitive invalid generated content" not in str(
+        corrected_messages,
+    )
+
+    assert "structured" in corrected_messages[-1].content.lower()
+
+
+def test_planner_recovers_from_schema_validation_failure():
+    model = make_model()
+
+    with pytest.raises(ValidationError) as captured:
+        RemediationProposal.model_validate({})
+
+    invoke = model.with_structured_output.return_value.invoke
+
+    invoke.side_effect = [
+        captured.value,
+        make_plan(),
+    ]
+
+    planner = RemediationPlanner(
+        model=model,
+    )
+
+    result = propose(planner)
+
+    assert isinstance(result, RemediationPlan)
+
+    assert invoke.call_count == 2
+
+
+def test_planner_bounds_structured_output_recovery():
+    model = make_model()
+
+    invoke = model.with_structured_output.return_value.invoke
+
+    invoke.side_effect = OutputParserException(
+        "Sensitive generated content",
+    )
+
+    planner = RemediationPlanner(
+        model=model,
+    )
+
+    with pytest.raises(
+        RemediationPlanningError,
+    ) as captured:
+        propose(planner)
+
+    assert captured.value.code == "invalid_plan"
+
+    assert captured.value.detail == "structured_output_error"
+
+    assert invoke.call_count == 2
+
+    assert "Sensitive generated content" not in str(
+        captured.value,
+    )
+
+
+def test_planner_does_not_retry_provider_failure():
+    model = make_model()
+
+    invoke = model.with_structured_output.return_value.invoke
+
+    invoke.side_effect = APIError(
+        "Sensitive provider details",
+        request=httpx.Request(
+            "POST",
+            "https://api.groq.com",
+        ),
+        body=None,
+    )
+
+    planner = RemediationPlanner(
+        model=model,
+    )
+
+    with pytest.raises(
+        RemediationPlanningError,
+    ) as captured:
+        propose(planner)
+
+    assert captured.value.code == "provider_error"
+
+    assert invoke.call_count == 1
+
+
+def test_planner_revalidates_corrected_proposal():
+    model = make_model()
+
+    invoke = model.with_structured_output.return_value.invoke
+
+    invoke.side_effect = [
+        OutputParserException(
+            "Invalid structured output",
+        ),
+        make_reset_proposal(),
+    ]
+
+    planner = RemediationPlanner(
+        model=model,
+    )
+
+    with pytest.raises(
+        RemediationPlanningError,
+    ) as captured:
+        propose(planner)
+
+    assert captured.value.code == "policy_rejected"
+
+    assert invoke.call_count == 2
+
+
+def test_planner_does_not_retry_contextual_policy_rejection():
+    model = make_model()
+
+    invoke = model.with_structured_output.return_value.invoke
+
+    invoke.return_value = make_reset_proposal()
+
+    planner = RemediationPlanner(
+        model=model,
+    )
+
+    with pytest.raises(
+        RemediationPlanningError,
+    ) as captured:
+        propose(planner)
+
+    assert captured.value.code == "policy_rejected"
+
+    assert invoke.call_count == 1
