@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from app.api.routes import (
     approvals,
+    dashboard,
     execution,
     health,
     incidents,
@@ -19,3 +20,4 @@ api_router.include_router(investigations.router)
 api_router.include_router(remediation.router)
 api_router.include_router(approvals.router)
 api_router.include_router(execution.router)
+api_router.include_router(dashboard.router)
