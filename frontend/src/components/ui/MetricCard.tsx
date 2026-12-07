@@ -1,11 +1,21 @@
 import type { LucideIcon } from "lucide-react";
+import { cn } from "../../lib/utils";
 
 type MetricCardProps = {
   title: string;
   icon: LucideIcon;
+  value?: string;
+  description?: string;
+  valueClassName?: string;
 };
 
-export default function MetricCard({ title, icon: Icon }: MetricCardProps) {
+export default function MetricCard({
+  title,
+  icon: Icon,
+  value = "—",
+  description = "Awaiting data",
+  valueClassName = "",
+}: MetricCardProps) {
   return (
     <section className="rounded-xl border border-border bg-surface p-5">
       <div className="flex items-center justify-between gap-3">
@@ -16,9 +26,16 @@ export default function MetricCard({ title, icon: Icon }: MetricCardProps) {
         </div>
       </div>
 
-      <p className="mt-5 text-3xl font-semibold tracking-tight">—</p>
+      <p
+        className={cn(
+          "mt-5 text-3xl font-semibold tracking-tight",
+          valueClassName,
+        )}
+      >
+        {value}
+      </p>
 
-      <p className="mt-2 text-xs text-muted">Awaiting data</p>
+      <p className="mt-2 text-xs text-muted">{description}</p>
     </section>
   );
 }

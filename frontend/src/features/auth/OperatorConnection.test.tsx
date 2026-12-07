@@ -17,6 +17,11 @@ import { useOperatorSessionContext } from "./operatorSessionContext";
 
 vi.mock("../../lib/api/endpoints", () => ({
   listIncidents: vi.fn(),
+  getReadiness: vi.fn(async () => ({
+    status: "ready",
+    service: "opspilot-api",
+    database: "available",
+  })),
 }));
 
 const listIncidentsMock = vi.mocked(listIncidents);
@@ -39,6 +44,14 @@ function renderApplication(path = "/") {
 
 beforeEach(() => {
   listIncidentsMock.mockReset();
+
+  listIncidentsMock.mockImplementation(
+    async (_token, filters = {}) => ({
+      items: [],
+      limit: filters.limit ?? 20,
+      offset: filters.offset ?? 0,
+    }),
+  );
 });
 
 afterEach(cleanup);

@@ -9,6 +9,9 @@ import {
 } from "lucide-react";
 import MetricCard from "../components/ui/MetricCard";
 import PageHeading from "../components/ui/PageHeading";
+import { useOperatorSessionContext } from "../features/auth/operatorSessionContext";
+import ApiReadinessCard from "../features/dashboard/ApiReadinessCard";
+import RecentIncidents from "../features/dashboard/RecentIncidents";
 
 const metrics = [
   {
@@ -22,10 +25,6 @@ const metrics = [
   {
     title: "Active recoveries",
     icon: RefreshCw,
-  },
-  {
-    title: "Service health",
-    icon: Activity,
   },
 ];
 
@@ -58,6 +57,8 @@ const stages = [
 ];
 
 export default function OverviewPage() {
+  const { token } = useOperatorSessionContext();
+
   return (
     <div className="mx-auto max-w-400">
       <PageHeading
@@ -69,21 +70,31 @@ export default function OverviewPage() {
         {metrics.map((metric) => (
           <MetricCard key={metric.title} {...metric} />
         ))}
+
+        {token === null ? (
+          <MetricCard title="API readiness" icon={Activity} />
+        ) : (
+          <ApiReadinessCard />
+        )}
       </div>
 
-      <section className="mt-6 rounded-xl border border-border bg-surface p-6">
-        <h2 className="text-base font-semibold">Incident activity</h2>
+      {token === null ? (
+        <section className="mt-6 rounded-xl border border-border bg-surface p-6">
+          <h2 className="text-base font-semibold">Incident activity</h2>
 
-        <p className="mt-1 text-sm text-muted">
-          Operational incident activity over time
-        </p>
+          <p className="mt-1 text-sm text-muted">
+            Operational incident activity over time
+          </p>
 
-        <div className="flex min-h-64 flex-col items-center justify-center gap-3">
-          <ChartNoAxesCombined className="h-10 w-10 text-muted/50" />
+          <div className="flex min-h-64 flex-col items-center justify-center gap-3">
+            <ChartNoAxesCombined className="h-10 w-10 text-muted/50" />
 
-          <p className="text-sm text-muted">Awaiting operational metrics</p>
-        </div>
-      </section>
+            <p className="text-sm text-muted">Awaiting operational metrics</p>
+          </div>
+        </section>
+      ) : (
+        <RecentIncidents token={token} />
+      )}
 
       <section className="mt-6 rounded-xl border border-border bg-surface p-6">
         <h2 className="text-base font-semibold">Remediation lifecycle</h2>
