@@ -1,0 +1,142 @@
+services:
+  api:
+    environment:
+      OPSPILOT_SERVICE_NETWORK: compose
+      OPSPILOT_DEMO_FAULT_TOKEN: "${OPSPILOT_DEMO_FAULT_TOKEN:?Fault control token is required}"
+      OPSPILOT_OPERATOR_TOKEN: "${OPSPILOT_OPERATOR_TOKEN:?Operator token is required}"
+      OPSPILOT_OPERATOR_REVIEWER_ID: "${OPSPILOT_OPERATOR_REVIEWER_ID:?Operator reviewer identity is required}"
+      OPSPILOT_MONITOR_HTTP_TIMEOUT_SECONDS: "${OPSPILOT_MONITOR_HTTP_TIMEOUT_SECONDS:-5}"
+      GROQ_API_KEY: "${GROQ_API_KEY:?Groq API key is required}"
+      OPSPILOT_LLM_MODEL: "${OPSPILOT_LLM_MODEL:-openai/gpt-oss-20b}"
+      OPSPILOT_LLM_TIMEOUT_SECONDS: "${OPSPILOT_LLM_TIMEOUT_SECONDS:-30}"
+      OPSPILOT_LLM_MAX_TOKENS: "${OPSPILOT_LLM_MAX_TOKENS:-4096}"
+      LANGSMITH_TRACING: "false"
+      LANGCHAIN_TRACING_V2: "false"
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      demo-api:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_started
+
+    networks:
+      - control
+      - sandbox
+
+  monitor:
+    image: opspilot-api:dev
+
+    command:
+      - python
+      - -m
+      - app.monitoring
+
+    environment:
+      OPSPILOT_SERVICE_NETWORK: compose
+      OPSPILOT_POSTGRES_HOST: postgres
+      OPSPILOT_POSTGRES_PORT: "5432"
+      OPSPILOT_POSTGRES_DATABASE: opspilot
+      OPSPILOT_POSTGRES_USERNAME: opspilot_app
+      OPSPILOT_POSTGRES_APP_PASSWORD: "${OPSPILOT_POSTGRES_APP_PASSWORD:?PostgreSQL application password is required}"
+      OPSPILOT_MONITOR_INTERVAL_SECONDS: "${OPSPILOT_MONITOR_INTERVAL_SECONDS:-15}"
+      OPSPILOT_MONITOR_HTTP_TIMEOUT_SECONDS: "${OPSPILOT_MONITOR_HTTP_TIMEOUT_SECONDS:-5}"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      demo-api:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_started
+
+    networks:
+      - control
+      - sandbox
+
+    mem_limit: 256m
+    cpus: 0.5
+
+    restart: "no"
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    healthcheck:
+      disable: true
+
+    stop_grace_period: 60s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  recovery:
+    image: opspilot-api:dev
+
+    command:
+      - python
+      - -m
+      - app.remediation.recovery_runtime
+
+    environment:
+      OPSPILOT_SERVICE_NETWORK: compose
+      OPSPILOT_POSTGRES_HOST: postgres
+      OPSPILOT_POSTGRES_PORT: "5432"
+      OPSPILOT_POSTGRES_DATABASE: opspilot
+      OPSPILOT_POSTGRES_USERNAME: opspilot_app
+      OPSPILOT_POSTGRES_APP_PASSWORD: "${OPSPILOT_POSTGRES_APP_PASSWORD:?PostgreSQL application password is required}"
+      OPSPILOT_DEMO_FAULT_TOKEN: "${OPSPILOT_DEMO_FAULT_TOKEN:?Fault control token is required}"
+      OPSPILOT_RECOVERY_INTERVAL_SECONDS: "${OPSPILOT_RECOVERY_INTERVAL_SECONDS:-5}"
+      OPSPILOT_RECOVERY_BATCH_SIZE: "${OPSPILOT_RECOVERY_BATCH_SIZE:-10}"
+      OPSPILOT_RECOVERY_HTTP_TIMEOUT_SECONDS: "${OPSPILOT_RECOVERY_HTTP_TIMEOUT_SECONDS:-5}"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      demo-api:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_started
+
+    networks:
+      - control
+      - sandbox
+
+    mem_limit: 256m
+    cpus: 0.5
+
+    restart: "no"
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    healthcheck:
+      disable: true
+
+    stop_grace_period: 90s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
