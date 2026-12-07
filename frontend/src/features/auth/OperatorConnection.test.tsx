@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import type { ReactNode } from "react";
 import {
   act,
   cleanup,
@@ -15,12 +16,50 @@ import { listIncidents } from "../../lib/api/endpoints";
 import type { IncidentListResponse } from "../../lib/api/schemas";
 import { useOperatorSessionContext } from "./operatorSessionContext";
 
+vi.mock("recharts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("recharts")>();
+
+  return {
+    ...actual,
+    ResponsiveContainer: ({
+      children,
+    }: {
+      children: ReactNode;
+    }) => (
+      <actual.ResponsiveContainer
+        width={640}
+        height={256}
+      >
+        {children}
+      </actual.ResponsiveContainer>
+    ),
+  };
+});
+
 vi.mock("../../lib/api/endpoints", () => ({
   listIncidents: vi.fn(),
+
   getReadiness: vi.fn(async () => ({
     status: "ready",
     service: "opspilot-api",
     database: "available",
+  })),
+
+  getDashboardSummary: vi.fn(async () => ({
+    active_incidents: 0,
+    pending_approvals: 0,
+    active_recoveries: 0,
+    incident_activity: [
+      { date: "2026-12-01", count: 0 },
+      { date: "2026-12-02", count: 0 },
+      { date: "2026-12-03", count: 0 },
+      { date: "2026-12-04", count: 0 },
+      { date: "2026-12-05", count: 0 },
+      { date: "2026-12-06", count: 0 },
+      { date: "2026-12-07", count: 0 },
+    ],
+    generated_at: "2026-12-07T08:30:00Z",
   })),
 }));
 

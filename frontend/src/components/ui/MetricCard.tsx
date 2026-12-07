@@ -17,9 +17,14 @@ export default function MetricCard({
   valueClassName = "",
 }: MetricCardProps) {
   return (
-    <section className="rounded-xl border border-border bg-surface p-5">
+    <section
+      aria-label={title}
+      className="rounded-xl border border-border bg-surface p-5"
+    >
       <div className="flex items-center justify-between gap-3">
-        <h2 className="text-sm font-medium text-muted">{title}</h2>
+        <h2 className="text-sm font-medium text-muted">
+          {title}
+        </h2>
 
         <div className="rounded-lg border border-border bg-background p-2">
           <Icon className="h-4 w-4 text-muted" />
@@ -35,7 +40,9 @@ export default function MetricCard({
         {value}
       </p>
 
-      <p className="mt-2 text-xs text-muted">{description}</p>
+      <p className="mt-2 text-xs text-muted">
+        {description}
+      </p>
     </section>
   );
 }
