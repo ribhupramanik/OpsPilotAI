@@ -17,11 +17,13 @@ import {
   type DashboardSummaryResponse,
   type Investigation,
   type InvestigationCreatedResponse,
+  investigationListFiltersSchema,
+  investigationListResponseSchema,
+  type InvestigationListFilters,
+  type InvestigationListResponse,
 } from "./schemas";
 
-export async function getHealth(
-  signal?: AbortSignal,
-): Promise<HealthResponse> {
+export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
   return apiRequest("/health", healthSchema, {
     signal,
   });
@@ -57,14 +59,10 @@ export async function listIncidents(
     params.set("status", status);
   }
 
-  return apiRequest(
-    `/incidents?${params.toString()}`,
-    incidentListSchema,
-    {
-      token,
-      signal,
-    },
-  );
+  return apiRequest(`/incidents?${params.toString()}`, incidentListSchema, {
+    token,
+    signal,
+  });
 }
 
 export async function getIncident(
@@ -78,28 +76,20 @@ export async function getIncident(
     throw new ApiError("invalid_request");
   }
 
-  return apiRequest(
-    `/incidents/${result.data}`,
-    incidentSchema,
-    {
-      token,
-      signal,
-    },
-  );
+  return apiRequest(`/incidents/${result.data}`, incidentSchema, {
+    token,
+    signal,
+  });
 }
 
 export async function getDashboardSummary(
   token: string,
   signal?: AbortSignal,
 ): Promise<DashboardSummaryResponse> {
-  return apiRequest(
-    "/dashboard/summary",
-    dashboardSummarySchema,
-    {
-      token,
-      signal,
-    },
-  );
+  return apiRequest("/dashboard/summary", dashboardSummarySchema, {
+    token,
+    signal,
+  });
 }
 
 export async function createInvestigation(
@@ -144,12 +134,78 @@ export async function getInvestigation(
     },
   );
 
-  if (
-    investigation.id.toLowerCase() !==
-    identifier.data.toLowerCase()
-  ) {
+  if (investigation.id.toLowerCase() !== identifier.data.toLowerCase()) {
     throw new ApiError("invalid_response");
   }
 
   return investigation;
+}
+
+export async function listInvestigations(
+  token: string,
+  filters: InvestigationListFilters = {},
+  signal?: AbortSignal,
+): Promise<InvestigationListResponse> {
+  const parsed = investigationListFiltersSchema.safeParse(filters);
+
+  if (!parsed.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const { incident_id, status, limit, offset } = parsed.data;
+
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+
+  if (incident_id !== undefined) {
+    params.set("incident_id", incident_id);
+  }
+
+  if (status !== undefined) {
+    params.set("status", status);
+  }
+
+  const response = await apiRequest(
+    `/investigations?${params.toString()}`,
+    investigationListResponseSchema,
+    {
+      token,
+      signal,
+    },
+  );
+
+  if (
+    response.limit !== limit ||
+    response.offset !== offset ||
+    response.items.length > limit
+  ) {
+    throw new ApiError("invalid_response");
+  }
+
+  const identifiers = new Set<string>();
+
+  for (const investigation of response.items) {
+    const identifier = investigation.id.toLowerCase();
+
+    if (identifiers.has(identifier)) {
+      throw new ApiError("invalid_response");
+    }
+
+    identifiers.add(identifier);
+
+    if (
+      incident_id !== undefined &&
+      investigation.incident_id.toLowerCase() !== incident_id.toLowerCase()
+    ) {
+      throw new ApiError("invalid_response");
+    }
+
+    if (status !== undefined && investigation.status !== status) {
+      throw new ApiError("invalid_response");
+    }
+  }
+
+  return response;
 }
