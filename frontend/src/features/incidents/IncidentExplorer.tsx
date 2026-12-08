@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { listIncidents } from "../../lib/api/endpoints";
 import type { IncidentStatus } from "../../lib/api/schemas";
+import { Link } from "react-router-dom";
 
 type IncidentExplorerProps = {
   token: string;
@@ -32,13 +33,8 @@ function formatTimestamp(value: string): string {
   return new Date(value).toISOString().slice(0, 19).replace("T", " ") + " UTC";
 }
 
-
-export default function IncidentExplorer({
-  token,
-}: IncidentExplorerProps) {
-  const [status, setStatus] = useState<IncidentStatus | "all">(
-    "all",
-  );
+export default function IncidentExplorer({ token }: IncidentExplorerProps) {
+  const [status, setStatus] = useState<IncidentStatus | "all">("all");
 
   const [offset, setOffset] = useState(0);
 
@@ -50,23 +46,18 @@ export default function IncidentExplorer({
 
   const incidents = useQuery({
     queryKey: ["incidents", "list", filters],
-    queryFn: ({ signal }) =>
-      listIncidents(token, filters, signal),
+    queryFn: ({ signal }) => listIncidents(token, filters, signal),
     meta: {
       requiresOperator: true,
     },
     staleTime: 0,
   });
 
-  const itemCount = incidents.isSuccess
-    ? incidents.data.items.length
-    : 0;
+  const itemCount = incidents.isSuccess ? incidents.data.items.length : 0;
 
   const page = Math.floor(offset / PAGE_SIZE) + 1;
 
-  function changeStatus(
-    nextStatus: IncidentStatus | "all",
-  ) {
+  function changeStatus(nextStatus: IncidentStatus | "all") {
     setStatus(nextStatus);
     setOffset(0);
   }
@@ -78,9 +69,7 @@ export default function IncidentExplorer({
     >
       <div className="flex flex-wrap items-center justify-between gap-3 p-6">
         <div>
-          <h2 className="text-base font-semibold">
-            Operational incidents
-          </h2>
+          <h2 className="text-base font-semibold">Operational incidents</h2>
 
           <p className="mt-1 text-sm text-muted">
             Incidents detected and recorded by the monitoring system
@@ -97,7 +86,6 @@ export default function IncidentExplorer({
             data-fetching={incidents.isFetching}
             className="h-4 w-4 data-[fetching=true]:animate-spin"
           />
-
           Refresh
         </button>
       </div>
@@ -192,9 +180,12 @@ export default function IncidentExplorer({
                       </div>
 
                       <div>
-                        <p className="font-medium text-foreground">
+                        <Link
+                          to={`/incidents/${incident.id}`}
+                          className="font-medium text-foreground transition-colors hover:text-accent focus-visible:text-accent"
+                        >
                           {incident.title}
-                        </p>
+                        </Link>
 
                         <p className="mt-1 text-xs text-muted">
                           {incident.service_name}
@@ -261,11 +252,7 @@ export default function IncidentExplorer({
           <button
             type="button"
             aria-label="Next page"
-            disabled={
-              incidents.isFetching
-                ? true
-                : itemCount !== PAGE_SIZE
-            }
+            disabled={incidents.isFetching ? true : itemCount !== PAGE_SIZE}
             onClick={() => setOffset(offset + PAGE_SIZE)}
             className="rounded-lg border border-border bg-background p-2 transition-colors hover:border-accent hover:text-accent disabled:opacity-40"
           >

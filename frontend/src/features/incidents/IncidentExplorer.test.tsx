@@ -12,14 +12,19 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App";
 import { ApiError } from "../../lib/api/client";
-import { listIncidents } from "../../lib/api/endpoints";
+import {
+  getIncident,
+  listIncidents,
+} from "../../lib/api/endpoints";
 import type { Incident, IncidentListResponse } from "../../lib/api/schemas";
 
 vi.mock("../../lib/api/endpoints", () => ({
+  getIncident: vi.fn(),
   listIncidents: vi.fn(),
 }));
 
 const listIncidentsMock = vi.mocked(listIncidents);
+const getIncidentMock = vi.mocked(getIncident);
 
 const validToken = "a".repeat(64);
 
@@ -123,6 +128,7 @@ function mockIncidentPage(items: Incident[]) {
 
 beforeEach(() => {
   listIncidentsMock.mockReset();
+  getIncidentMock.mockReset();
 
   mockIncidentPage(incidents);
 });
@@ -715,5 +721,57 @@ describe("Incident Explorer", () => {
         name: "Next page",
       }),
     ).toBeDisabled();
+  });
+
+    it("provides detail navigation for every incident", async () => {
+    renderExplorer();
+
+    await connectOperator();
+
+    const table = await screen.findByRole("table", {
+      name: "Operational incidents",
+    });
+
+    for (const incident of incidents) {
+      expect(
+        within(table).getByRole("link", {
+          name: incident.title,
+        }),
+      ).toHaveAttribute(
+        "href",
+        `/incidents/${incident.id}`,
+      );
+    }
+  });
+
+  it("provides detail navigation for filtered incident records", async () => {
+    mockPaginatedIncidents(incidents);
+
+    renderExplorer();
+
+    const user = await connectOperator();
+
+    await screen.findByText(incidents[0].title);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Investigating",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("link", {
+        name: incidents[1].title,
+      }),
+    ).toHaveAttribute(
+      "href",
+      `/incidents/${incidents[1].id}`,
+    );
+
+    expect(
+      screen.queryByRole("link", {
+        name: incidents[0].title,
+      }),
+    ).not.toBeInTheDocument();
   });
 });
