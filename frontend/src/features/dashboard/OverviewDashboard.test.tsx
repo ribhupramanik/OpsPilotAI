@@ -15,6 +15,7 @@ import App from "../../App";
 import { ApiError } from "../../lib/api/client";
 import {
   getDashboardSummary,
+  getIncident,
   getReadiness,
   listIncidents,
 } from "../../lib/api/endpoints";
@@ -26,20 +27,12 @@ import type {
 } from "../../lib/api/schemas";
 
 vi.mock("recharts", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("recharts")>();
+  const actual = await importOriginal<typeof import("recharts")>();
 
   return {
     ...actual,
-    ResponsiveContainer: ({
-      children,
-    }: {
-      children: ReactNode;
-    }) => (
-      <actual.ResponsiveContainer
-        width={640}
-        height={256}
-      >
+    ResponsiveContainer: ({ children }: { children: ReactNode }) => (
+      <actual.ResponsiveContainer width={640} height={256}>
         {children}
       </actual.ResponsiveContainer>
     ),
@@ -48,6 +41,7 @@ vi.mock("recharts", async (importOriginal) => {
 
 vi.mock("../../lib/api/endpoints", () => ({
   getDashboardSummary: vi.fn(),
+  getIncident: vi.fn(),
   getReadiness: vi.fn(),
   listIncidents: vi.fn(),
 }));
@@ -57,6 +51,8 @@ const readinessMock = vi.mocked(getReadiness);
 const listIncidentsMock = vi.mocked(listIncidents);
 
 const dashboardSummaryMock = vi.mocked(getDashboardSummary);
+
+const getIncidentMock = vi.mocked(getIncident);
 
 const dashboardSummary: DashboardSummaryResponse = {
   active_incidents: 4,
@@ -123,6 +119,9 @@ beforeEach(() => {
   readinessMock.mockReset();
   listIncidentsMock.mockReset();
   dashboardSummaryMock.mockReset();
+  getIncidentMock.mockReset();
+
+  getIncidentMock.mockResolvedValue(incident);
 
   readinessMock.mockResolvedValue({
     status: "ready",
@@ -432,7 +431,7 @@ describe("Live operational dashboard", () => {
       within(activity).getByText("Last updated: 2026-12-07 08:30:00 UTC"),
     ).toBeInTheDocument();
 
-        const chart = await within(activity).findByRole("group", {
+    const chart = await within(activity).findByRole("group", {
       name: "Incident activity line chart",
     });
 
@@ -575,5 +574,39 @@ describe("Live operational dashboard", () => {
         name: "Daily incident counts (UTC)",
       }),
     ).not.toBeInTheDocument();
+  });
+
+  it("opens recent incident details without reconnecting the operator", async () => {
+    renderDashboard();
+
+    const user = await connectOperator();
+
+    const incidentLink = await screen.findByRole("link", {
+      name: incident.title,
+    });
+
+    expect(incidentLink).toHaveAttribute("href", `/incidents/${incident.id}`);
+
+    await user.click(incidentLink);
+
+    expect(
+      await screen.findByRole("heading", {
+        name: incident.title,
+      }),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText(incident.description)).toBeInTheDocument();
+
+    expect(screen.getByText("Connected")).toBeInTheDocument();
+
+    expect(screen.queryByLabelText("Operator token")).not.toBeInTheDocument();
+
+    expect(getIncidentMock).toHaveBeenCalledTimes(1);
+
+    expect(getIncidentMock).toHaveBeenCalledWith(
+      validToken,
+      incident.id,
+      expect.any(AbortSignal),
+    );
   });
 });

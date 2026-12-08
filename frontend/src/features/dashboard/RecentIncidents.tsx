@@ -101,9 +101,12 @@ export default function RecentIncidents({ token }: RecentIncidentsProps) {
                       </div>
 
                       <div>
-                        <p className="font-medium text-foreground">
+                        <Link
+                          to={`/incidents/${incident.id}`}
+                          className="font-medium text-foreground transition-colors hover:text-accent focus-visible:text-accent"
+                        >
                           {incident.title}
-                        </p>
+                        </Link>
 
                         <p className="mt-1 text-xs text-muted">
                           {incident.service_name}
