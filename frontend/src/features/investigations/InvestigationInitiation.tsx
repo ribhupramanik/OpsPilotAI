@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle,
+  History,
   LoaderCircle,
   Play,
 } from "lucide-react";
@@ -170,9 +171,19 @@ export default function InvestigationInitiation({
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <p className="text-xs text-muted">
-          LangGraph · Prometheus · Loki · Groq
-        </p>
+        <div className="space-y-3">
+          <p className="text-xs text-muted">
+            LangGraph · Prometheus · Loki · Groq
+          </p>
+
+          <Link
+            to={`/investigations?incident_id=${incident.id}`}
+            className="inline-flex items-center gap-2 text-xs font-medium text-accent transition-colors hover:text-foreground"
+          >
+            <History className="h-4 w-4" />
+            View incident investigation history
+          </Link>
+        </div>
 
         <button
           type="button"

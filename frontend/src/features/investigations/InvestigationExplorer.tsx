@@ -19,6 +19,7 @@ import type {
 
 type InvestigationExplorerProps = {
   token: string;
+  incidentId?: string;
 };
 
 type OutcomeFilter = "all" | InvestigationStatus;
@@ -37,6 +38,7 @@ function formatTimestamp(value: string): string {
 
 export default function InvestigationExplorer({
   token,
+  incidentId,
 }: InvestigationExplorerProps) {
   const [outcome, setOutcome] = useState<OutcomeFilter>("all");
 
@@ -45,6 +47,7 @@ export default function InvestigationExplorer({
   const filters: InvestigationListFilters = {
     limit: PAGE_SIZE,
     offset,
+    ...(incidentId === undefined ? {} : { incident_id: incidentId }),
     ...(outcome === "all" ? {} : { status: outcome }),
   };
 
