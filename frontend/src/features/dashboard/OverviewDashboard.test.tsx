@@ -431,6 +431,14 @@ describe("Live operational dashboard", () => {
     expect(
       within(activity).getByText("Last updated: 2026-12-07 08:30:00 UTC"),
     ).toBeInTheDocument();
+
+        const chart = await within(activity).findByRole("group", {
+      name: "Incident activity line chart",
+    });
+
+    await waitFor(() => {
+      expect(chart.querySelector("svg")).toBeInTheDocument();
+    });
   });
 
   it("displays loading statistics without presenting fabricated counts", async () => {

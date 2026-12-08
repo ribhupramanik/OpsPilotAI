@@ -1,19 +1,15 @@
+import { lazy, Suspense } from "react";
 import {
   AlertTriangle,
   ChartNoAxesCombined,
   Clock,
   LoaderCircle,
 } from "lucide-react";
-import {
-  CartesianGrid,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 import type { DashboardSummaryResponse } from "../../lib/api/schemas";
+
+const IncidentActivityChart = lazy(
+  () => import("./IncidentActivityChart"),
+);
 
 type IncidentActivityProps = {
   state:
@@ -26,7 +22,9 @@ type IncidentActivityProps = {
       };
 };
 
-export default function IncidentActivity({ state }: IncidentActivityProps) {
+export default function IncidentActivity({
+  state,
+}: IncidentActivityProps) {
   return (
     <section
       aria-label="Incident activity"
@@ -34,7 +32,9 @@ export default function IncidentActivity({ state }: IncidentActivityProps) {
     >
       <div className="flex items-start justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold">Incident activity</h2>
+          <h2 className="text-base font-semibold">
+            Incident activity
+          </h2>
 
           <p className="mt-1 text-sm text-muted">
             Incidents recorded over the last seven days (UTC)
@@ -48,7 +48,9 @@ export default function IncidentActivity({ state }: IncidentActivityProps) {
         <div className="flex min-h-64 flex-col items-center justify-center gap-3">
           <ChartNoAxesCombined className="h-10 w-10 text-muted/50" />
 
-          <p className="text-sm text-muted">Awaiting operational metrics</p>
+          <p className="text-sm text-muted">
+            Awaiting operational metrics
+          </p>
         </div>
       ) : state.status === "loading" ? (
         <div className="flex min-h-64 flex-col items-center justify-center gap-3">
@@ -69,81 +71,21 @@ export default function IncidentActivity({ state }: IncidentActivityProps) {
       ) : (
         <>
           <div className="mt-6 grid gap-6 xl:grid-cols-[minmax(0,1fr)_220px]">
-            <div className="h-64 min-w-0">
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart
-                  data={state.summary.incident_activity}
-                  margin={{
-                    top: 15,
-                    right: 15,
-                    bottom: 5,
-                    left: 0,
-                  }}
-                >
-                  <CartesianGrid
-                    stroke="var(--color-border)"
-                    strokeDasharray="4 4"
-                    vertical={false}
-                  />
+            <Suspense
+              fallback={
+                <div className="flex h-64 flex-col items-center justify-center gap-3">
+                  <LoaderCircle className="h-7 w-7 animate-spin text-accent" />
 
-                  <XAxis
-                    dataKey="date"
-                    stroke="var(--color-muted)"
-                    tickLine={false}
-                    axisLine={false}
-                    fontSize={11}
-                    minTickGap={16}
-                  />
-
-                  <YAxis
-                    allowDecimals={false}
-                    domain={[
-                      0,
-                      Math.max(
-                        1,
-                        ...state.summary.incident_activity.map(
-                          (point) => point.count,
-                        ),
-                      ),
-                    ]}
-                    stroke="var(--color-muted)"
-                    axisLine={false}
-                    tickLine={false}
-                    fontSize={11}
-                    width={35}
-                  />
-
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "var(--color-background)",
-                      border: "1px solid var(--color-border)",
-                      borderRadius: "8px",
-                      fontSize: "12px",
-                    }}
-                    labelStyle={{
-                      color: "var(--color-muted)",
-                    }}
-                  />
-
-                  <Line
-                    type="linear"
-                    dataKey="count"
-                    name="Incidents"
-                    stroke="var(--color-accent)"
-                    strokeWidth={2.5}
-                    dot={{
-                      r: 4,
-                      strokeWidth: 2,
-                      fill: "var(--color-surface)",
-                    }}
-                    activeDot={{
-                      r: 6,
-                    }}
-                    isAnimationActive={false}
-                  />
-                </LineChart>
-              </ResponsiveContainer>
-            </div>
+                  <p className="text-sm text-muted">
+                    Loading activity chart...
+                  </p>
+                </div>
+              }
+            >
+              <IncidentActivityChart
+                points={state.summary.incident_activity}
+              />
+            </Suspense>
 
             <div className="overflow-x-auto rounded-lg border border-border bg-background">
               <table
@@ -152,7 +94,10 @@ export default function IncidentActivity({ state }: IncidentActivityProps) {
               >
                 <thead className="border-b border-border text-muted">
                   <tr>
-                    <th scope="col" className="px-4 py-3 font-medium">
+                    <th
+                      scope="col"
+                      className="px-4 py-3 font-medium"
+                    >
                       Date (UTC)
                     </th>
 
@@ -166,17 +111,19 @@ export default function IncidentActivity({ state }: IncidentActivityProps) {
                 </thead>
 
                 <tbody className="divide-y divide-border">
-                  {state.summary.incident_activity.map((point) => (
-                    <tr key={point.date}>
-                      <td className="whitespace-nowrap px-4 py-2 text-muted">
-                        {point.date}
-                      </td>
+                  {state.summary.incident_activity.map(
+                    (point) => (
+                      <tr key={point.date}>
+                        <td className="whitespace-nowrap px-4 py-2 text-muted">
+                          {point.date}
+                        </td>
 
-                      <td className="px-4 py-2 text-right font-medium tabular-nums">
-                        {point.count}
-                      </td>
-                    </tr>
-                  ))}
+                        <td className="px-4 py-2 text-right font-medium tabular-nums">
+                          {point.count}
+                        </td>
+                      </tr>
+                    ),
+                  )}
                 </tbody>
               </table>
             </div>
@@ -188,7 +135,10 @@ export default function IncidentActivity({ state }: IncidentActivityProps) {
 
               <span>
                 Last updated:{" "}
-                {state.summary.generated_at.slice(0, 19).replace("T", " ")} UTC
+                {state.summary.generated_at
+                  .slice(0, 19)
+                  .replace("T", " ")}{" "}
+                UTC
               </span>
             </div>
 
