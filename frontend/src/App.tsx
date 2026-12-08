@@ -6,6 +6,7 @@ import InvestigationResultPage from "./pages/InvestigationResultPage";
 import OverviewPage from "./pages/OverviewPage";
 import WorkspacePage from "./pages/WorkspacePage";
 import { OperatorSessionProvider } from "./features/auth/OperatorSessionProvider";
+import InvestigationsPage from "./pages/InvestigationsPage";
 
 export default function App() {
   return (
@@ -21,15 +22,7 @@ export default function App() {
             element={<IncidentDetailPage />}
           />
 
-          <Route
-            path="investigations"
-            element={
-              <WorkspacePage
-                title="Investigations"
-                description="Review AI-generated hypotheses, operational evidence and investigation limitations."
-              />
-            }
-          />
+          <Route path="investigations" element={<InvestigationsPage />} />
 
           <Route
             path="investigations/:investigationId"
