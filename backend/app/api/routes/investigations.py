@@ -7,11 +7,13 @@ from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
+    Query,
     Request,
     Response,
 )
 from httpx import Client as HTTPClient
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -23,6 +25,7 @@ from app.agents.tools import InvestigationTools
 from app.api.dependencies import get_database_session
 from app.api.operator_auth import require_operator
 from app.core.service_endpoints import ServiceEndpoints
+from app.models.incident import Incident
 from app.models.investigation import Investigation
 from app.monitoring.runtime import MonitoringSettings
 from app.observability.loki import LokiClient
@@ -32,7 +35,10 @@ from app.remediation.fault_client import FaultControlClient
 from app.remediation.fault_config import FaultCaptureSettings
 from app.schemas.investigation import (
     InvestigationCreatedResponse,
+    InvestigationListResponse,
     InvestigationResponse,
+    InvestigationStatus,
+    InvestigationSummaryResponse,
 )
 
 router = APIRouter(
@@ -176,6 +182,92 @@ def create_investigation(
 
     return InvestigationCreatedResponse(
         investigation_id=investigation_id,
+    )
+
+
+@router.get(
+    "/investigations",
+    response_model=InvestigationListResponse,
+)
+def list_investigations(
+    response: Response,
+    session: Annotated[
+        Session,
+        Depends(get_investigation_session),
+    ],
+    incident_id: Annotated[
+        UUID | None,
+        Query(),
+    ] = None,
+    investigation_status: Annotated[
+        InvestigationStatus | None,
+        Query(alias="status"),
+    ] = None,
+    limit: Annotated[
+        int,
+        Query(ge=1, le=100),
+    ] = 20,
+    offset: Annotated[
+        int,
+        Query(ge=0),
+    ] = 0,
+) -> InvestigationListResponse:
+    statement = (
+        select(
+            Investigation.id,
+            Investigation.incident_id,
+            Incident.title.label("incident_title"),
+            Incident.service_name,
+            Investigation.model_name,
+            Investigation.status,
+            Investigation.created_at,
+        )
+        .select_from(Investigation)
+        .join(
+            Incident,
+            Incident.id == Investigation.incident_id,
+        )
+    )
+
+    if incident_id is not None:
+        statement = statement.where(
+            Investigation.incident_id == incident_id,
+        )
+
+    if investigation_status is not None:
+        statement = statement.where(
+            Investigation.status == investigation_status,
+        )
+
+    statement = (
+        statement.order_by(
+            Investigation.created_at.desc(),
+            Investigation.id.desc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+
+    try:
+        investigations = session.execute(statement).all()
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Investigation data unavailable",
+        ) from None
+
+    response.headers["Cache-Control"] = "no-store"
+
+    return InvestigationListResponse(
+        items=[
+            InvestigationSummaryResponse.model_validate(
+                investigation,
+            )
+            for investigation in investigations
+        ],
+        limit=limit,
+        offset=offset,
     )
 
 
