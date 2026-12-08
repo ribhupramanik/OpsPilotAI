@@ -360,4 +360,48 @@ describe("Incident detail workspace", () => {
       }),
     ).toBeEnabled();
   });
+
+    it("opens incident details from the explorer without reconnecting", async () => {
+    render(
+      <MemoryRouter initialEntries={["/incidents"]}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("link", {
+        name: incident.title,
+      }),
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: incident.title,
+      }),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByText(incident.description),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByText("Connected"),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByLabelText("Operator token"),
+    ).not.toBeInTheDocument();
+
+    expect(getIncidentMock).toHaveBeenCalledTimes(1);
+
+    expect(getIncidentMock).toHaveBeenCalledWith(
+      validToken,
+      incident.id,
+      expect.any(AbortSignal),
+    );
+
+    expect(listIncidentsMock).toHaveBeenCalledTimes(2);
+  });
 });
