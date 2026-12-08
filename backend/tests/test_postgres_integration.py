@@ -41,7 +41,7 @@ from app.agents.schemas import (
 )
 from app.agents.service import InvestigationService
 from app.agents.state import initialize_investigation
-from app.api.routes import dashboard, remediation
+from app.api.routes import dashboard, investigations, remediation
 from app.core.config import PROJECT_ROOT, Settings
 from app.core.database import (
     create_database_engine,
@@ -9553,6 +9553,301 @@ def test_dashboard_summary_postgres_aggregation(
             assert activity_deltas == [1, 1, 0, 0, 0, 1, 2]
 
             session.rollback()
+
+    finally:
+        engine.dispose()
+
+
+def test_investigation_history_postgres_query(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv("OPSPILOT_POSTGRES_HOST", settings.host)
+    monkeypatch.setenv("OPSPILOT_POSTGRES_PORT", str(settings.port))
+    monkeypatch.setenv("OPSPILOT_POSTGRES_DATABASE", settings.database)
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+    )
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    first_incident_id = uuid4()
+    second_incident_id = uuid4()
+
+    try:
+        with session_scope(factory) as session:
+            latest_timestamp = session.execute(
+                select(Investigation.created_at)
+                .order_by(Investigation.created_at.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+
+            now = datetime.now(UTC)
+
+            if latest_timestamp is not None:
+                now = max(now, latest_timestamp)
+
+            now += timedelta(seconds=1)
+
+            def create_incident(identifier, title):
+                incident = Incident(
+                    id=identifier,
+                    title=title,
+                    description="Synthetic history verification",
+                    service_name=f"history-test-{identifier.hex}",
+                    severity="critical",
+                    status="open",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=now,
+                    last_observed_at=now,
+                    created_at=now,
+                )
+
+                session.add(incident)
+                session.flush()
+
+                return incident
+
+            first_incident = create_incident(
+                first_incident_id,
+                "Investigation history incident A",
+            )
+
+            second_incident = create_incident(
+                second_incident_id,
+                "Investigation history incident B",
+            )
+
+            def create_investigation(incident, status, created_at):
+                values = {
+                    "id": uuid4(),
+                    "incident_id": incident.id,
+                    "model_name": "openai/gpt-oss-20b",
+                    "status": status,
+                    "created_at": created_at,
+                    "incident_context": {
+                        "incident_id": str(incident.id),
+                        "service_name": incident.service_name,
+                        "incident_kind": incident.incident_kind,
+                        "severity": incident.severity,
+                        "title": incident.title,
+                        "first_observed_at": now.isoformat(),
+                        "last_observed_at": now.isoformat(),
+                    },
+                }
+
+                if status == "completed":
+                    values.update(
+                        report={
+                            "status": "completed",
+                            "summary": "Elevated error rate observed",
+                            "hypotheses": [
+                                {
+                                    "statement": "Requests are failing",
+                                    "confidence": "high",
+                                    "evidence_ids": ["E1"],
+                                }
+                            ],
+                            "recommended_actions": [
+                                "Inspect operational metrics",
+                            ],
+                            "limitations": [
+                                "Synthetic integration evidence",
+                            ],
+                        },
+                        evidence=[
+                            {
+                                "evidence_id": "E1",
+                                "source": "prometheus",
+                                "observed_at": now.isoformat(),
+                                "summary": "error_rate_percent=100%",
+                            }
+                        ],
+                        tool_calls_used=1,
+                    )
+                elif status == "insufficient_evidence":
+                    values.update(
+                        report={
+                            "status": "insufficient_evidence",
+                            "summary": "Evidence unavailable",
+                            "hypotheses": [],
+                            "recommended_actions": [],
+                            "limitations": ["Missing operational telemetry"],
+                        },
+                        evidence=[],
+                        tool_calls_used=2,
+                    )
+                else:
+                    values.update(
+                        report=None,
+                        evidence=[],
+                        tool_calls_used=None,
+                        error_code="provider_error",
+                        error_stage="reason",
+                    )
+
+                investigation = Investigation(**values)
+
+                session.add(investigation)
+                session.flush()
+
+                return investigation
+
+            completed = create_investigation(
+                first_incident,
+                "completed",
+                now,
+            )
+
+            insufficient = create_investigation(
+                first_incident,
+                "insufficient_evidence",
+                now + timedelta(seconds=1),
+            )
+
+            failed = create_investigation(
+                first_incident,
+                "failed",
+                now + timedelta(seconds=1),
+            )
+
+            unrelated = create_investigation(
+                second_incident,
+                "completed",
+                now + timedelta(seconds=2),
+            )
+
+            expected_ids = [
+                *sorted(
+                    [insufficient.id, failed.id],
+                    reverse=True,
+                ),
+                completed.id,
+            ]
+
+            response = Response()
+
+            history = investigations.list_investigations(
+                response=response,
+                session=session,
+                incident_id=first_incident.id,
+            )
+
+            assert response.headers["cache-control"] == "no-store"
+            assert history.limit == 20
+            assert history.offset == 0
+            assert [item.id for item in history.items] == expected_ids
+
+            assert {item.status for item in history.items} == {
+                "completed",
+                "insufficient_evidence",
+                "failed",
+            }
+
+            for item in history.items:
+                assert item.incident_id == first_incident.id
+                assert item.incident_title == first_incident.title
+                assert item.service_name == first_incident.service_name
+                assert item.model_name == "openai/gpt-oss-20b"
+
+                assert set(item.model_dump()) == {
+                    "id",
+                    "incident_id",
+                    "incident_title",
+                    "service_name",
+                    "model_name",
+                    "status",
+                    "created_at",
+                }
+
+            print("PASS: Persisted summaries and deterministic ordering")
+
+            global_history = investigations.list_investigations(
+                response=Response(),
+                session=session,
+                limit=4,
+            )
+
+            assert [item.id for item in global_history.items] == [
+                unrelated.id,
+                *expected_ids,
+            ]
+
+            print("PASS: Global investigation history")
+
+            for status, expected_id in (
+                ("completed", completed.id),
+                ("insufficient_evidence", insufficient.id),
+                ("failed", failed.id),
+            ):
+                filtered = investigations.list_investigations(
+                    response=Response(),
+                    session=session,
+                    incident_id=first_incident.id,
+                    investigation_status=status,
+                )
+
+                assert [item.id for item in filtered.items] == [expected_id]
+
+            print("PASS: Incident and outcome filters")
+
+            for offset in (0, 2):
+                page = investigations.list_investigations(
+                    response=Response(),
+                    session=session,
+                    incident_id=first_incident.id,
+                    limit=2,
+                    offset=offset,
+                )
+
+                assert page.limit == 2
+                assert page.offset == offset
+                assert [item.id for item in page.items] == (
+                    expected_ids[offset : offset + 2]
+                )
+
+            print("PASS: PostgreSQL pagination")
+
+            for incident_id, offset in (
+                (uuid4(), 0),
+                (first_incident.id, 3),
+            ):
+                empty = investigations.list_investigations(
+                    response=Response(),
+                    session=session,
+                    incident_id=incident_id,
+                    offset=offset,
+                )
+
+                assert empty.items == []
+
+            print("PASS: Empty investigation history")
+
+            session.rollback()
+
+        with session_scope(factory) as session:
+            remaining = session.scalars(
+                select(Investigation).where(
+                    Investigation.incident_id.in_(
+                        [first_incident_id, second_incident_id]
+                    )
+                )
+            ).all()
+
+            assert remaining == []
+
+        print("PASS: Synthetic integration records rolled back")
 
     finally:
         engine.dispose()

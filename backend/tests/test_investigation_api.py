@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -1084,3 +1085,329 @@ def test_investigation_dependency_rejects_invalid_service_network(
     http_client.assert_not_called()
     llm_factory.assert_not_called()
     service.run.assert_not_called()
+
+
+@pytest.fixture
+def investigation_summary(investigation, session):
+    summary = SimpleNamespace(
+        id=investigation.id,
+        incident_id=investigation.incident_id,
+        incident_title="demo-api: Elevated error rate",
+        service_name="demo-api",
+        model_name=investigation.model_name,
+        status=investigation.status,
+        created_at=investigation.created_at,
+    )
+
+    session.execute.return_value.all.return_value = [summary]
+
+    return summary
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "completed",
+        "insufficient_evidence",
+        "failed",
+    ],
+)
+def test_list_investigations_returns_persisted_summaries(
+    client,
+    session,
+    service,
+    investigation_summary,
+    status,
+):
+    investigation_summary.status = status
+
+    response = client.get(
+        "/investigations",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+
+    body = response.json()
+
+    assert body["limit"] == 20
+    assert body["offset"] == 0
+    assert len(body["items"]) == 1
+
+    item = body["items"][0]
+
+    assert set(item) == {
+        "id",
+        "incident_id",
+        "incident_title",
+        "service_name",
+        "model_name",
+        "status",
+        "created_at",
+    }
+
+    assert item["id"] == str(investigation_summary.id)
+    assert item["incident_id"] == str(investigation_summary.incident_id)
+
+    assert item["incident_title"] == investigation_summary.incident_title
+
+    assert item["service_name"] == "demo-api"
+    assert item["model_name"] == investigation_summary.model_name
+    assert item["status"] == status
+
+    assert (
+        datetime.fromisoformat(item["created_at"]) == investigation_summary.created_at
+    )
+
+    session.execute.assert_called_once()
+    session.commit.assert_not_called()
+    session.add.assert_not_called()
+    service.run.assert_not_called()
+
+
+def test_list_investigations_returns_empty_collection(
+    client,
+    session,
+    service,
+):
+    session.execute.return_value.all.return_value = []
+
+    response = client.get(
+        "/investigations",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 200
+
+    assert response.json() == {
+        "items": [],
+        "limit": 20,
+        "offset": 0,
+    }
+
+    service.run.assert_not_called()
+
+
+def test_list_investigations_applies_filters_and_pagination(
+    client,
+    session,
+    investigation_summary,
+):
+    response = client.get(
+        "/investigations",
+        headers=HEADERS,
+        params={
+            "incident_id": str(investigation_summary.incident_id),
+            "status": "completed",
+            "limit": 5,
+            "offset": 10,
+        },
+    )
+
+    assert response.status_code == 200
+
+    body = response.json()
+
+    assert body["limit"] == 5
+    assert body["offset"] == 10
+
+    statement = session.execute.call_args.args[0]
+
+    compiled = statement.compile(
+        dialect=postgresql.dialect(),
+        compile_kwargs={"literal_binds": True},
+    )
+
+    sql = " ".join(str(compiled).split())
+
+    assert "JOIN opspilot.incidents" in sql
+
+    assert "opspilot.investigations.incident_id =" in sql
+
+    assert str(investigation_summary.incident_id) in sql
+
+    assert "opspilot.investigations.status = 'completed'" in sql
+
+    assert (
+        "ORDER BY opspilot.investigations.created_at DESC, "
+        "opspilot.investigations.id DESC"
+    ) in sql
+
+    assert "LIMIT 5" in sql
+    assert "OFFSET 10" in sql
+
+    assert "opspilot.investigations.report" not in sql
+    assert "opspilot.investigations.evidence" not in sql
+    assert "opspilot.investigations.incident_context" not in sql
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"limit": 0},
+        {"limit": 101},
+        {"offset": -1},
+        {"status": "unknown"},
+        {"incident_id": "invalid-uuid"},
+    ],
+)
+def test_list_investigations_rejects_invalid_parameters(
+    client,
+    session,
+    service,
+    params,
+):
+    response = client.get(
+        "/investigations",
+        headers=HEADERS,
+        params=params,
+    )
+
+    assert response.status_code == 422
+
+    session.execute.assert_not_called()
+    service.run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Authorization": "Bearer incorrect-token"},
+    ],
+)
+def test_list_investigations_requires_authentication(
+    client,
+    session,
+    service,
+    headers,
+):
+    response = client.get(
+        "/investigations",
+        headers=headers,
+    )
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+    session.execute.assert_not_called()
+    service.run.assert_not_called()
+
+
+def test_list_investigations_fails_closed_without_operator_configuration(
+    application,
+    session,
+    service,
+):
+    application.dependency_overrides[get_operator_settings] = lambda: OperatorSettings(
+        token=None,
+        reviewer_id=None,
+        _env_file=None,
+    )
+
+    with TestClient(application) as client:
+        response = client.get(
+            "/investigations",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Operator authentication unavailable",
+    }
+
+    session.execute.assert_not_called()
+    service.run.assert_not_called()
+
+
+def test_list_investigations_handles_disabled_database(
+    application,
+    service,
+):
+    application.dependency_overrides.pop(get_investigation_session)
+
+    with TestClient(application) as client:
+        response = client.get(
+            "/investigations",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Investigation data unavailable",
+    }
+
+    service.run.assert_not_called()
+
+
+def test_list_investigations_sanitizes_database_errors(
+    client,
+    session,
+    service,
+):
+    session.execute.side_effect = SQLAlchemyError(
+        "Sensitive internal database information"
+    )
+
+    response = client.get(
+        "/investigations",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 503
+
+    assert response.json() == {
+        "detail": "Investigation data unavailable",
+    }
+
+    assert "Sensitive internal database information" not in response.text
+
+    session.commit.assert_not_called()
+    service.run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [
+        ("success", 200),
+        ("database_error", 503),
+    ],
+)
+def test_list_investigations_session_lifecycle(
+    application,
+    session,
+    service,
+    investigation_summary,
+    outcome,
+    expected_status,
+):
+    application.dependency_overrides.pop(get_investigation_session)
+
+    factory = Mock(return_value=session)
+
+    if outcome == "database_error":
+        session.execute.side_effect = SQLAlchemyError("Internal database failure")
+
+    with TestClient(application) as client:
+        application.state.session_factory = factory
+
+        response = client.get(
+            "/investigations",
+            headers=HEADERS,
+        )
+
+    assert response.status_code == expected_status
+
+    factory.assert_called_once()
+    session.close.assert_called_once()
+    session.commit.assert_not_called()
+    service.run.assert_not_called()
+
+    if outcome == "database_error":
+        session.rollback.assert_called_once()
+
+    else:
+        session.rollback.assert_not_called()
