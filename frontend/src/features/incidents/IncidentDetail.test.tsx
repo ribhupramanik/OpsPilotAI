@@ -853,3 +853,57 @@ describe("Incident detail workspace", () => {
     });
   });
 });
+
+describe("Incident investigation history navigation", () => {
+  it("provides access to persisted incident investigation history", async () => {
+    renderDetail();
+
+    await connectOperator();
+
+    await screen.findByRole("heading", {
+      name: incident.title,
+    });
+
+    expect(
+      screen.getByRole("link", {
+        name: "View incident investigation history",
+      }),
+    ).toHaveAttribute("href", `/investigations?incident_id=${incident.id}`);
+
+    expect(createInvestigationMock).not.toHaveBeenCalled();
+  });
+
+  it("provides access to persisted history after an uncertain investigation creation outcome", async () => {
+    createInvestigationMock.mockRejectedValueOnce(
+      new ApiError("network_error"),
+    );
+
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Start investigation",
+      }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Investigation creation could not be confirmed.",
+    );
+
+    expect(
+      screen.getByRole("link", {
+        name: "View incident investigation history",
+      }),
+    ).toHaveAttribute("href", `/investigations?incident_id=${incident.id}`);
+
+    expect(
+      screen.getByRole("button", {
+        name: "Start investigation",
+      }),
+    ).toBeDisabled();
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+  });
+});

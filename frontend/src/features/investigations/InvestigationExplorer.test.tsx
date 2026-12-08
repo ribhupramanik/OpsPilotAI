@@ -56,9 +56,9 @@ const failed: InvestigationSummary = {
 
 const investigations = [completed, insufficient, failed];
 
-function renderExplorer() {
+function renderExplorer(path = "/investigations") {
   return render(
-    <MemoryRouter initialEntries={["/investigations"]}>
+    <MemoryRouter initialEntries={[path]}>
       <App />
     </MemoryRouter>,
   );
@@ -714,5 +714,244 @@ describe("Investigation Explorer", () => {
     });
 
     expect(screen.getByText("Showing 1–20")).toBeInTheDocument();
+  });
+
+  describe("Incident-specific investigation history", () => {
+    it("retrieves investigation history for the incident specified in the URL", async () => {
+      renderExplorer(`/investigations?incident_id=${incidentId}`);
+
+      await connectOperator();
+
+      expect(
+        await screen.findByText("Incident-specific history"),
+      ).toBeInTheDocument();
+
+      expect(
+        await screen.findByRole("table", {
+          name: "Investigation history",
+        }),
+      ).toBeInTheDocument();
+
+      expect(listInvestigationsMock).toHaveBeenCalledWith(
+        validToken,
+        {
+          incident_id: incidentId,
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
+
+      expect(
+        screen.getByRole("link", {
+          name: "Clear incident filter",
+        }),
+      ).toHaveAttribute("href", "/investigations");
+    });
+
+    it("preserves the incident filter when filtering investigation outcomes", async () => {
+      renderExplorer(`/investigations?incident_id=${incidentId}`);
+
+      const user = await connectOperator();
+
+      await screen.findByRole("table", {
+        name: "Investigation history",
+      });
+
+      await user.selectOptions(screen.getByLabelText("Outcome"), "failed");
+
+      await screen.findByText("Showing 1–1");
+
+      expect(listInvestigationsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          incident_id: incidentId,
+          status: "failed",
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
+
+      const table = screen.getByRole("table", {
+        name: "Investigation history",
+      });
+
+      expect(
+        within(table).getByText(failed.incident_title),
+      ).toBeInTheDocument();
+
+      expect(
+        within(table).queryByText(completed.incident_title),
+      ).not.toBeInTheDocument();
+    });
+
+    it("clears the incident filter and resets pagination and outcome filtering", async () => {
+      listInvestigationsMock.mockImplementation(
+        async (_token, filters = {}) => ({
+          items:
+            filters.incident_id === undefined
+              ? investigations
+              : createFullPage(),
+          limit: filters.limit ?? 20,
+          offset: filters.offset ?? 0,
+        }),
+      );
+
+      renderExplorer(`/investigations?incident_id=${incidentId}`);
+
+      const user = await connectOperator();
+
+      await screen.findByText("Showing 1–20");
+
+      await user.selectOptions(screen.getByLabelText("Outcome"), "completed");
+
+      await waitFor(() => {
+        expect(listInvestigationsMock).toHaveBeenLastCalledWith(
+          validToken,
+          {
+            incident_id: incidentId,
+            status: "completed",
+            limit: 20,
+            offset: 0,
+          },
+          expect.any(AbortSignal),
+        );
+      });
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Next page",
+        }),
+      );
+
+      await screen.findByText("Showing 21–40");
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Clear incident filter",
+        }),
+      );
+
+      expect(await screen.findByText("Showing 1–3")).toBeInTheDocument();
+
+      expect(listInvestigationsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
+
+      expect(screen.getByLabelText("Outcome")).toHaveValue("all");
+
+      expect(
+        screen.queryByText("Incident-specific history"),
+      ).not.toBeInTheDocument();
+    });
+
+    it.each(["invalid-uuid", ""])(
+      "rejects an invalid incident history filter: %s",
+      async (identifier) => {
+        renderExplorer(`/investigations?incident_id=${identifier}`);
+
+        await connectOperator();
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "Invalid incident history filter.",
+        );
+
+        expect(listInvestigationsMock).not.toHaveBeenCalled();
+
+        expect(
+          screen.queryByRole("table", {
+            name: "Investigation history",
+          }),
+        ).not.toBeInTheDocument();
+
+        expect(
+          screen.getByRole("link", {
+            name: "Clear incident filter",
+          }),
+        ).toHaveAttribute("href", "/investigations");
+      },
+    );
+
+    it("preserves incident-specific filtering across pagination", async () => {
+      listInvestigationsMock.mockImplementation(
+        async (_token, filters = {}) => ({
+          items: filters.offset === 20 ? [failed] : createFullPage(),
+          limit: filters.limit ?? 20,
+          offset: filters.offset ?? 0,
+        }),
+      );
+
+      renderExplorer(`/investigations?incident_id=${incidentId}`);
+
+      const user = await connectOperator();
+
+      await screen.findByText("Showing 1–20");
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Next page",
+        }),
+      );
+
+      await screen.findByText("Showing 21–21");
+
+      expect(listInvestigationsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          incident_id: incidentId,
+          limit: 20,
+          offset: 20,
+        },
+        expect.any(AbortSignal),
+      );
+
+      expect(screen.getByText("Incident-specific history")).toBeInTheDocument();
+    });
+  });
+
+  it("rejects ambiguous incident history filters", async () => {
+    renderExplorer(
+      `/investigations?incident_id=${incidentId}&incident_id=${failed.id}`,
+    );
+
+    await connectOperator();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Invalid incident history filter.",
+    );
+
+    expect(listInvestigationsMock).not.toHaveBeenCalled();
+  });
+
+  it("normalizes uppercase incident identifiers", async () => {
+    renderExplorer(`/investigations?incident_id=${incidentId.toUpperCase()}`);
+
+    await connectOperator();
+
+    await screen.findByRole("table", {
+      name: "Investigation history",
+    });
+
+    expect(listInvestigationsMock).toHaveBeenCalledWith(
+      validToken,
+      {
+        incident_id: incidentId,
+        limit: 20,
+        offset: 0,
+      },
+      expect.any(AbortSignal),
+    );
+
+    expect(
+      screen.getByRole("link", {
+        name: "Back to incident",
+      }),
+    ).toHaveAttribute("href", `/incidents/${incidentId}`);
   });
 });
