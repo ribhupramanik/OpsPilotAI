@@ -1,0 +1,363 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../../App";
+import { ApiError } from "../../lib/api/client";
+import { getIncident, listIncidents } from "../../lib/api/endpoints";
+import type { Incident } from "../../lib/api/schemas";
+
+vi.mock("../../lib/api/endpoints", () => ({
+  getIncident: vi.fn(),
+  listIncidents: vi.fn(),
+}));
+
+const getIncidentMock = vi.mocked(getIncident);
+const listIncidentsMock = vi.mocked(listIncidents);
+
+const validToken = "a".repeat(64);
+
+const incident: Incident = {
+  id: "a83dca31-5f1c-4c12-a2c8-712ae2983bcd",
+  title: "Elevated HTTP error rate",
+  description: "Application requests are failing",
+  service_name: "demo-api",
+  severity: "critical",
+  status: "open",
+  incident_kind: "elevated_error_rate",
+  first_observed_at: "2026-12-08T05:00:00Z",
+  last_observed_at: "2026-12-08T05:05:00Z",
+  created_at: "2026-12-08T05:00:00Z",
+};
+
+function renderDetail(incidentId = incident.id) {
+  return render(
+    <MemoryRouter initialEntries={[`/incidents/${incidentId}`]}>
+      <App />
+    </MemoryRouter>,
+  );
+}
+
+async function connectOperator() {
+  const user = userEvent.setup();
+
+  await user.type(screen.getByLabelText("Operator token"), validToken);
+
+  await user.click(
+    screen.getByRole("button", {
+      name: "Connect",
+    }),
+  );
+
+  await screen.findByText("Connected");
+
+  return user;
+}
+
+beforeEach(() => {
+  getIncidentMock.mockReset();
+  listIncidentsMock.mockReset();
+
+  getIncidentMock.mockResolvedValue(incident);
+
+  listIncidentsMock.mockImplementation(async (_token, filters = {}) => ({
+    items: filters.limit === 1 ? [] : [incident],
+    limit: filters.limit ?? 20,
+    offset: filters.offset ?? 0,
+  }));
+});
+
+afterEach(cleanup);
+
+describe("Incident detail workspace", () => {
+  it("protects incident details while disconnected", () => {
+    renderDetail();
+
+    expect(
+      screen.getByText("Connect an operator session to access this workspace."),
+    ).toBeInTheDocument();
+
+    expect(getIncidentMock).not.toHaveBeenCalled();
+
+    expect(screen.queryByText(incident.description)).not.toBeInTheDocument();
+  });
+
+  it("retrieves and displays the selected incident", async () => {
+    renderDetail();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByRole("heading", {
+        name: incident.title,
+      }),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText(incident.description)).toBeInTheDocument();
+
+    expect(screen.getByText(incident.service_name)).toBeInTheDocument();
+
+    expect(screen.getByText("Critical")).toBeInTheDocument();
+
+    expect(screen.getByText("Open")).toBeInTheDocument();
+
+    expect(screen.getByText("Elevated error rate")).toBeInTheDocument();
+
+    expect(screen.getByText(incident.id)).toBeInTheDocument();
+
+    expect(screen.getByText("2026-12-08 05:05:00 UTC")).toBeInTheDocument();
+
+    expect(screen.getAllByText("2026-12-08 05:00:00 UTC")).toHaveLength(2);
+
+    expect(getIncidentMock).toHaveBeenCalledWith(
+      validToken,
+      incident.id,
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("handles incidents without observation metadata", async () => {
+    getIncidentMock.mockResolvedValue({
+      ...incident,
+      incident_kind: null,
+      first_observed_at: null,
+      last_observed_at: null,
+    });
+
+    renderDetail();
+
+    await connectOperator();
+
+    await screen.findByRole("heading", {
+      name: incident.title,
+    });
+
+    expect(screen.getByText("Not classified")).toBeInTheDocument();
+
+    expect(screen.getAllByText("Not recorded")).toHaveLength(2);
+
+    expect(screen.getByText("2026-12-08 05:00:00 UTC")).toBeInTheDocument();
+  });
+
+  it("rejects malformed incident identifiers without requesting incident data", async () => {
+    renderDetail("invalid-incident-id");
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Invalid incident identifier."),
+    ).toBeInTheDocument();
+
+    expect(getIncidentMock).not.toHaveBeenCalled();
+  });
+
+  it("displays a loading state until the incident is retrieved", async () => {
+    let resolveIncident!: (value: Incident) => void;
+
+    const pendingIncident = new Promise<Incident>((resolve) => {
+      resolveIncident = resolve;
+    });
+
+    getIncidentMock.mockReturnValue(pendingIncident);
+
+    renderDetail();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Loading incident details..."),
+    ).toBeInTheDocument();
+
+    expect(screen.queryByText(incident.description)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveIncident(incident);
+    });
+
+    expect(
+      await screen.findByRole("heading", {
+        name: incident.title,
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("displays a specific not-found state for missing incidents", async () => {
+    getIncidentMock.mockRejectedValue(new ApiError("http_error", 404));
+
+    renderDetail();
+
+    await connectOperator();
+
+    expect(await screen.findByText("Incident not found.")).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("link", {
+        name: "Back to incidents",
+      }),
+    ).toHaveAttribute("href", "/incidents");
+
+    expect(screen.getByText("Connected")).toBeInTheDocument();
+  });
+
+  it("handles retrieval failures and supports retrying", async () => {
+    getIncidentMock.mockRejectedValueOnce(new ApiError("http_error", 503));
+
+    renderDetail();
+
+    const user = await connectOperator();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Unable to load incident details.",
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Retry",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: incident.title,
+      }),
+    ).toBeInTheDocument();
+
+    expect(getIncidentMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("invalidates the operator session after a 401 response", async () => {
+    getIncidentMock.mockRejectedValue(new ApiError("http_error", 401));
+
+    renderDetail();
+
+    const user = userEvent.setup();
+
+    await user.type(screen.getByLabelText("Operator token"), validToken);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Connect",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(getIncidentMock).toHaveBeenCalledTimes(1);
+    });
+
+    expect(await screen.findByText("Not connected")).toBeInTheDocument();
+
+    expect(screen.queryByText(incident.description)).not.toBeInTheDocument();
+  });
+
+  it("removes incident details after disconnection", async () => {
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await screen.findByText(incident.description);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Disconnect",
+      }),
+    );
+
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
+
+    expect(screen.queryByText(incident.description)).not.toBeInTheDocument();
+
+    expect(screen.queryByText(incident.id)).not.toBeInTheDocument();
+  });
+
+  it("cancels pending detail requests after disconnection", async () => {
+    let resolveIncident!: (value: Incident) => void;
+
+    const pendingIncident = new Promise<Incident>((resolve) => {
+      resolveIncident = resolve;
+    });
+
+    getIncidentMock.mockReturnValue(pendingIncident);
+
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await waitFor(() => {
+      expect(getIncidentMock).toHaveBeenCalledTimes(1);
+    });
+
+    const signal = getIncidentMock.mock.calls[0][2];
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Disconnect",
+      }),
+    );
+
+    expect(signal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveIncident(incident);
+      await pendingIncident;
+    });
+
+    expect(screen.queryByText(incident.description)).not.toBeInTheDocument();
+
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
+  });
+
+  it("returns to the incident explorer while preserving authentication", async () => {
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await screen.findByRole("heading", {
+      name: incident.title,
+    });
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Back to incidents",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Incidents",
+      }),
+    ).toBeInTheDocument();
+
+    expect(
+      await screen.findByRole("table", {
+        name: "Operational incidents",
+      }),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText("Connected")).toBeInTheDocument();
+  });
+
+  it("sanitizes unexpected incident retrieval errors", async () => {
+    getIncidentMock.mockRejectedValue(new Error("Sensitive internal failure"));
+
+    renderDetail();
+
+    await connectOperator();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Unable to load incident details.",
+    );
+
+    expect(
+      screen.queryByText("Sensitive internal failure"),
+    ).not.toBeInTheDocument();
+
+    expect(screen.getByText("Connected")).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Retry",
+      }),
+    ).toBeEnabled();
+  });
+});

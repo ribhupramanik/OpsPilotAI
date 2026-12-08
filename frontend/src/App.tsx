@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 import AppLayout from "./components/layout/AppLayout";
+import IncidentDetailPage from "./pages/IncidentDetailPage";
 import IncidentsPage from "./pages/IncidentsPage";
 import OverviewPage from "./pages/OverviewPage";
 import WorkspacePage from "./pages/WorkspacePage";
@@ -13,6 +14,11 @@ export default function App() {
           <Route index element={<OverviewPage />} />
 
           <Route path="incidents" element={<IncidentsPage />} />
+
+          <Route
+            path="incidents/:incidentId"
+            element={<IncidentDetailPage />}
+          />
 
           <Route
             path="investigations"
