@@ -7,12 +7,16 @@ import {
   incidentListSchema,
   incidentFiltersSchema,
   dashboardSummarySchema,
+  investigationCreatedSchema,
+  investigationSchema,
   type HealthResponse,
   type ReadinessResponse,
   type Incident,
   type IncidentFilters,
   type IncidentListResponse,
   type DashboardSummaryResponse,
+  type Investigation,
+  type InvestigationCreatedResponse,
 } from "./schemas";
 
 export async function getHealth(
@@ -96,4 +100,56 @@ export async function getDashboardSummary(
       signal,
     },
   );
+}
+
+export async function createInvestigation(
+  token: string,
+  incidentId: string,
+  signal?: AbortSignal,
+): Promise<InvestigationCreatedResponse> {
+  const identifier = z.uuid().safeParse(incidentId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  return apiRequest(
+    `/incidents/${identifier.data}/investigations`,
+    investigationCreatedSchema,
+    {
+      method: "POST",
+      token,
+      signal,
+    },
+  );
+}
+
+export async function getInvestigation(
+  token: string,
+  investigationId: string,
+  signal?: AbortSignal,
+): Promise<Investigation> {
+  const identifier = z.uuid().safeParse(investigationId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const investigation = await apiRequest(
+    `/investigations/${identifier.data}`,
+    investigationSchema,
+    {
+      token,
+      signal,
+    },
+  );
+
+  if (
+    investigation.id.toLowerCase() !==
+    identifier.data.toLowerCase()
+  ) {
+    throw new ApiError("invalid_response");
+  }
+
+  return investigation;
 }

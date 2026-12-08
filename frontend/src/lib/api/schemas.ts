@@ -102,3 +102,264 @@ export type IncidentActivityPoint = z.infer<
 export type DashboardSummaryResponse = z.infer<
   typeof dashboardSummarySchema
 >;
+
+export const investigationStatusSchema = z.enum([
+  "completed",
+  "insufficient_evidence",
+  "failed",
+]);
+
+export const investigationConfidenceSchema = z.enum([
+  "low",
+  "medium",
+  "high",
+]);
+
+const investigationEvidenceIdentifierSchema = z
+  .string()
+  .max(7)
+  .regex(/^E[1-9][0-9]{0,5}$/);
+
+const investigationShortTextSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(500);
+
+const investigationDetailedTextSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2000);
+
+export const investigationFaultStateSchema = z.strictObject({
+  instance_id: z.uuid(),
+  generation: z.number().int().nonnegative(),
+  mode: z.enum([
+    "normal",
+    "error_rate",
+    "high_latency",
+    "dependency_failure",
+  ]),
+  changed_at: timestampSchema,
+});
+
+export const investigationContextSchema = z
+  .strictObject({
+    incident_id: z.uuid(),
+    service_name: z.string().trim().min(1).max(100),
+    incident_kind: z.enum([
+      "target_unavailable",
+      "elevated_error_rate",
+      "high_latency",
+    ]),
+    severity: z.enum([
+      "low",
+      "medium",
+      "high",
+      "critical",
+    ]),
+    title: z.string().trim().min(1).max(255),
+    first_observed_at: timestampSchema,
+    last_observed_at: timestampSchema,
+    fault_state: investigationFaultStateSchema.optional(),
+  })
+  .refine(
+    (context) =>
+      Date.parse(context.first_observed_at) <=
+      Date.parse(context.last_observed_at),
+    {
+      message: "Invalid observation window",
+      path: ["last_observed_at"],
+    },
+  );
+
+export const investigationEvidenceSchema = z.strictObject({
+  evidence_id: investigationEvidenceIdentifierSchema,
+  source: z.enum(["prometheus", "loki"]),
+  observed_at: timestampSchema,
+  summary: investigationDetailedTextSchema,
+});
+
+export const investigationHypothesisSchema = z.strictObject({
+  statement: investigationDetailedTextSchema,
+  confidence: investigationConfidenceSchema,
+  evidence_ids: z
+    .array(investigationEvidenceIdentifierSchema)
+    .min(1)
+    .max(20),
+});
+
+const investigationReportFields = {
+  summary: investigationDetailedTextSchema,
+  recommended_actions: z
+    .array(investigationShortTextSchema)
+    .max(10),
+};
+
+const completedInvestigationReportSchema = z.strictObject({
+  ...investigationReportFields,
+  status: z.literal("completed"),
+  hypotheses: z
+    .array(investigationHypothesisSchema)
+    .min(1)
+    .max(5),
+  limitations: z
+    .array(investigationShortTextSchema)
+    .max(10),
+});
+
+const insufficientInvestigationReportSchema = z.strictObject({
+  ...investigationReportFields,
+  status: z.literal("insufficient_evidence"),
+  hypotheses: z
+    .array(investigationHypothesisSchema)
+    .length(0),
+  limitations: z
+    .array(investigationShortTextSchema)
+    .min(1)
+    .max(10),
+});
+
+export const investigationReportSchema = z.discriminatedUnion(
+  "status",
+  [
+    completedInvestigationReportSchema,
+    insufficientInvestigationReportSchema,
+  ],
+);
+
+const investigationResponseFields = {
+  id: z.uuid(),
+  incident_id: z.uuid(),
+  model_name: z.string().min(1).max(100),
+  incident_context: investigationContextSchema,
+  created_at: timestampSchema,
+};
+
+const successfulInvestigationFields = {
+  tool_calls_used: z.number().int().min(0).max(2),
+  error_code: z.null(),
+  error_stage: z.null(),
+};
+
+const completedInvestigationSchema = z.object({
+  ...investigationResponseFields,
+  ...successfulInvestigationFields,
+  status: z.literal("completed"),
+  report: completedInvestigationReportSchema,
+  evidence: z.array(investigationEvidenceSchema).min(1),
+});
+
+const insufficientInvestigationSchema = z.object({
+  ...investigationResponseFields,
+  ...successfulInvestigationFields,
+  status: z.literal("insufficient_evidence"),
+  report: insufficientInvestigationReportSchema,
+  evidence: z.array(investigationEvidenceSchema),
+});
+
+const failedInvestigationSchema = z.object({
+  ...investigationResponseFields,
+  status: z.literal("failed"),
+  report: z.null(),
+  evidence: z.array(investigationEvidenceSchema).length(0),
+  tool_calls_used: z.null(),
+  error_code: z.string().min(1).max(50),
+  error_stage: z.string().min(1).max(30),
+});
+
+export const investigationSchema = z
+  .discriminatedUnion("status", [
+    completedInvestigationSchema,
+    insufficientInvestigationSchema,
+    failedInvestigationSchema,
+  ])
+  .refine(
+    (investigation) =>
+      investigation.incident_id.toLowerCase() ===
+      investigation.incident_context.incident_id.toLowerCase(),
+    {
+      message: "Investigation incident context mismatch",
+      path: ["incident_context", "incident_id"],
+    },
+  )
+  .refine(
+    (investigation) => {
+      const identifiers = new Set(
+        investigation.evidence.map(
+          (record) => record.evidence_id,
+        ),
+      );
+
+      return identifiers.size === investigation.evidence.length;
+    },
+    {
+      message: "Duplicate evidence identifiers",
+      path: ["evidence"],
+    },
+  )
+  .refine(
+    (investigation) => {
+      if (investigation.report === null) {
+        return true;
+      }
+
+      const identifiers = new Set(
+        investigation.evidence.map(
+          (record) => record.evidence_id,
+        ),
+      );
+
+      return investigation.report.hypotheses.every(
+        (hypothesis) =>
+          hypothesis.evidence_ids.every(
+            (identifier) => identifiers.has(identifier),
+          ),
+      );
+    },
+    {
+      message: "Unknown hypothesis evidence reference",
+      path: ["report", "hypotheses"],
+    },
+  );
+
+export const investigationCreatedSchema = z.object({
+  investigation_id: z.uuid(),
+});
+
+export type InvestigationStatus = z.infer<
+  typeof investigationStatusSchema
+>;
+
+export type InvestigationConfidence = z.infer<
+  typeof investigationConfidenceSchema
+>;
+
+export type InvestigationFaultState = z.infer<
+  typeof investigationFaultStateSchema
+>;
+
+export type InvestigationContext = z.infer<
+  typeof investigationContextSchema
+>;
+
+export type InvestigationEvidence = z.infer<
+  typeof investigationEvidenceSchema
+>;
+
+export type InvestigationHypothesis = z.infer<
+  typeof investigationHypothesisSchema
+>;
+
+export type InvestigationReport = z.infer<
+  typeof investigationReportSchema
+>;
+
+export type Investigation = z.infer<
+  typeof investigationSchema
+>;
+
+export type InvestigationCreatedResponse = z.infer<
+  typeof investigationCreatedSchema
+>;
