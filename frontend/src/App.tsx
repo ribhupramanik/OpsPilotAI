@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 import AppLayout from "./components/layout/AppLayout";
+import IncidentsPage from "./pages/IncidentsPage";
 import OverviewPage from "./pages/OverviewPage";
 import WorkspacePage from "./pages/WorkspacePage";
 import { OperatorSessionProvider } from "./features/auth/OperatorSessionProvider";
@@ -11,15 +12,7 @@ export default function App() {
         <Route element={<AppLayout />}>
           <Route index element={<OverviewPage />} />
 
-          <Route
-            path="incidents"
-            element={
-              <WorkspacePage
-                title="Incidents"
-                description="Explore detected operational incidents and their supporting evidence."
-              />
-            }
-          />
+          <Route path="incidents" element={<IncidentsPage />} />
 
           <Route
             path="investigations"

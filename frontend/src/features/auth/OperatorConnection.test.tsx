@@ -17,20 +17,12 @@ import type { IncidentListResponse } from "../../lib/api/schemas";
 import { useOperatorSessionContext } from "./operatorSessionContext";
 
 vi.mock("recharts", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("recharts")>();
+  const actual = await importOriginal<typeof import("recharts")>();
 
   return {
     ...actual,
-    ResponsiveContainer: ({
-      children,
-    }: {
-      children: ReactNode;
-    }) => (
-      <actual.ResponsiveContainer
-        width={640}
-        height={256}
-      >
+    ResponsiveContainer: ({ children }: { children: ReactNode }) => (
+      <actual.ResponsiveContainer width={640} height={256}>
         {children}
       </actual.ResponsiveContainer>
     ),
@@ -84,13 +76,11 @@ function renderApplication(path = "/") {
 beforeEach(() => {
   listIncidentsMock.mockReset();
 
-  listIncidentsMock.mockImplementation(
-    async (_token, filters = {}) => ({
-      items: [],
-      limit: filters.limit ?? 20,
-      offset: filters.offset ?? 0,
-    }),
-  );
+  listIncidentsMock.mockImplementation(async (_token, filters = {}) => ({
+    items: [],
+    limit: filters.limit ?? 20,
+    offset: filters.offset ?? 0,
+  }));
 });
 
 afterEach(cleanup);
@@ -269,18 +259,30 @@ describe("Operator authentication interface", () => {
 
     await user.type(screen.getByLabelText("Operator token"), validToken);
 
-    await user.click(screen.getByRole("button", { name: "Connect" }));
+    await user.click(
+      screen.getByRole("button", {
+        name: "Connect",
+      }),
+    );
 
     expect(await screen.findByText("Connected")).toBeInTheDocument();
 
-    expect(
-      screen.getByText("Workspace awaiting integration"),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("link", { name: "Remediation" }));
+    expect(await screen.findByText("No incidents found.")).toBeInTheDocument();
 
     expect(
-      screen.getByRole("heading", { name: "Remediation" }),
+      screen.queryByText("Workspace awaiting integration"),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Remediation",
+      }),
+    );
+
+    expect(
+      screen.getByRole("heading", {
+        name: "Remediation",
+      }),
     ).toBeInTheDocument();
 
     expect(screen.getByText("Connected")).toBeInTheDocument();
@@ -289,7 +291,16 @@ describe("Operator authentication interface", () => {
       screen.getByText("Workspace awaiting integration"),
     ).toBeInTheDocument();
 
-    expect(listIncidentsMock).toHaveBeenCalledTimes(1);
+    expect(listIncidentsMock).toHaveBeenCalledTimes(2);
+
+    expect(listIncidentsMock).toHaveBeenCalledWith(
+      validToken,
+      {
+        limit: 20,
+        offset: 0,
+      },
+      expect.any(AbortSignal),
+    );
   });
 
   it("locks protected workspaces immediately after disconnection", async () => {
