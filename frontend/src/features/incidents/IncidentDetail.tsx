@@ -10,6 +10,7 @@ import {
 import PageHeading from "../../components/ui/PageHeading";
 import { ApiError } from "../../lib/api/client";
 import { getIncident } from "../../lib/api/endpoints";
+import InvestigationInitiation from "../investigations/InvestigationInitiation";
 
 type IncidentDetailProps = {
   token: string;
@@ -239,11 +240,7 @@ export default function IncidentDetail({
           </div>
         </div>
 
-        <div className="mt-5 rounded-lg border border-border bg-background p-4">
-          <p className="text-sm text-muted">
-            Investigation workflow awaiting integration.
-          </p>
-        </div>
+        <InvestigationInitiation token={token} incident={incident} />
       </section>
     </>
   );

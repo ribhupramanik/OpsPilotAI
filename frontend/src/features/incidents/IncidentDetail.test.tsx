@@ -5,13 +5,22 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App";
 import { ApiError } from "../../lib/api/client";
-import { getIncident, listIncidents } from "../../lib/api/endpoints";
+import {
+  createInvestigation,
+  getIncident,
+  listIncidents,
+} from "../../lib/api/endpoints";
 import type { Incident } from "../../lib/api/schemas";
 
 vi.mock("../../lib/api/endpoints", () => ({
+  createInvestigation: vi.fn(),
   getIncident: vi.fn(),
   listIncidents: vi.fn(),
 }));
+
+const createInvestigationMock = vi.mocked(createInvestigation);
+
+const investigationId = "b83dca31-5f1c-4c12-a2c8-712ae2983bcd";
 
 const getIncidentMock = vi.mocked(getIncident);
 const listIncidentsMock = vi.mocked(listIncidents);
@@ -60,6 +69,12 @@ beforeEach(() => {
   listIncidentsMock.mockReset();
 
   getIncidentMock.mockResolvedValue(incident);
+
+  createInvestigationMock.mockReset();
+
+  createInvestigationMock.mockResolvedValue({
+    investigation_id: investigationId,
+  });
 
   listIncidentsMock.mockImplementation(async (_token, filters = {}) => ({
     items: filters.limit === 1 ? [] : [incident],
@@ -361,7 +376,7 @@ describe("Incident detail workspace", () => {
     ).toBeEnabled();
   });
 
-    it("opens incident details from the explorer without reconnecting", async () => {
+  it("opens incident details from the explorer without reconnecting", async () => {
     render(
       <MemoryRouter initialEntries={["/incidents"]}>
         <App />
@@ -382,17 +397,11 @@ describe("Incident detail workspace", () => {
       }),
     ).toBeInTheDocument();
 
-    expect(
-      screen.getByText(incident.description),
-    ).toBeInTheDocument();
+    expect(screen.getByText(incident.description)).toBeInTheDocument();
 
-    expect(
-      screen.getByText("Connected"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Connected")).toBeInTheDocument();
 
-    expect(
-      screen.queryByLabelText("Operator token"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Operator token")).not.toBeInTheDocument();
 
     expect(getIncidentMock).toHaveBeenCalledTimes(1);
 
@@ -403,5 +412,444 @@ describe("Incident detail workspace", () => {
     );
 
     expect(listIncidentsMock).toHaveBeenCalledTimes(2);
+  });
+
+  describe("AI investigation initiation", () => {
+    it("does not initiate an investigation automatically", async () => {
+      renderDetail();
+
+      await connectOperator();
+
+      await screen.findByRole("heading", {
+        name: incident.title,
+      });
+
+      expect(
+        screen.getByRole("button", {
+          name: "Start investigation",
+        }),
+      ).toBeEnabled();
+
+      expect(createInvestigationMock).not.toHaveBeenCalled();
+    });
+
+    it("creates an investigation after explicit operator initiation", async () => {
+      renderDetail();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Start investigation",
+        }),
+      );
+
+      expect(
+        await screen.findByText("Investigation recorded."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.getByRole("link", {
+          name: "View investigation",
+        }),
+      ).toHaveAttribute("href", `/investigations/${investigationId}`);
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+
+      expect(createInvestigationMock).toHaveBeenCalledWith(
+        validToken,
+        incident.id,
+      );
+
+      expect(screen.getByText("Connected")).toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Investigation completed."),
+      ).not.toBeInTheDocument();
+    });
+
+    it("prevents duplicate submissions while investigation creation is pending", async () => {
+      let resolveInvestigation!: (value: { investigation_id: string }) => void;
+
+      const pendingInvestigation = new Promise<{
+        investigation_id: string;
+      }>((resolve) => {
+        resolveInvestigation = resolve;
+      });
+
+      createInvestigationMock.mockReturnValue(pendingInvestigation);
+
+      renderDetail();
+
+      const user = await connectOperator();
+
+      const startButton = await screen.findByRole("button", {
+        name: "Start investigation",
+      });
+
+      await user.click(startButton);
+
+      expect(
+        await screen.findByText("Investigation in progress..."),
+      ).toBeInTheDocument();
+
+      expect(startButton).toBeDisabled();
+
+      await user.click(startButton);
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolveInvestigation({
+          investigation_id: investigationId,
+        });
+      });
+
+      expect(
+        await screen.findByText("Investigation recorded."),
+      ).toBeInTheDocument();
+    });
+
+    it("preserves a pending investigation across workspace navigation", async () => {
+      let resolveInvestigation!: (value: { investigation_id: string }) => void;
+
+      const pendingInvestigation = new Promise<{
+        investigation_id: string;
+      }>((resolve) => {
+        resolveInvestigation = resolve;
+      });
+
+      createInvestigationMock.mockReturnValue(pendingInvestigation);
+
+      renderDetail();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Start investigation",
+        }),
+      );
+
+      await screen.findByText("Investigation in progress...");
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Back to incidents",
+        }),
+      );
+
+      await user.click(
+        await screen.findByRole("link", {
+          name: incident.title,
+        }),
+      );
+
+      expect(
+        await screen.findByText("Investigation in progress..."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.getByRole("button", {
+          name: "Start investigation",
+        }),
+      ).toBeDisabled();
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolveInvestigation({
+          investigation_id: investigationId,
+        });
+      });
+
+      expect(
+        await screen.findByRole("link", {
+          name: "View investigation",
+        }),
+      ).toHaveAttribute("href", `/investigations/${investigationId}`);
+    });
+
+    it("does not allow investigation of an incident without required observation metadata", async () => {
+      getIncidentMock.mockResolvedValue({
+        ...incident,
+        incident_kind: null,
+        first_observed_at: null,
+        last_observed_at: null,
+      });
+
+      renderDetail();
+
+      const user = await connectOperator();
+
+      const startButton = await screen.findByRole("button", {
+        name: "Start investigation",
+      });
+
+      expect(startButton).toBeDisabled();
+
+      expect(
+        screen.getByText(
+          "Required incident observation metadata is unavailable.",
+        ),
+      ).toBeInTheDocument();
+
+      await user.click(startButton);
+
+      expect(createInvestigationMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      new ApiError("network_error"),
+      new ApiError("invalid_response"),
+      new ApiError("http_error", 503),
+      new Error("Sensitive internal failure"),
+    ])(
+      "blocks repeated creation after an uncertain outcome: %s",
+      async (error) => {
+        createInvestigationMock.mockRejectedValueOnce(error);
+
+        renderDetail();
+
+        const user = await connectOperator();
+
+        await user.click(
+          await screen.findByRole("button", {
+            name: "Start investigation",
+          }),
+        );
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "Investigation creation could not be confirmed.",
+        );
+
+        const startButton = screen.getByRole("button", {
+          name: "Start investigation",
+        });
+
+        expect(startButton).toBeDisabled();
+
+        await user.click(startButton);
+
+        expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+
+        expect(
+          screen.queryByText("Sensitive internal failure"),
+        ).not.toBeInTheDocument();
+
+        expect(screen.getByText("Connected")).toBeInTheDocument();
+      },
+    );
+
+    it("displays a definitive investigation eligibility rejection", async () => {
+      createInvestigationMock.mockRejectedValueOnce(
+        new ApiError("http_error", 409),
+      );
+
+      renderDetail();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Start investigation",
+        }),
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Incident is not eligible for investigation.",
+      );
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+
+      expect(screen.getByText("Connected")).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("link", {
+          name: "View investigation",
+        }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("invalidates the operator session when investigation creation returns 401", async () => {
+      createInvestigationMock.mockRejectedValueOnce(
+        new ApiError("http_error", 401),
+      );
+
+      renderDetail();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Start investigation",
+        }),
+      );
+
+      expect(await screen.findByText("Not connected")).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("button", {
+          name: "Start investigation",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not expose a late investigation response after disconnection", async () => {
+      let resolveInvestigation!: (value: { investigation_id: string }) => void;
+
+      const pendingInvestigation = new Promise<{
+        investigation_id: string;
+      }>((resolve) => {
+        resolveInvestigation = resolve;
+      });
+
+      createInvestigationMock.mockReturnValue(pendingInvestigation);
+
+      renderDetail();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Start investigation",
+        }),
+      );
+
+      await screen.findByText("Investigation in progress...");
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Disconnect",
+        }),
+      );
+
+      await act(async () => {
+        resolveInvestigation({
+          investigation_id: investigationId,
+        });
+
+        await pendingInvestigation;
+      });
+
+      expect(screen.getByText("Not connected")).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("link", {
+          name: "View investigation",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Investigation recorded."),
+      ).not.toBeInTheDocument();
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("prevents repeated synchronous investigation submissions", async () => {
+      renderDetail();
+
+      await connectOperator();
+
+      const startButton = await screen.findByRole("button", {
+        name: "Start investigation",
+      });
+
+      await act(async () => {
+        startButton.click();
+        startButton.click();
+      });
+
+      expect(
+        await screen.findByText("Investigation recorded."),
+      ).toBeInTheDocument();
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("preserves recorded investigation state across navigation", async () => {
+      renderDetail();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Start investigation",
+        }),
+      );
+
+      await screen.findByText("Investigation recorded.");
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Back to incidents",
+        }),
+      );
+
+      await user.click(
+        await screen.findByRole("link", {
+          name: incident.title,
+        }),
+      );
+
+      expect(
+        await screen.findByRole("link", {
+          name: "View investigation",
+        }),
+      ).toHaveAttribute("href", `/investigations/${investigationId}`);
+
+      expect(
+        screen.getByRole("button", {
+          name: "Start investigation",
+        }),
+      ).toBeDisabled();
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("preserves uncertain investigation outcomes across navigation", async () => {
+      createInvestigationMock.mockRejectedValueOnce(
+        new ApiError("network_error"),
+      );
+
+      renderDetail();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Start investigation",
+        }),
+      );
+
+      await screen.findByText("Investigation creation could not be confirmed.");
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Back to incidents",
+        }),
+      );
+
+      await user.click(
+        await screen.findByRole("link", {
+          name: incident.title,
+        }),
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Investigation creation could not be confirmed.",
+      );
+
+      expect(
+        screen.getByRole("button", {
+          name: "Start investigation",
+        }),
+      ).toBeDisabled();
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+    });
   });
 });
