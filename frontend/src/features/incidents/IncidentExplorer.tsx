@@ -1,10 +1,28 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Inbox, LoaderCircle, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Inbox,
+  LoaderCircle,
+  RefreshCw,
+} from "lucide-react";
 import { listIncidents } from "../../lib/api/endpoints";
+import type { IncidentStatus } from "../../lib/api/schemas";
 
 type IncidentExplorerProps = {
   token: string;
 };
+
+const PAGE_SIZE = 20;
+
+const STATUS_FILTERS = [
+  { value: "all", label: "All" },
+  { value: "open", label: "Open" },
+  { value: "investigating", label: "Investigating" },
+  { value: "resolved", label: "Resolved" },
+] as const;
 
 function formatLabel(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
@@ -14,29 +32,44 @@ function formatTimestamp(value: string): string {
   return new Date(value).toISOString().slice(0, 19).replace("T", " ") + " UTC";
 }
 
-export default function IncidentExplorer({ token }: IncidentExplorerProps) {
+
+export default function IncidentExplorer({
+  token,
+}: IncidentExplorerProps) {
+  const [status, setStatus] = useState<IncidentStatus | "all">(
+    "all",
+  );
+
+  const [offset, setOffset] = useState(0);
+
+  const filters = {
+    limit: PAGE_SIZE,
+    offset,
+    ...(status === "all" ? {} : { status }),
+  };
+
   const incidents = useQuery({
-    queryKey: [
-      "incidents",
-      "list",
-      {
-        limit: 20,
-        offset: 0,
-      },
-    ],
+    queryKey: ["incidents", "list", filters],
     queryFn: ({ signal }) =>
-      listIncidents(
-        token,
-        {
-          limit: 20,
-          offset: 0,
-        },
-        signal,
-      ),
+      listIncidents(token, filters, signal),
     meta: {
       requiresOperator: true,
     },
+    staleTime: 0,
   });
+
+  const itemCount = incidents.isSuccess
+    ? incidents.data.items.length
+    : 0;
+
+  const page = Math.floor(offset / PAGE_SIZE) + 1;
+
+  function changeStatus(
+    nextStatus: IncidentStatus | "all",
+  ) {
+    setStatus(nextStatus);
+    setOffset(0);
+  }
 
   return (
     <section
@@ -45,12 +78,46 @@ export default function IncidentExplorer({ token }: IncidentExplorerProps) {
     >
       <div className="flex flex-wrap items-center justify-between gap-3 p-6">
         <div>
-          <h2 className="text-base font-semibold">Operational incidents</h2>
+          <h2 className="text-base font-semibold">
+            Operational incidents
+          </h2>
 
           <p className="mt-1 text-sm text-muted">
             Incidents detected and recorded by the monitoring system
           </p>
         </div>
+
+        <button
+          type="button"
+          disabled={incidents.isFetching}
+          onClick={() => void incidents.refetch()}
+          className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-4 py-2 text-xs font-medium transition-colors hover:border-accent hover:text-accent disabled:opacity-50"
+        >
+          <RefreshCw
+            data-fetching={incidents.isFetching}
+            className="h-4 w-4 data-[fetching=true]:animate-spin"
+          />
+
+          Refresh
+        </button>
+      </div>
+
+      <div
+        role="group"
+        aria-label="Filter incidents by status"
+        className="flex flex-wrap gap-2 border-t border-border px-6 py-4"
+      >
+        {STATUS_FILTERS.map((filter) => (
+          <button
+            key={filter.value}
+            type="button"
+            aria-pressed={status === filter.value}
+            onClick={() => changeStatus(filter.value)}
+            className="rounded-lg border border-border bg-background px-4 py-2 text-xs font-medium text-muted transition-colors hover:text-foreground aria-pressed:border-accent/30 aria-pressed:bg-accent/10 aria-pressed:text-accent"
+          >
+            {filter.label}
+          </button>
+        ))}
       </div>
 
       {incidents.isPending ? (
@@ -165,6 +232,47 @@ export default function IncidentExplorer({ token }: IncidentExplorerProps) {
           </table>
         </div>
       )}
+
+      <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border px-6 py-4">
+        <p className="text-xs tabular-nums text-muted">
+          {itemCount > 0
+            ? `Showing ${offset + 1}–${offset + itemCount} incidents`
+            : "Showing 0 incidents"}
+        </p>
+
+        <nav
+          aria-label="Incident pagination"
+          className="flex items-center gap-3"
+        >
+          <button
+            type="button"
+            aria-label="Previous page"
+            disabled={offset === 0}
+            onClick={() => setOffset(offset - PAGE_SIZE)}
+            className="rounded-lg border border-border bg-background p-2 transition-colors hover:border-accent hover:text-accent disabled:opacity-40"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+
+          <span className="text-xs font-medium tabular-nums text-muted">
+            Page {page}
+          </span>
+
+          <button
+            type="button"
+            aria-label="Next page"
+            disabled={
+              incidents.isFetching
+                ? true
+                : itemCount !== PAGE_SIZE
+            }
+            onClick={() => setOffset(offset + PAGE_SIZE)}
+            className="rounded-lg border border-border bg-background p-2 transition-colors hover:border-accent hover:text-accent disabled:opacity-40"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </nav>
+      </div>
     </section>
   );
 }

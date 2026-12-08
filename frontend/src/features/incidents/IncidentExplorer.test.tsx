@@ -9,21 +9,11 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App";
 import { ApiError } from "../../lib/api/client";
 import { listIncidents } from "../../lib/api/endpoints";
-import type {
-  Incident,
-  IncidentListResponse,
-} from "../../lib/api/schemas";
+import type { Incident, IncidentListResponse } from "../../lib/api/schemas";
 
 vi.mock("../../lib/api/endpoints", () => ({
   listIncidents: vi.fn(),
@@ -72,6 +62,33 @@ const incidents: Incident[] = [
   },
 ];
 
+const paginatedIncidents: Incident[] = Array.from(
+  { length: 45 },
+  (_, index) => ({
+    ...incidents[index % incidents.length],
+    id: `a83dca31-5f1c-4c12-a2c8-${String(index + 1).padStart(12, "0")}`,
+    title: `Operational incident ${index + 1}`,
+  }),
+);
+
+function mockPaginatedIncidents(items: Incident[]) {
+  listIncidentsMock.mockImplementation(async (_token, filters = {}) => {
+    const limit = filters.limit ?? 20;
+    const offset = filters.offset ?? 0;
+
+    const filtered = items.filter(
+      (incident) =>
+        filters.status === undefined || incident.status === filters.status,
+    );
+
+    return {
+      items: filtered.slice(offset, offset + limit),
+      limit,
+      offset,
+    };
+  });
+}
+
 function renderExplorer() {
   return render(
     <MemoryRouter initialEntries={["/incidents"]}>
@@ -83,10 +100,7 @@ function renderExplorer() {
 async function connectOperator() {
   const user = userEvent.setup();
 
-  await user.type(
-    screen.getByLabelText("Operator token"),
-    validToken,
-  );
+  await user.type(screen.getByLabelText("Operator token"), validToken);
 
   await user.click(
     screen.getByRole("button", {
@@ -100,13 +114,11 @@ async function connectOperator() {
 }
 
 function mockIncidentPage(items: Incident[]) {
-  listIncidentsMock.mockImplementation(
-    async (_token, filters = {}) => ({
-      items: filters.limit === 1 ? [] : items,
-      limit: filters.limit ?? 20,
-      offset: filters.offset ?? 0,
-    }),
-  );
+  listIncidentsMock.mockImplementation(async (_token, filters = {}) => ({
+    items: filters.limit === 1 ? [] : items,
+    limit: filters.limit ?? 20,
+    offset: filters.offset ?? 0,
+  }));
 }
 
 beforeEach(() => {
@@ -128,9 +140,7 @@ describe("Incident Explorer", () => {
     ).toBeInTheDocument();
 
     expect(
-      screen.getByText(
-        "Connect an operator session to access this workspace.",
-      ),
+      screen.getByText("Connect an operator session to access this workspace."),
     ).toBeInTheDocument();
 
     expect(listIncidentsMock).not.toHaveBeenCalled();
@@ -152,38 +162,22 @@ describe("Incident Explorer", () => {
     });
 
     for (const incident of incidents) {
-      expect(
-        within(table).getByText(incident.title),
-      ).toBeInTheDocument();
+      expect(within(table).getByText(incident.title)).toBeInTheDocument();
     }
 
-    expect(
-      within(table).getAllByText("demo-api"),
-    ).toHaveLength(3);
+    expect(within(table).getAllByText("demo-api")).toHaveLength(3);
 
-    expect(
-      within(table).getByText("Critical"),
-    ).toBeInTheDocument();
+    expect(within(table).getByText("Critical")).toBeInTheDocument();
 
-    expect(
-      within(table).getByText("High"),
-    ).toBeInTheDocument();
+    expect(within(table).getByText("High")).toBeInTheDocument();
 
-    expect(
-      within(table).getByText("Medium"),
-    ).toBeInTheDocument();
+    expect(within(table).getByText("Medium")).toBeInTheDocument();
 
-    expect(
-      within(table).getByText("Open"),
-    ).toBeInTheDocument();
+    expect(within(table).getByText("Open")).toBeInTheDocument();
 
-    expect(
-      within(table).getByText("Investigating"),
-    ).toBeInTheDocument();
+    expect(within(table).getByText("Investigating")).toBeInTheDocument();
 
-    expect(
-      within(table).getByText("Resolved"),
-    ).toBeInTheDocument();
+    expect(within(table).getByText("Resolved")).toBeInTheDocument();
 
     expect(listIncidentsMock).toHaveBeenCalledWith(
       validToken,
@@ -202,50 +196,37 @@ describe("Incident Explorer", () => {
 
     await connectOperator();
 
-    expect(
-      await screen.findByText("No incidents found."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("No incidents found.")).toBeInTheDocument();
 
-    expect(
-      screen.queryByText(incidents[0].title),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(incidents[0].title)).not.toBeInTheDocument();
   });
 
   it("displays a loading state while incident retrieval is pending", async () => {
-    let resolveIncidents!: (
-      value: IncidentListResponse,
-    ) => void;
+    let resolveIncidents!: (value: IncidentListResponse) => void;
 
-    const pendingIncidents =
-      new Promise<IncidentListResponse>((resolve) => {
-        resolveIncidents = resolve;
-      });
+    const pendingIncidents = new Promise<IncidentListResponse>((resolve) => {
+      resolveIncidents = resolve;
+    });
 
-    listIncidentsMock.mockImplementation(
-      async (_token, filters = {}) => {
-        if (filters.limit === 1) {
-          return {
-            items: [],
-            limit: 1,
-            offset: 0,
-          };
-        }
+    listIncidentsMock.mockImplementation(async (_token, filters = {}) => {
+      if (filters.limit === 1) {
+        return {
+          items: [],
+          limit: 1,
+          offset: 0,
+        };
+      }
 
-        return pendingIncidents;
-      },
-    );
+      return pendingIncidents;
+    });
 
     renderExplorer();
 
     await connectOperator();
 
-    expect(
-      await screen.findByText("Loading incidents..."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Loading incidents...")).toBeInTheDocument();
 
-    expect(
-      screen.queryByText(incidents[0].title),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(incidents[0].title)).not.toBeInTheDocument();
 
     await act(async () => {
       resolveIncidents({
@@ -255,9 +236,7 @@ describe("Incident Explorer", () => {
       });
     });
 
-    expect(
-      await screen.findByText(incidents[0].title),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(incidents[0].title)).toBeInTheDocument();
   });
 
   it("displays sanitized retrieval failures and supports retrying", async () => {
@@ -267,21 +246,17 @@ describe("Incident Explorer", () => {
         limit: 1,
         offset: 0,
       })
-      .mockRejectedValueOnce(
-        new ApiError("http_error", 503),
-      );
+      .mockRejectedValueOnce(new ApiError("http_error", 503));
 
     renderExplorer();
 
     const user = await connectOperator();
 
-    expect(
-      await screen.findByRole("alert"),
-    ).toHaveTextContent("Unable to load incidents.");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Unable to load incidents.",
+    );
 
-    expect(
-      screen.getByText("Connected"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Connected")).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", {
@@ -289,13 +264,9 @@ describe("Incident Explorer", () => {
       }),
     );
 
-    expect(
-      await screen.findByText(incidents[0].title),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(incidents[0].title)).toBeInTheDocument();
 
-    expect(
-      screen.queryByRole("alert"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("removes incident records after disconnection", async () => {
@@ -303,9 +274,7 @@ describe("Incident Explorer", () => {
 
     const user = await connectOperator();
 
-    expect(
-      await screen.findByText(incidents[0].title),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(incidents[0].title)).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", {
@@ -313,9 +282,7 @@ describe("Incident Explorer", () => {
       }),
     );
 
-    expect(
-      screen.getByText("Not connected"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
 
     expect(
       screen.queryByRole("table", {
@@ -323,9 +290,7 @@ describe("Incident Explorer", () => {
       }),
     ).not.toBeInTheDocument();
 
-    expect(
-      screen.queryByText(incidents[0].title),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(incidents[0].title)).not.toBeInTheDocument();
   });
 
   it("invalidates authentication when incident retrieval returns 401", async () => {
@@ -335,18 +300,13 @@ describe("Incident Explorer", () => {
         limit: 1,
         offset: 0,
       })
-      .mockRejectedValueOnce(
-        new ApiError("http_error", 401),
-      );
+      .mockRejectedValueOnce(new ApiError("http_error", 401));
 
     renderExplorer();
 
     const user = userEvent.setup();
 
-    await user.type(
-      screen.getByLabelText("Operator token"),
-      validToken,
-    );
+    await user.type(screen.getByLabelText("Operator token"), validToken);
 
     await user.click(
       screen.getByRole("button", {
@@ -358,9 +318,7 @@ describe("Incident Explorer", () => {
       expect(listIncidentsMock).toHaveBeenCalledTimes(2);
     });
 
-    expect(
-      await screen.findByText("Not connected"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Not connected")).toBeInTheDocument();
 
     expect(
       screen.queryByRole("table", {
@@ -370,28 +328,23 @@ describe("Incident Explorer", () => {
   });
 
   it("cancels pending incident retrieval on disconnection", async () => {
-    let resolveIncidents!: (
-      value: IncidentListResponse,
-    ) => void;
+    let resolveIncidents!: (value: IncidentListResponse) => void;
 
-    const pendingIncidents =
-      new Promise<IncidentListResponse>((resolve) => {
-        resolveIncidents = resolve;
-      });
+    const pendingIncidents = new Promise<IncidentListResponse>((resolve) => {
+      resolveIncidents = resolve;
+    });
 
-    listIncidentsMock.mockImplementation(
-      async (_token, filters = {}) => {
-        if (filters.limit === 1) {
-          return {
-            items: [],
-            limit: 1,
-            offset: 0,
-          };
-        }
+    listIncidentsMock.mockImplementation(async (_token, filters = {}) => {
+      if (filters.limit === 1) {
+        return {
+          items: [],
+          limit: 1,
+          offset: 0,
+        };
+      }
 
-        return pendingIncidents;
-      },
-    );
+      return pendingIncidents;
+    });
 
     renderExplorer();
 
@@ -421,12 +374,346 @@ describe("Incident Explorer", () => {
       await pendingIncidents;
     });
 
-    expect(
-      screen.queryByText(incidents[0].title),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(incidents[0].title)).not.toBeInTheDocument();
+
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
+  });
+
+  it("filters incidents by status using the backend", async () => {
+    mockPaginatedIncidents(incidents);
+
+    renderExplorer();
+
+    const user = await connectOperator();
+
+    expect(await screen.findByText(incidents[0].title)).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Investigating",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(listIncidentsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          limit: 20,
+          offset: 0,
+          status: "investigating",
+        },
+        expect.any(AbortSignal),
+      );
+    });
+
+    expect(await screen.findByText(incidents[1].title)).toBeInTheDocument();
+
+    expect(screen.queryByText(incidents[0].title)).not.toBeInTheDocument();
+
+    expect(screen.queryByText(incidents[2].title)).not.toBeInTheDocument();
+  });
+
+  it("restores all incidents when the status filter is cleared", async () => {
+    mockPaginatedIncidents(incidents);
+
+    renderExplorer();
+
+    const user = await connectOperator();
+
+    await screen.findByText(incidents[0].title);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Resolved",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(listIncidentsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          limit: 20,
+          offset: 0,
+          status: "resolved",
+        },
+        expect.any(AbortSignal),
+      );
+    });
+
+    await screen.findByText(incidents[2].title);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "All",
+      }),
+    );
+
+    for (const incident of incidents) {
+      expect(await screen.findByText(incident.title)).toBeInTheDocument();
+    }
+
+    await waitFor(() => {
+      expect(listIncidentsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
+    });
+  });
+
+  it("navigates between server-side pages", async () => {
+    mockPaginatedIncidents(paginatedIncidents);
+
+    renderExplorer();
+
+    const user = await connectOperator();
 
     expect(
-      screen.getByText("Not connected"),
+      await screen.findByText("Operational incident 1"),
     ).toBeInTheDocument();
+
+    expect(screen.getByText("Showing 1–20 incidents")).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Previous page",
+      }),
+    ).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Next page",
+      }),
+    );
+
+    expect(
+      await screen.findByText("Operational incident 21"),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText("Showing 21–40 incidents")).toBeInTheDocument();
+
+    expect(listIncidentsMock).toHaveBeenLastCalledWith(
+      validToken,
+      {
+        limit: 20,
+        offset: 20,
+      },
+      expect.any(AbortSignal),
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Next page",
+      }),
+    );
+
+    expect(
+      await screen.findByText("Operational incident 41"),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText("Showing 41–45 incidents")).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Next page",
+      }),
+    ).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Previous page",
+      }),
+    );
+
+    expect(
+      await screen.findByText("Operational incident 21"),
+    ).toBeInTheDocument();
+  });
+
+  it("resets pagination when the status filter changes", async () => {
+    mockPaginatedIncidents(paginatedIncidents);
+
+    renderExplorer();
+
+    const user = await connectOperator();
+
+    await screen.findByText("Operational incident 1");
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Next page",
+      }),
+    );
+
+    await screen.findByText("Operational incident 21");
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Open",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(listIncidentsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          limit: 20,
+          offset: 0,
+          status: "open",
+        },
+        expect.any(AbortSignal),
+      );
+    });
+
+    expect(
+      await screen.findByText("Operational incident 1"),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Previous page",
+      }),
+    ).toBeDisabled();
+  });
+
+  it("supports returning from an empty subsequent page", async () => {
+    mockPaginatedIncidents(paginatedIncidents.slice(0, 20));
+
+    renderExplorer();
+
+    const user = await connectOperator();
+
+    await screen.findByText("Operational incident 1");
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Next page",
+      }),
+    );
+
+    expect(await screen.findByText("No incidents found.")).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Next page",
+      }),
+    ).toBeDisabled();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Previous page",
+      }),
+    ).toBeEnabled();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Previous page",
+      }),
+    );
+
+    expect(
+      await screen.findByText("Operational incident 1"),
+    ).toBeInTheDocument();
+  });
+
+  it("refreshes the current filtered incident page", async () => {
+    mockPaginatedIncidents(incidents);
+
+    renderExplorer();
+
+    const user = await connectOperator();
+
+    await screen.findByText(incidents[0].title);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Open",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(listIncidentsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          limit: 20,
+          offset: 0,
+          status: "open",
+        },
+        expect.any(AbortSignal),
+      );
+    });
+
+    await screen.findByText(incidents[0].title);
+
+    mockPaginatedIncidents([
+      {
+        ...incidents[0],
+        title: "Updated operational incident",
+      },
+      ...incidents.slice(1),
+    ]);
+
+    const previousCallCount = listIncidentsMock.mock.calls.length;
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Refresh",
+      }),
+    );
+
+    expect(
+      await screen.findByText("Updated operational incident"),
+    ).toBeInTheDocument();
+
+    expect(listIncidentsMock).toHaveBeenCalledTimes(previousCallCount + 1);
+
+    expect(listIncidentsMock).toHaveBeenLastCalledWith(
+      validToken,
+      {
+        limit: 20,
+        offset: 0,
+        status: "open",
+      },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("displays an empty state when no incidents match the selected status", async () => {
+    mockPaginatedIncidents([incidents[0]]);
+
+    renderExplorer();
+
+    const user = await connectOperator();
+
+    await screen.findByText(incidents[0].title);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Resolved",
+      }),
+    );
+
+    expect(await screen.findByText("No incidents found.")).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Resolved",
+      }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    expect(
+      screen.getByRole("button", {
+        name: "Previous page",
+      }),
+    ).toBeDisabled();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Next page",
+      }),
+    ).toBeDisabled();
   });
 });
