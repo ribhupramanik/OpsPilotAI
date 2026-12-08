@@ -2,6 +2,7 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import AppLayout from "./components/layout/AppLayout";
 import IncidentDetailPage from "./pages/IncidentDetailPage";
 import IncidentsPage from "./pages/IncidentsPage";
+import InvestigationResultPage from "./pages/InvestigationResultPage";
 import OverviewPage from "./pages/OverviewPage";
 import WorkspacePage from "./pages/WorkspacePage";
 import { OperatorSessionProvider } from "./features/auth/OperatorSessionProvider";
@@ -28,6 +29,11 @@ export default function App() {
                 description="Review AI-generated hypotheses, operational evidence and investigation limitations."
               />
             }
+          />
+
+          <Route
+            path="investigations/:investigationId"
+            element={<InvestigationResultPage />}
           />
 
           <Route
