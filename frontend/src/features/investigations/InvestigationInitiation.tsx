@@ -13,7 +13,10 @@ import {
   Play,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-import { ApiError } from "../../lib/api/client";
+import {
+  investigationCreationKey,
+  isInvestigationEligibilityRejection,
+} from "./investigationSubmission";
 import { createInvestigation } from "../../lib/api/endpoints";
 import {
   investigationContextSchema,
@@ -32,7 +35,7 @@ export default function InvestigationInitiation({
 }: InvestigationInitiationProps) {
   const queryClient = useQueryClient();
 
-  const mutationKey = ["investigations", "create", incident.id];
+  const mutationKey = investigationCreationKey(incident.id);
 
   const eligible = investigationContextSchema.safeParse({
     incident_id: incident.id,
@@ -114,9 +117,7 @@ export default function InvestigationInitiation({
         >
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
 
-          {attempt.error instanceof ApiError &&
-          attempt.error.code === "http_error" &&
-          attempt.error.status === 409 ? (
+          {isInvestigationEligibilityRejection(attempt.error) ? (
             <div>
               <p className="text-sm font-medium text-danger">
                 Incident is not eligible for investigation.

@@ -9,6 +9,7 @@ import {
   createInvestigation,
   getIncident,
   listIncidents,
+  listInvestigations,
 } from "../../lib/api/endpoints";
 import type { Incident } from "../../lib/api/schemas";
 
@@ -16,9 +17,11 @@ vi.mock("../../lib/api/endpoints", () => ({
   createInvestigation: vi.fn(),
   getIncident: vi.fn(),
   listIncidents: vi.fn(),
+  listInvestigations: vi.fn(),
 }));
 
 const createInvestigationMock = vi.mocked(createInvestigation);
+const listInvestigationsMock = vi.mocked(listInvestigations);
 
 const investigationId = "b83dca31-5f1c-4c12-a2c8-712ae2983bcd";
 
@@ -71,6 +74,14 @@ beforeEach(() => {
   getIncidentMock.mockResolvedValue(incident);
 
   createInvestigationMock.mockReset();
+
+  listInvestigationsMock.mockReset();
+
+  listInvestigationsMock.mockResolvedValue({
+    items: [],
+    limit: 20,
+    offset: 0,
+  });
 
   createInvestigationMock.mockResolvedValue({
     investigation_id: investigationId,
@@ -903,6 +914,245 @@ describe("Incident investigation history navigation", () => {
         name: "Start investigation",
       }),
     ).toBeDisabled();
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Uncertain investigation outcome reconciliation", () => {
+  it.each([false, true])(
+    "preserves submission protection after reviewing persisted history with existing records: %s",
+    async (hasRecords) => {
+      createInvestigationMock.mockRejectedValueOnce(
+        new ApiError("network_error"),
+      );
+
+      listInvestigationsMock.mockResolvedValue({
+        items: hasRecords
+          ? [
+              {
+                id: investigationId,
+                incident_id: incident.id,
+                incident_title: incident.title,
+                service_name: incident.service_name,
+                model_name: "openai/gpt-oss-20b",
+                status: "completed",
+                created_at: "2026-12-08T06:11:00Z",
+              },
+            ]
+          : [],
+        limit: 20,
+        offset: 0,
+      });
+
+      renderDetail();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Start investigation",
+        }),
+      );
+
+      await screen.findByText("Investigation creation could not be confirmed.");
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "View incident investigation history",
+        }),
+      );
+
+      const warning = await screen.findByRole("region", {
+        name: "Unconfirmed investigation submission",
+      });
+
+      expect(warning).toHaveTextContent(
+        "The outcome of the previous investigation request is uncertain.",
+      );
+
+      expect(warning).toHaveTextContent(
+        "History does not establish whether that request completed.",
+      );
+
+      expect(warning).toHaveTextContent(
+        "Do not submit another investigation until the original request has been verified.",
+      );
+
+      if (hasRecords) {
+        expect(
+          await screen.findByRole("table", {
+            name: "Investigation history",
+          }),
+        ).toBeInTheDocument();
+      } else {
+        expect(
+          await screen.findByText("No investigations found."),
+        ).toBeInTheDocument();
+      }
+
+      expect(listInvestigationsMock).toHaveBeenCalledWith(
+        validToken,
+        {
+          incident_id: incident.id.toLowerCase(),
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Back to incident",
+        }),
+      );
+
+      expect(
+        await screen.findByText(
+          "Investigation creation could not be confirmed.",
+        ),
+      ).toBeInTheDocument();
+
+      const startButton = screen.getByRole("button", {
+        name: "Start investigation",
+      });
+
+      expect(startButton).toBeDisabled();
+
+      await user.click(startButton);
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not display an uncertain outcome warning after a definitive eligibility rejection", async () => {
+    createInvestigationMock.mockRejectedValueOnce(
+      new ApiError("http_error", 409),
+    );
+
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Start investigation",
+      }),
+    );
+
+    await screen.findByText("Incident is not eligible for investigation.");
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "View incident investigation history",
+      }),
+    );
+
+    await screen.findByText("No investigations found.");
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Unconfirmed investigation submission",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not display an uncertain outcome warning after confirmed investigation creation", async () => {
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Start investigation",
+      }),
+    );
+
+    await screen.findByText("Investigation recorded.");
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "View incident investigation history",
+      }),
+    );
+
+    await screen.findByText("No investigations found.");
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Unconfirmed investigation submission",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("displays an uncertainty warning when a pending submission fails while viewing history", async () => {
+    let rejectInvestigation!: (reason: unknown) => void;
+
+    const pendingInvestigation = new Promise<{
+      investigation_id: string;
+    }>((_resolve, reject) => {
+      rejectInvestigation = reject;
+    });
+
+    createInvestigationMock.mockReturnValue(pendingInvestigation);
+
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Start investigation",
+      }),
+    );
+
+    await screen.findByText("Investigation in progress...");
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "View incident investigation history",
+      }),
+    );
+
+    await screen.findByText("No investigations found.");
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Unconfirmed investigation submission",
+      }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectInvestigation(new ApiError("network_error"));
+
+      await pendingInvestigation.catch(() => undefined);
+    });
+
+    expect(
+      await screen.findByRole("region", {
+        name: "Unconfirmed investigation submission",
+      }),
+    ).toHaveTextContent(
+      "The outcome of the previous investigation request is uncertain.",
+    );
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Clear incident filter",
+      }),
+    );
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Unconfirmed investigation submission",
+      }),
+    ).not.toBeInTheDocument();
 
     expect(createInvestigationMock).toHaveBeenCalledTimes(1);
   });
