@@ -1,9 +1,14 @@
 import { lazy, Suspense } from "react";
+import { useMutationState } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, LoaderCircle, X } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import { z } from "zod";
 import PageHeading from "../components/ui/PageHeading";
 import { useOperatorSessionContext } from "../features/auth/operatorSessionContext";
+import {
+  remediationCreationKey,
+  isRemediationEligibilityRejection,
+} from "../features/remediation/remediationSubmission";
 import WorkspacePage from "./WorkspacePage";
 
 const RemediationExplorer = lazy(
@@ -12,6 +17,53 @@ const RemediationExplorer = lazy(
 
 const description =
   "Explore persisted remediation proposals, risk classifications and approval requirements.";
+
+function UnconfirmedRemediationSubmission({
+  investigationId,
+}: {
+  investigationId: string;
+}) {
+  const [attempt] = useMutationState({
+    filters: {
+      mutationKey: remediationCreationKey(investigationId),
+      exact: true,
+    },
+    select: (entry) => entry.state,
+  });
+
+  if (
+    attempt?.status !== "error" ||
+    isRemediationEligibilityRejection(attempt.error)
+  ) {
+    return null;
+  }
+
+  return (
+    <section
+      aria-label="Unconfirmed remediation submission"
+      className="mb-6 rounded-xl border border-warning/30 bg-warning/5 p-5"
+    >
+      <div className="flex items-start gap-3">
+        <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+
+        <div className="space-y-3">
+          <h2 className="text-sm font-semibold text-warning">
+            The outcome of the previous remediation request is uncertain.
+          </h2>
+
+          <p className="text-sm leading-relaxed text-muted">
+            History does not establish whether that request completed.
+          </p>
+
+          <p className="text-xs leading-relaxed text-warning">
+            Do not submit another remediation proposal until the original
+            request has been verified.
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
 
 export default function RemediationPage() {
   const { token } = useOperatorSessionContext();
@@ -69,45 +121,49 @@ export default function RemediationPage() {
       </div>
 
       {investigationId !== undefined && (
-        <section
-          aria-label="Investigation-specific history"
-          className="mb-6 rounded-xl border border-accent/20 bg-surface p-5"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div>
-              <h2 className="text-sm font-semibold text-accent">
-                Investigation-specific history
-              </h2>
+        <>
+          <section
+            aria-label="Investigation-specific history"
+            className="mb-6 rounded-xl border border-accent/20 bg-surface p-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h2 className="text-sm font-semibold text-accent">
+                  Investigation-specific history
+                </h2>
 
-              <p className="mt-2 text-xs leading-relaxed text-muted">
-                Showing remediation attempts associated with the selected
-                investigation.
-              </p>
+                <p className="mt-2 text-xs leading-relaxed text-muted">
+                  Showing remediation attempts associated with the selected
+                  investigation.
+                </p>
 
-              <p className="mt-3 break-all font-mono text-xs text-foreground">
-                {investigationId}
-              </p>
+                <p className="mt-3 break-all font-mono text-xs text-foreground">
+                  {investigationId}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <Link
+                  to={`/investigations/${investigationId}`}
+                  className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-accent transition-colors hover:border-accent hover:text-foreground"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  Back to investigation
+                </Link>
+
+                <Link
+                  to="/remediation"
+                  className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-muted transition-colors hover:border-accent hover:text-foreground"
+                >
+                  <X className="h-4 w-4" />
+                  Clear investigation filter
+                </Link>
+              </div>
             </div>
+          </section>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <Link
-                to={`/investigations/${investigationId}`}
-                className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-accent transition-colors hover:border-accent hover:text-foreground"
-              >
-                <ArrowLeft className="h-4 w-4" />
-                Back to investigation
-              </Link>
-
-              <Link
-                to="/remediation"
-                className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-muted transition-colors hover:border-accent hover:text-foreground"
-              >
-                <X className="h-4 w-4" />
-                Clear investigation filter
-              </Link>
-            </div>
-          </div>
-        </section>
+          <UnconfirmedRemediationSubmission investigationId={investigationId} />
+        </>
       )}
 
       <Suspense
