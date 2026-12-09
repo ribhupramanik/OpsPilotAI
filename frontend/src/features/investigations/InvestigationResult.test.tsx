@@ -19,6 +19,7 @@ import {
   getInvestigation,
   listIncidents,
   listInvestigations,
+  listRemediationAttempts,
 } from "../../lib/api/endpoints";
 import type { Incident, Investigation } from "../../lib/api/schemas";
 
@@ -29,8 +30,10 @@ vi.mock("../../lib/api/endpoints", () => ({
   getInvestigation: vi.fn(),
   listIncidents: vi.fn(),
   listInvestigations: vi.fn(),
+  listRemediationAttempts: vi.fn(),
 }));
 
+const listRemediationAttemptsMock = vi.mocked(listRemediationAttempts);
 const createInvestigationMock = vi.mocked(createInvestigation);
 const getIncidentMock = vi.mocked(getIncident);
 const getInvestigationMock = vi.mocked(getInvestigation);
@@ -137,6 +140,13 @@ beforeEach(() => {
   getInvestigationMock.mockReset();
   listIncidentsMock.mockReset();
 
+  listRemediationAttemptsMock.mockReset();
+
+  listRemediationAttemptsMock.mockResolvedValue({
+    items: [],
+    limit: 20,
+    offset: 0,
+  });
   createInvestigationMock.mockResolvedValue({
     investigation_id: investigationId,
   });
@@ -1088,6 +1098,293 @@ describe("Investigation result workspace", () => {
     expect(generateButton).toBeDisabled();
 
     await user.click(generateButton);
+
+    expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Remediation submission protection across workspaces", () => {
+  const warningName = "Unconfirmed remediation submission";
+
+  it.each([false, true])(
+    "preserves uncertain submission protection regardless of persisted history: %s",
+    async (hasHistory) => {
+      createRemediationAttemptMock.mockRejectedValueOnce(
+        new ApiError("network_error"),
+      );
+
+      listRemediationAttemptsMock.mockResolvedValue({
+        items: hasHistory
+          ? [
+              {
+                id: attemptId,
+                investigation_id: investigationId,
+                incident_id: incidentId,
+                incident_title: investigation.incident_context.title,
+                service_name: "demo-api",
+                model_name: investigation.model_name,
+                status: "planned",
+                risk_level: "medium",
+                changes_state: true,
+                requires_approval: true,
+                created_at: investigation.created_at,
+              },
+            ]
+          : [],
+        limit: 20,
+        offset: 0,
+      });
+
+      renderResult();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Remediation attempt creation could not be confirmed.",
+      );
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "View investigation remediation history",
+        }),
+      );
+
+      const warning = await screen.findByRole("region", {
+        name: warningName,
+      });
+
+      expect(warning).toHaveTextContent(
+        "The outcome of the previous remediation request is uncertain.",
+      );
+
+      expect(warning).toHaveTextContent(
+        "History does not establish whether that request completed.",
+      );
+
+      expect(warning).toHaveTextContent(
+        "Do not submit another remediation proposal until the original request has been verified.",
+      );
+
+      if (hasHistory) {
+        expect(
+          await screen.findByRole("table", {
+            name: "Remediation history",
+          }),
+        ).toBeInTheDocument();
+      } else {
+        expect(
+          await screen.findByText("No remediation attempts found."),
+        ).toBeInTheDocument();
+      }
+
+      expect(listRemediationAttemptsMock).toHaveBeenCalledWith(
+        validToken,
+        {
+          investigation_id: investigationId,
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Back to investigation",
+        }),
+      );
+
+      const generateButton = await screen.findByRole("button", {
+        name: "Generate remediation plan",
+      });
+
+      expect(generateButton).toBeDisabled();
+
+      await user.click(generateButton);
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "View investigation remediation history",
+        }),
+      );
+
+      expect(
+        await screen.findByRole("region", {
+          name: warningName,
+        }),
+      ).toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Clear investigation filter",
+        }),
+      );
+
+      expect(
+        screen.queryByRole("region", {
+          name: warningName,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+
+      expect(screen.getByText("Connected")).toBeInTheDocument();
+    },
+  );
+
+  it("displays the uncertainty warning if planning fails while viewing history", async () => {
+    let rejectAttempt!: (reason: Error) => void;
+
+    const pendingAttempt = new Promise<{
+      attempt_id: string;
+    }>((_resolve, reject) => {
+      rejectAttempt = reject;
+    });
+
+    createRemediationAttemptMock.mockReturnValue(pendingAttempt);
+
+    renderResult();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Generate remediation plan",
+      }),
+    );
+
+    await screen.findByText("Remediation planning in progress...");
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "View investigation remediation history",
+      }),
+    );
+
+    await screen.findByText("No remediation attempts found.");
+
+    expect(
+      screen.queryByRole("region", {
+        name: warningName,
+      }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectAttempt(new ApiError("http_error", 503));
+
+      await pendingAttempt.catch(() => undefined);
+    });
+
+    expect(
+      await screen.findByRole("region", {
+        name: warningName,
+      }),
+    ).toHaveTextContent(
+      "The outcome of the previous remediation request is uncertain.",
+    );
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Back to investigation",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Generate remediation plan",
+      }),
+    ).toBeDisabled();
+
+    expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not display an uncertainty warning after a definitive eligibility rejection", async () => {
+    createRemediationAttemptMock.mockRejectedValueOnce(
+      new ApiError("http_error", 409),
+    );
+
+    renderResult();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Generate remediation plan",
+      }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Investigation is not eligible for remediation planning.",
+    );
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "View investigation remediation history",
+      }),
+    );
+
+    await screen.findByText("No remediation attempts found.");
+
+    expect(
+      screen.queryByRole("region", {
+        name: warningName,
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not display an uncertainty warning after confirmed attempt creation", async () => {
+    renderResult();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Generate remediation plan",
+      }),
+    );
+
+    await screen.findByText("Remediation attempt recorded.");
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "View investigation remediation history",
+      }),
+    );
+
+    await screen.findByText("No remediation attempts found.");
+
+    expect(
+      screen.queryByRole("region", {
+        name: warningName,
+      }),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Back to investigation",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("link", {
+        name: "View remediation attempt",
+      }),
+    ).toHaveAttribute("href", `/remediation/${attemptId}`);
+
+    expect(
+      screen.getByRole("button", {
+        name: "Generate remediation plan",
+      }),
+    ).toBeDisabled();
 
     expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
   });

@@ -12,7 +12,10 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-import { ApiError } from "../../lib/api/client";
+import {
+  remediationCreationKey,
+  isRemediationEligibilityRejection,
+} from "./remediationSubmission";
 import { createRemediationAttempt } from "../../lib/api/endpoints";
 import type {
   Investigation,
@@ -37,7 +40,9 @@ export default function RemediationInitiation({
 }: RemediationInitiationProps) {
   const queryClient = useQueryClient();
 
-  const mutationKey = ["remediation", "create", investigation.id.toLowerCase()];
+  const mutationKey = remediationCreationKey(
+    investigation.id,
+  );
 
   const hasSupportingEvidence =
     investigation.status === "completed" && investigation.evidence.length > 0;
@@ -151,9 +156,7 @@ export default function RemediationInitiation({
           >
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-danger" />
 
-            {attempt.error instanceof ApiError &&
-            attempt.error.code === "http_error" &&
-            attempt.error.status === 409 ? (
+            {isRemediationEligibilityRejection(attempt.error) ? (
               <div>
                 <p className="text-sm font-medium text-danger">
                   Investigation is not eligible for remediation planning.
