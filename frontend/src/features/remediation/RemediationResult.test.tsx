@@ -17,8 +17,15 @@ import {
   getInvestigation,
   getRemediationAttempt,
   listIncidents,
+  getRemediationReview,
+  recordRemediationApproval,
 } from "../../lib/api/endpoints";
-import type { Investigation, RemediationAttempt } from "../../lib/api/schemas";
+import type {
+  Investigation,
+  RemediationAttempt,
+  Approval,
+  RemediationReview,
+} from "../../lib/api/schemas";
 
 vi.mock("../../lib/api/endpoints", () => ({
   createRemediationAttempt: vi.fn(),
@@ -27,7 +34,13 @@ vi.mock("../../lib/api/endpoints", () => ({
   listIncidents: vi.fn(),
   getDashboardSummary: vi.fn(),
   getReadiness: vi.fn(),
+  getRemediationReview: vi.fn(),
+  recordRemediationApproval: vi.fn(),
 }));
+
+const getRemediationReviewMock = vi.mocked(getRemediationReview);
+
+const recordRemediationApprovalMock = vi.mocked(recordRemediationApproval);
 
 const createRemediationAttemptMock = vi.mocked(createRemediationAttempt);
 
@@ -155,6 +168,32 @@ const failed = {
   error_code: "planning_failed",
 } satisfies RemediationAttempt;
 
+const reviewFingerprint = "b".repeat(64);
+
+const previousReviewFingerprint = "c".repeat(64);
+
+const approvalId = "8c83da31-5f1c-4c12-a2c8-712ae2983bcd";
+
+const approval = {
+  id: approvalId,
+  remediation_attempt_id: attemptId,
+  reviewer_id: "local-operator",
+  decision: "approved",
+  reason: "Reviewed the proposed actions and supporting evidence.",
+  review_fingerprint: reviewFingerprint,
+  fingerprint_version: 1,
+  decided_at: "2026-12-09T04:56:00Z",
+} satisfies Approval;
+
+const review = {
+  attempt: planned,
+  investigation,
+  review_fingerprint: reviewFingerprint,
+  fingerprint_version: 1,
+  approval: null,
+  approval_matches_current_review: null,
+} satisfies RemediationReview;
+
 function renderResult(path = `/remediation/${attemptId}`) {
   return render(
     <MemoryRouter initialEntries={[path]}>
@@ -178,6 +217,16 @@ async function connectOperator() {
 
   return user;
 }
+
+getRemediationReviewMock.mockReset();
+
+recordRemediationApprovalMock.mockReset();
+
+getRemediationReviewMock.mockResolvedValue(review);
+
+recordRemediationApprovalMock.mockResolvedValue({
+  approval_id: approvalId,
+});
 
 beforeEach(() => {
   createRemediationAttemptMock.mockReset();
@@ -1064,5 +1113,453 @@ describe("Remediation evidence verification", () => {
     ).not.toBeInTheDocument();
 
     expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("Fingerprint-bound remediation review", () => {
+  const reviewPath = `/remediation/${attemptId}/review`;
+
+  it("protects the review workspace while disconnected", () => {
+    renderResult(reviewPath);
+
+    expect(
+      screen.getByRole("heading", {
+        name: "Remediation review",
+      }),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByText("Connect an operator session to access this workspace."),
+    ).toBeInTheDocument();
+
+    expect(getRemediationReviewMock).not.toHaveBeenCalled();
+
+    expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+  });
+
+  it("retrieves and displays the fingerprint-bound review using a single review response", async () => {
+    renderResult(reviewPath);
+
+    await connectOperator();
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Remediation review",
+      }),
+    ).toBeInTheDocument();
+
+    const proposal = await screen.findByRole("region", {
+      name: "Reviewed remediation proposal",
+    });
+
+    expect(proposal).toHaveTextContent(planned.plan.summary);
+
+    const actions = within(proposal).getAllByRole("article");
+
+    expect(actions).toHaveLength(3);
+
+    for (const [index, action] of planned.plan.actions.entries()) {
+      expect(actions[index]).toHaveTextContent(action.reason);
+
+      expect(actions[index]).toHaveTextContent(action.target_service);
+
+      for (const identifier of action.evidence_ids) {
+        expect(
+          within(actions[index]).getByText(identifier),
+        ).toBeInTheDocument();
+      }
+    }
+
+    expect(
+      within(proposal).getByText(planned.plan.limitations[0]),
+    ).toBeInTheDocument();
+
+    const origin = screen.getByRole("region", {
+      name: "Reviewed investigation",
+    });
+
+    expect(origin).toHaveTextContent(investigation.incident_context.title);
+
+    expect(origin).toHaveTextContent(investigation.report.summary);
+
+    expect(origin).toHaveTextContent(
+      investigation.report.hypotheses[0].statement,
+    );
+
+    expect(origin).toHaveTextContent(investigation.report.limitations[0]);
+
+    const evidence = screen.getByRole("region", {
+      name: "Reviewed evidence",
+    });
+
+    for (const record of investigation.evidence) {
+      expect(
+        within(evidence).getByText(record.evidence_id),
+      ).toBeInTheDocument();
+
+      expect(evidence).toHaveTextContent(record.summary);
+    }
+
+    const integrity = screen.getByRole("region", {
+      name: "Review integrity",
+    });
+
+    expect(within(integrity).getByText(reviewFingerprint)).toBeInTheDocument();
+
+    expect(integrity).toHaveTextContent("Fingerprint version 1");
+
+    expect(
+      screen.getByRole("region", {
+        name: "Authorization decision",
+      }),
+    ).toHaveTextContent("No final decision recorded.");
+
+    expect(getRemediationReviewMock).toHaveBeenCalledWith(
+      validToken,
+      attemptId,
+      expect.any(AbortSignal),
+    );
+
+    expect(getRemediationReviewMock).toHaveBeenCalledTimes(1);
+
+    expect(getRemediationAttemptMock).not.toHaveBeenCalled();
+
+    expect(getInvestigationMock).not.toHaveBeenCalled();
+
+    expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+
+    expect(
+      screen.queryByRole("button", {
+        name: /approve|reject|execute/i,
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens the review from an approval-required remediation proposal and returns to the original result", async () => {
+    renderResult();
+
+    const user = await connectOperator();
+
+    const reviewLink = await screen.findByRole("link", {
+      name: "Review remediation proposal",
+    });
+
+    expect(reviewLink).toHaveAttribute("href", reviewPath);
+
+    expect(getRemediationReviewMock).not.toHaveBeenCalled();
+
+    await user.click(reviewLink);
+
+    expect(await screen.findByText(reviewFingerprint)).toBeInTheDocument();
+
+    const backLink = screen.getByRole("link", {
+      name: "Back to remediation attempt",
+    });
+
+    expect(backLink).toHaveAttribute("href", `/remediation/${attemptId}`);
+
+    await user.click(backLink);
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Remediation attempt",
+      }),
+    ).toBeInTheDocument();
+
+    expect(await screen.findByText(planned.plan.summary)).toBeInTheDocument();
+
+    expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      ...planned,
+      plan: {
+        ...planned.plan,
+        actions: planned.plan.actions.slice(0, 2),
+      },
+      risk_level: "low",
+      changes_state: false,
+      requires_approval: false,
+    },
+    abstained,
+    failed,
+  ] satisfies RemediationAttempt[])(
+    "does not expose a review link for ineligible planning outcomes: %j",
+    async (attempt) => {
+      getRemediationAttemptMock.mockResolvedValue(attempt);
+
+      renderResult();
+
+      await connectOperator();
+
+      await screen.findByRole("region", {
+        name: "Remediation metadata",
+      });
+
+      expect(
+        screen.queryByRole("link", {
+          name: "Review remediation proposal",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(getRemediationReviewMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["approved", "Approved"],
+    ["rejected", "Rejected"],
+  ] as const)(
+    "displays a persisted decision matching the current review: %s",
+    async (decision, label) => {
+      getRemediationReviewMock.mockResolvedValue({
+        ...review,
+        approval: {
+          ...approval,
+          decision,
+        },
+        approval_matches_current_review: true,
+      });
+
+      renderResult(reviewPath);
+
+      await connectOperator();
+
+      const region = await screen.findByRole("region", {
+        name: "Authorization decision",
+      });
+
+      expect(within(region).getByText(label)).toBeInTheDocument();
+
+      expect(region).toHaveTextContent(approval.reviewer_id);
+
+      expect(region).toHaveTextContent(approval.reason);
+
+      expect(region).toHaveTextContent("2026-12-09 04:56:00 UTC");
+
+      expect(region).toHaveTextContent("Decision matches the current review.");
+
+      expect(region).toHaveTextContent(
+        "A recorded approval does not execute remediation.",
+      );
+
+      expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+
+      expect(
+        screen.queryByRole("button", {
+          name: /approve|reject|execute/i,
+        }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("preserves historical decisions without presenting them as current authorization", async () => {
+    getRemediationReviewMock.mockResolvedValue({
+      ...review,
+      approval: {
+        ...approval,
+        review_fingerprint: previousReviewFingerprint,
+      },
+      approval_matches_current_review: false,
+    });
+
+    renderResult(reviewPath);
+
+    await connectOperator();
+
+    const region = await screen.findByRole("region", {
+      name: "Authorization decision",
+    });
+
+    expect(region).toHaveTextContent("Historical decision");
+
+    expect(region).toHaveTextContent("Approved");
+
+    expect(region).toHaveTextContent(approval.reason);
+
+    expect(region).toHaveTextContent(previousReviewFingerprint);
+
+    expect(region).toHaveTextContent(
+      "The recorded decision does not match the current review.",
+    );
+
+    expect(region).toHaveTextContent(
+      "This decision must not authorize the current proposal.",
+    );
+
+    expect(
+      within(region).queryByText("Decision matches the current review."),
+    ).not.toBeInTheDocument();
+
+    expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid remediation identifiers before review retrieval", async () => {
+    renderResult("/remediation/invalid-id/review");
+
+    await connectOperator();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Invalid remediation attempt identifier.",
+    );
+
+    expect(getRemediationReviewMock).not.toHaveBeenCalled();
+  });
+
+  it("does not display review data while retrieval is pending", async () => {
+    let resolveReview!: (value: RemediationReview) => void;
+
+    const pendingReview = new Promise<RemediationReview>((resolve) => {
+      resolveReview = resolve;
+    });
+
+    getRemediationReviewMock.mockReturnValue(pendingReview);
+
+    renderResult(reviewPath);
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Loading remediation review..."),
+    ).toBeInTheDocument();
+
+    expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveReview(review);
+      await pendingReview;
+    });
+
+    expect(await screen.findByText(reviewFingerprint)).toBeInTheDocument();
+  });
+
+  it.each([
+    [404, "Remediation attempt not found."],
+    [409, "Remediation attempt is not eligible for review."],
+  ] as const)(
+    "displays a safe review rejection for HTTP %s",
+    async (status, message) => {
+      getRemediationReviewMock.mockRejectedValue(
+        new ApiError("http_error", status),
+      );
+
+      renderResult(reviewPath);
+
+      await connectOperator();
+
+      expect(await screen.findByText(message)).toBeInTheDocument();
+
+      expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+
+      expect(screen.getByText("Connected")).toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    new ApiError("http_error", 503),
+    new Error("Sensitive internal review failure"),
+  ])(
+    "sanitizes retrieval failures and permits read-only retries: %s",
+    async (error) => {
+      getRemediationReviewMock.mockRejectedValueOnce(error);
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Unable to load remediation review.",
+      );
+
+      expect(
+        screen.queryByText("Sensitive internal review failure"),
+      ).not.toBeInTheDocument();
+
+      expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Retry",
+        }),
+      );
+
+      expect(await screen.findByText(reviewFingerprint)).toBeInTheDocument();
+
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+
+      expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("invalidates the operator session after unauthorized review retrieval", async () => {
+    getRemediationReviewMock.mockRejectedValue(new ApiError("http_error", 401));
+
+    renderResult(reviewPath);
+
+    const user = userEvent.setup();
+
+    await user.type(screen.getByLabelText("Operator token"), validToken);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Connect",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(1);
+    });
+
+    expect(await screen.findByText("Not connected")).toBeInTheDocument();
+
+    expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+  });
+
+  it("cancels pending review retrieval and removes protected data on disconnection", async () => {
+    let resolveReview!: (value: RemediationReview) => void;
+
+    const pendingReview = new Promise<RemediationReview>((resolve) => {
+      resolveReview = resolve;
+    });
+
+    getRemediationReviewMock.mockReturnValue(pendingReview);
+
+    renderResult(reviewPath);
+
+    const user = await connectOperator();
+
+    await waitFor(() => {
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(1);
+    });
+
+    const signal = getRemediationReviewMock.mock.calls[0][2];
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Disconnect",
+      }),
+    );
+
+    expect(signal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveReview(review);
+      await pendingReview;
+    });
+
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
+
+    expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+
+    expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
   });
 });
