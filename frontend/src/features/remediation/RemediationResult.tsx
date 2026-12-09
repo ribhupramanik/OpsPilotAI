@@ -360,6 +360,34 @@ export default function RemediationResult({
               attempt={attempt}
             />
 
+            {attempt.requires_approval && (
+              <section
+                aria-label="Human authorization review"
+                className="rounded-xl border border-accent/20 bg-surface p-6"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h2 className="text-base font-semibold">
+                      Human authorization review
+                    </h2>
+
+                    <p className="mt-2 text-xs leading-relaxed text-muted">
+                      Inspect the current fingerprint-bound
+                      proposal and any recorded decision.
+                    </p>
+                  </div>
+
+                  <Link
+                    to={`/remediation/${attempt.id}/review`}
+                    className="inline-flex items-center gap-2 rounded-lg border border-accent/30 bg-accent/10 px-4 py-2.5 text-sm font-medium text-accent transition-colors hover:bg-accent/20"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                    Review remediation proposal
+                  </Link>
+                </div>
+              </section>
+            )}
+
             <section
               aria-label="Authorization boundary"
               className="rounded-xl border border-warning/20 bg-surface p-6"
