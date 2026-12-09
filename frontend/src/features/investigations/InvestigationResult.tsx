@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import PageHeading from "../../components/ui/PageHeading";
+import RemediationInitiation from "../remediation/RemediationInitiation";
 import { ApiError } from "../../lib/api/client";
 import { getInvestigation } from "../../lib/api/endpoints";
 
@@ -369,6 +370,11 @@ export default function InvestigationResult({
             </ResultSection>
           </>
         )}
+
+        <RemediationInitiation
+          token={token}
+          investigation={investigation}
+        />
 
         <ResultSection title="Investigation metadata">
           <div className="mb-5 flex items-center gap-3">

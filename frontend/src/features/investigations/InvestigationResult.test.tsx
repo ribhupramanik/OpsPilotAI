@@ -14,23 +14,33 @@ import App from "../../App";
 import { ApiError } from "../../lib/api/client";
 import {
   createInvestigation,
+  createRemediationAttempt,
   getIncident,
   getInvestigation,
   listIncidents,
+  listInvestigations,
 } from "../../lib/api/endpoints";
 import type { Incident, Investigation } from "../../lib/api/schemas";
 
 vi.mock("../../lib/api/endpoints", () => ({
   createInvestigation: vi.fn(),
+  createRemediationAttempt: vi.fn(),
   getIncident: vi.fn(),
   getInvestigation: vi.fn(),
   listIncidents: vi.fn(),
+  listInvestigations: vi.fn(),
 }));
 
 const createInvestigationMock = vi.mocked(createInvestigation);
 const getIncidentMock = vi.mocked(getIncident);
 const getInvestigationMock = vi.mocked(getInvestigation);
 const listIncidentsMock = vi.mocked(listIncidents);
+
+const createRemediationAttemptMock = vi.mocked(createRemediationAttempt);
+
+const listInvestigationsMock = vi.mocked(listInvestigations);
+
+const attemptId = "7c83da31-5f1c-4c12-a2c8-712ae2983bcd";
 
 const validToken = "a".repeat(64);
 
@@ -129,6 +139,29 @@ beforeEach(() => {
 
   createInvestigationMock.mockResolvedValue({
     investigation_id: investigationId,
+  });
+
+  createRemediationAttemptMock.mockReset();
+  listInvestigationsMock.mockReset();
+
+  createRemediationAttemptMock.mockResolvedValue({
+    attempt_id: attemptId,
+  });
+
+  listInvestigationsMock.mockResolvedValue({
+    items: [
+      {
+        id: investigationId,
+        incident_id: incidentId,
+        incident_title: incident.title,
+        service_name: incident.service_name,
+        model_name: investigation.model_name,
+        status: "completed",
+        created_at: investigation.created_at,
+      },
+    ],
+    limit: 20,
+    offset: 0,
   });
 
   getIncidentMock.mockResolvedValue(incident);
@@ -603,5 +636,442 @@ describe("Investigation result workspace", () => {
     ).toBeInTheDocument();
 
     expect(screen.getByText(investigation.report.summary)).toBeInTheDocument();
+  });
+
+  describe("Remediation initiation", () => {
+    it("does not initiate remediation planning automatically", async () => {
+      renderResult();
+
+      await connectOperator();
+
+      expect(
+        await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      ).toBeEnabled();
+
+      expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+
+      expect(
+        screen.getByText(
+          "Generating a proposal does not authorize or execute remediation.",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it("creates a remediation attempt after explicit operator initiation", async () => {
+      renderResult();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      );
+
+      expect(
+        await screen.findByText("Remediation attempt recorded."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.getByRole("link", {
+          name: "View remediation attempt",
+        }),
+      ).toHaveAttribute("href", `/remediation/${attemptId}`);
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledWith(
+        validToken,
+        investigationId,
+      );
+
+      expect(
+        screen.getByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      ).toBeDisabled();
+
+      expect(
+        screen.queryByText("Remediation approved."),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Remediation executed."),
+      ).not.toBeInTheDocument();
+    });
+
+    it("prevents repeated submissions and preserves pending planning across navigation", async () => {
+      let resolveAttempt!: (value: { attempt_id: string }) => void;
+
+      const pendingAttempt = new Promise<{
+        attempt_id: string;
+      }>((resolve) => {
+        resolveAttempt = resolve;
+      });
+
+      createRemediationAttemptMock.mockReturnValue(pendingAttempt);
+
+      renderResult();
+
+      const user = await connectOperator();
+
+      const generateButton = await screen.findByRole("button", {
+        name: "Generate remediation plan",
+      });
+
+      await act(async () => {
+        generateButton.click();
+        generateButton.click();
+      });
+
+      await screen.findByText("Remediation planning in progress...");
+
+      expect(generateButton).toBeDisabled();
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Back to incident",
+        }),
+      );
+
+      await user.click(
+        await screen.findByRole("link", {
+          name: "View incident investigation history",
+        }),
+      );
+
+      await user.click(
+        await screen.findByRole("link", {
+          name: "View investigation",
+        }),
+      );
+
+      expect(
+        await screen.findByText("Remediation planning in progress..."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.getByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      ).toBeDisabled();
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolveAttempt({
+          attempt_id: attemptId,
+        });
+
+        await pendingAttempt;
+      });
+
+      expect(
+        await screen.findByRole("link", {
+          name: "View remediation attempt",
+        }),
+      ).toHaveAttribute("href", `/remediation/${attemptId}`);
+    });
+
+    it("blocks remediation planning for insufficient-evidence investigations", async () => {
+      getInvestigationMock.mockResolvedValue({
+        ...investigation,
+        status: "insufficient_evidence",
+        report: {
+          status: "insufficient_evidence",
+          summary: "Insufficient operational evidence.",
+          hypotheses: [],
+          recommended_actions: [],
+          limitations: ["Relevant telemetry was unavailable."],
+        },
+        evidence: [],
+      });
+
+      renderResult();
+
+      const user = await connectOperator();
+
+      const generateButton = await screen.findByRole("button", {
+        name: "Generate remediation plan",
+      });
+
+      expect(generateButton).toBeDisabled();
+
+      expect(
+        screen.getByText(
+          "Remediation planning requires a completed investigation with supporting evidence.",
+        ),
+      ).toBeInTheDocument();
+
+      await user.click(generateButton);
+
+      expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+    });
+
+    it("blocks remediation planning for failed investigations", async () => {
+      getInvestigationMock.mockResolvedValue({
+        ...investigation,
+        status: "failed",
+        report: null,
+        evidence: [],
+        tool_calls_used: null,
+        error_code: "llm_error",
+        error_stage: "synthesis",
+      });
+
+      renderResult();
+
+      await connectOperator();
+
+      expect(
+        await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      ).toBeDisabled();
+
+      expect(
+        screen.getByText(
+          "Remediation planning requires a completed investigation with supporting evidence.",
+        ),
+      ).toBeInTheDocument();
+
+      expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+    });
+
+    it("blocks remediation planning for unsupported services", async () => {
+      getInvestigationMock.mockResolvedValue({
+        ...investigation,
+        incident_context: {
+          ...investigation.incident_context,
+          service_name: "unsupported-service",
+        },
+      });
+
+      renderResult();
+
+      await connectOperator();
+
+      expect(
+        await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      ).toBeDisabled();
+
+      expect(
+        screen.getByText(
+          "Remediation planning is restricted to the demo-api sandbox service.",
+        ),
+      ).toBeInTheDocument();
+
+      expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      new ApiError("network_error"),
+      new ApiError("invalid_response"),
+      new ApiError("http_error", 503),
+    ])(
+      "blocks repeated submission after uncertain planning outcomes: %s",
+      async (error) => {
+        createRemediationAttemptMock.mockRejectedValueOnce(error);
+
+        renderResult();
+
+        const user = await connectOperator();
+
+        const generateButton = await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        });
+
+        await user.click(generateButton);
+
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "Remediation attempt creation could not be confirmed.",
+        );
+
+        expect(generateButton).toBeDisabled();
+
+        await user.click(generateButton);
+
+        expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+
+        expect(
+          screen.queryByRole("link", {
+            name: "View remediation attempt",
+          }),
+        ).not.toBeInTheDocument();
+
+        expect(screen.getByText("Connected")).toBeInTheDocument();
+      },
+    );
+
+    it("displays a definitive remediation eligibility rejection", async () => {
+      createRemediationAttemptMock.mockRejectedValueOnce(
+        new ApiError("http_error", 409),
+      );
+
+      renderResult();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Investigation is not eligible for remediation planning.",
+      );
+
+      expect(
+        screen.getByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      ).toBeDisabled();
+
+      expect(screen.getByText("Connected")).toBeInTheDocument();
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("invalidates the operator session after an unauthorized planning request", async () => {
+      createRemediationAttemptMock.mockRejectedValueOnce(
+        new ApiError("http_error", 401),
+      );
+
+      renderResult();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      );
+
+      expect(await screen.findByText("Not connected")).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not expose late remediation responses after disconnection", async () => {
+      let resolveAttempt!: (value: { attempt_id: string }) => void;
+
+      const pendingAttempt = new Promise<{
+        attempt_id: string;
+      }>((resolve) => {
+        resolveAttempt = resolve;
+      });
+
+      createRemediationAttemptMock.mockReturnValue(pendingAttempt);
+
+      renderResult();
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      );
+
+      await screen.findByText("Remediation planning in progress...");
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Disconnect",
+        }),
+      );
+
+      await act(async () => {
+        resolveAttempt({
+          attempt_id: attemptId,
+        });
+
+        await pendingAttempt;
+      });
+
+      expect(screen.getByText("Not connected")).toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Remediation attempt recorded."),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("link", {
+          name: "View remediation attempt",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("blocks planning when a completed investigation has no supporting evidence", async () => {
+    getInvestigationMock.mockResolvedValue({
+      ...investigation,
+      evidence: [],
+    });
+
+    renderResult();
+
+    const user = await connectOperator();
+
+    const generateButton = await screen.findByRole("button", {
+      name: "Generate remediation plan",
+    });
+
+    expect(generateButton).toBeDisabled();
+
+    expect(
+      screen.getByText(
+        "Remediation planning requires a completed investigation with supporting evidence.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(generateButton);
+
+    expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+  });
+
+  it("sanitizes unexpected planning failures and preserves submission protection", async () => {
+    createRemediationAttemptMock.mockRejectedValueOnce(
+      new Error("Sensitive internal planning failure"),
+    );
+
+    renderResult();
+
+    const user = await connectOperator();
+
+    const generateButton = await screen.findByRole("button", {
+      name: "Generate remediation plan",
+    });
+
+    await user.click(generateButton);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Remediation attempt creation could not be confirmed.",
+    );
+
+    expect(
+      screen.queryByText("Sensitive internal planning failure"),
+    ).not.toBeInTheDocument();
+
+    expect(generateButton).toBeDisabled();
+
+    await user.click(generateButton);
+
+    expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
   });
 });
