@@ -1016,6 +1016,23 @@ describe("Investigation result workspace", () => {
 
       expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
     });
+
+    it("provides access to persisted investigation remediation history without initiating planning", async () => {
+      renderResult();
+
+      await connectOperator();
+
+      expect(
+        await screen.findByRole("link", {
+          name: "View investigation remediation history",
+        }),
+      ).toHaveAttribute(
+        "href",
+        `/remediation?investigation_id=${investigationId}`,
+      );
+
+      expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+    });
   });
 
   it("blocks planning when a completed investigation has no supporting evidence", async () => {

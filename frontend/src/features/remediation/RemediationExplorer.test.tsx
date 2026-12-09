@@ -74,14 +74,13 @@ const failed = {
 
 const attempts: RemediationSummary[] = [planned, diagnostic, abstained, failed];
 
-function renderExplorer() {
+function renderExplorer(path = "/remediation") {
   return render(
-    <MemoryRouter initialEntries={["/remediation"]}>
+    <MemoryRouter initialEntries={[path]}>
       <App />
     </MemoryRouter>,
   );
 }
-
 async function connectOperator() {
   const user = userEvent.setup();
 
@@ -120,7 +119,9 @@ beforeEach(() => {
     async (_token, filters = {}) => ({
       items: attempts.filter(
         (attempt) =>
-          filters.status === undefined || attempt.status === filters.status,
+          (filters.status === undefined || attempt.status === filters.status) &&
+          (filters.investigation_id === undefined ||
+            attempt.investigation_id === filters.investigation_id),
       ),
       limit: filters.limit ?? 20,
       offset: filters.offset ?? 0,
@@ -780,6 +781,203 @@ describe("Remediation Explorer", () => {
           name: "Next page",
         }),
       ).toBeEnabled();
+    });
+  });
+
+  describe("Investigation-specific remediation history", () => {
+    const investigationId = planned.investigation_id;
+
+    it.each([investigationId, investigationId.toUpperCase()])(
+      "retrieves history for a valid investigation identifier: %s",
+      async (identifier) => {
+        renderExplorer(`/remediation?investigation_id=${identifier}`);
+
+        await connectOperator();
+
+        expect(
+          await screen.findByRole("region", {
+            name: "Investigation-specific history",
+          }),
+        ).toBeInTheDocument();
+
+        expect(screen.getByText(investigationId)).toBeInTheDocument();
+
+        expect(
+          await screen.findByRole("table", {
+            name: "Remediation history",
+          }),
+        ).toBeInTheDocument();
+
+        expect(listRemediationAttemptsMock).toHaveBeenCalledWith(
+          validToken,
+          {
+            investigation_id: investigationId,
+            limit: 20,
+            offset: 0,
+          },
+          expect.any(AbortSignal),
+        );
+
+        expect(
+          screen.getByRole("link", {
+            name: "Back to investigation",
+          }),
+        ).toHaveAttribute("href", `/investigations/${investigationId}`);
+
+        expect(
+          screen.getByRole("link", {
+            name: "Clear investigation filter",
+          }),
+        ).toHaveAttribute("href", "/remediation");
+
+        expect(
+          screen.getAllByRole("table", {
+            name: "Remediation history",
+          }),
+        ).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      "investigation_id=invalid-uuid",
+      "investigation_id=",
+      `investigation_id=${investigationId}&investigation_id=${investigationId}`,
+    ])("rejects invalid investigation history filters: %s", async (query) => {
+      renderExplorer(`/remediation?${query}`);
+
+      await connectOperator();
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Invalid investigation history filter.",
+      );
+
+      expect(listRemediationAttemptsMock).not.toHaveBeenCalled();
+
+      expect(
+        screen.queryByRole("table", {
+          name: "Remediation history",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.getByRole("link", {
+          name: "Clear investigation filter",
+        }),
+      ).toHaveAttribute("href", "/remediation");
+    });
+
+    it("clears the investigation filter and restores global history", async () => {
+      renderExplorer(`/remediation?investigation_id=${investigationId}`);
+
+      const user = await connectOperator();
+
+      await screen.findByText("Showing 1–4");
+
+      await user.selectOptions(screen.getByLabelText("Outcome"), "failed");
+
+      await screen.findByText("Showing 1–1");
+
+      expect(listRemediationAttemptsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          investigation_id: investigationId,
+          status: "failed",
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Clear investigation filter",
+        }),
+      );
+
+      expect(await screen.findByText("Showing 1–4")).toBeInTheDocument();
+
+      expect(screen.getByLabelText("Outcome")).toHaveValue("all");
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Investigation-specific history",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(listRemediationAttemptsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
+
+      expect(screen.getByText("Connected")).toBeInTheDocument();
+    });
+
+    it("preserves investigation filtering during pagination and resets pagination when the filter is cleared", async () => {
+      const fullPage = createFullPage();
+
+      listRemediationAttemptsMock.mockImplementation(
+        async (_token, filters = {}) => ({
+          items:
+            filters.investigation_id === undefined
+              ? attempts
+              : filters.offset === 20
+                ? [failed]
+                : fullPage,
+          limit: filters.limit ?? 20,
+          offset: filters.offset ?? 0,
+        }),
+      );
+
+      renderExplorer(`/remediation?investigation_id=${investigationId}`);
+
+      const user = await connectOperator();
+
+      await screen.findByText("Showing 1–20");
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Next page",
+        }),
+      );
+
+      expect(await screen.findByText("Showing 21–21")).toBeInTheDocument();
+
+      expect(listRemediationAttemptsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          investigation_id: investigationId,
+          limit: 20,
+          offset: 20,
+        },
+        expect.any(AbortSignal),
+      );
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Clear investigation filter",
+        }),
+      );
+
+      expect(await screen.findByText("Showing 1–4")).toBeInTheDocument();
+
+      expect(
+        screen.getByRole("button", {
+          name: "Previous page",
+        }),
+      ).toBeDisabled();
+
+      expect(listRemediationAttemptsMock).toHaveBeenLastCalledWith(
+        validToken,
+        {
+          limit: 20,
+          offset: 0,
+        },
+        expect.any(AbortSignal),
+      );
     });
   });
 });
