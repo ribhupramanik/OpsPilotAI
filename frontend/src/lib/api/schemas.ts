@@ -598,3 +598,129 @@ export type RemediationListFilters = z.input<
 export type RemediationListResponse = z.infer<
   typeof remediationListResponseSchema
 >;
+
+
+export const approvalDecisionSchema = z.enum([
+  "approved",
+  "rejected",
+]);
+
+export const reviewFingerprintSchema = z
+  .string()
+  .length(64)
+  .regex(/^[0-9a-f]{64}$/);
+
+export const fingerprintVersionSchema = z.literal(1);
+
+export const approvalRequestSchema = z.strictObject({
+  decision: approvalDecisionSchema,
+  reason: investigationShortTextSchema,
+  review_fingerprint: reviewFingerprintSchema,
+});
+
+export const approvalCreatedSchema = z.object({
+  approval_id: z.uuid(),
+});
+
+export const approvalSchema = z.object({
+  id: z.uuid(),
+  remediation_attempt_id: z.uuid(),
+  reviewer_id: z.string().trim().min(1).max(255),
+  decision: approvalDecisionSchema,
+  reason: investigationShortTextSchema,
+  review_fingerprint: reviewFingerprintSchema,
+  fingerprint_version: fingerprintVersionSchema,
+  decided_at: timestampSchema,
+});
+
+export const remediationReviewSchema = z
+  .object({
+    attempt: remediationAttemptSchema,
+    investigation: investigationSchema,
+    review_fingerprint: reviewFingerprintSchema,
+    fingerprint_version: fingerprintVersionSchema,
+    approval: approvalSchema.nullable(),
+    approval_matches_current_review: z.boolean().nullable(),
+  })
+  .refine(
+    (review) => {
+      const { attempt, investigation } = review;
+
+      if (
+        attempt.status !== "planned" ||
+        !attempt.requires_approval ||
+        investigation.status !== "completed" ||
+        attempt.investigation_id.toLowerCase() !==
+          investigation.id.toLowerCase()
+      ) {
+        return false;
+      }
+
+      const availableReferences = new Set(
+        investigation.evidence.map(
+          (evidence) => evidence.evidence_id,
+        ),
+      );
+
+      return attempt.plan.actions.every(
+        (action) =>
+          action.target_service ===
+            investigation.incident_context.service_name &&
+          action.evidence_ids.every(
+            (identifier) =>
+              availableReferences.has(identifier),
+          ),
+      );
+    },
+    {
+      message: "Inconsistent remediation review records",
+      path: ["attempt"],
+    },
+  )
+  .refine(
+    (review) => {
+      if (review.approval === null) {
+        return review.approval_matches_current_review === null;
+      }
+
+      if (
+        review.approval.remediation_attempt_id.toLowerCase() !==
+        review.attempt.id.toLowerCase()
+      ) {
+        return false;
+      }
+
+      const matchesCurrentReview =
+        review.approval.review_fingerprint ===
+        review.review_fingerprint;
+
+      return (
+        review.approval_matches_current_review ===
+        matchesCurrentReview
+      );
+    },
+    {
+      message: "Inconsistent persisted approval metadata",
+      path: ["approval"],
+    },
+  );
+
+export type ApprovalDecision = z.infer<
+  typeof approvalDecisionSchema
+>;
+
+export type ApprovalRequest = z.infer<
+  typeof approvalRequestSchema
+>;
+
+export type ApprovalCreatedResponse = z.infer<
+  typeof approvalCreatedSchema
+>;
+
+export type Approval = z.infer<
+  typeof approvalSchema
+>;
+
+export type RemediationReview = z.infer<
+  typeof remediationReviewSchema
+>;

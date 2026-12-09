@@ -29,6 +29,12 @@ import {
   remediationListResponseSchema,
   type RemediationListFilters,
   type RemediationListResponse,
+  approvalRequestSchema,
+  approvalCreatedSchema,
+  remediationReviewSchema,
+  type ApprovalRequest,
+  type ApprovalCreatedResponse,
+  type RemediationReview,
 } from "./schemas";
 
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
@@ -334,4 +340,60 @@ export async function listRemediationAttempts(
   }
 
   return response;
+}
+
+
+export async function getRemediationReview(
+  token: string,
+  attemptId: string,
+  signal?: AbortSignal,
+): Promise<RemediationReview> {
+  const identifier = z.uuid().safeParse(attemptId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const review = await apiRequest(
+    `/remediation-attempts/${identifier.data}/review`,
+    remediationReviewSchema,
+    {
+      token,
+      signal,
+    },
+  );
+
+  if (
+    review.attempt.id.toLowerCase() !==
+    identifier.data.toLowerCase()
+  ) {
+    throw new ApiError("invalid_response");
+  }
+
+  return review;
+}
+
+export async function recordRemediationApproval(
+  token: string,
+  attemptId: string,
+  request: ApprovalRequest,
+  signal?: AbortSignal,
+): Promise<ApprovalCreatedResponse> {
+  const identifier = z.uuid().safeParse(attemptId);
+  const parsed = approvalRequestSchema.safeParse(request);
+
+  if (!identifier.success || !parsed.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  return apiRequest(
+    `/remediation-attempts/${identifier.data}/approval`,
+    approvalCreatedSchema,
+    {
+      method: "POST",
+      token,
+      body: parsed.data,
+      signal,
+    },
+  );
 }
