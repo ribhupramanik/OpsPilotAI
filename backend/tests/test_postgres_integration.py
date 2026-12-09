@@ -9851,3 +9851,365 @@ def test_investigation_history_postgres_query(
 
     finally:
         engine.dispose()
+
+
+def test_remediation_history_postgres_query(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv("OPSPILOT_POSTGRES_HOST", settings.host)
+    monkeypatch.setenv("OPSPILOT_POSTGRES_PORT", str(settings.port))
+    monkeypatch.setenv("OPSPILOT_POSTGRES_DATABASE", settings.database)
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(
+        str(PROJECT_ROOT / "backend" / "alembic.ini"),
+    )
+
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    investigation_ids = [uuid4(), uuid4()]
+    incident_ids = [uuid4(), uuid4()]
+
+    try:
+        with session_scope(factory) as session:
+            latest_timestamp = session.execute(
+                select(RemediationAttempt.created_at)
+                .order_by(RemediationAttempt.created_at.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+
+            now = datetime.now(UTC)
+
+            if latest_timestamp is not None:
+                now = max(now, latest_timestamp)
+
+            now += timedelta(seconds=1)
+
+            def create_investigation(index, service_name):
+                incident = Incident(
+                    id=incident_ids[index],
+                    title=f"Remediation history incident {index + 1}",
+                    description="Synthetic remediation history verification",
+                    service_name=service_name,
+                    severity="critical",
+                    status="resolved",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=now,
+                    last_observed_at=now,
+                    created_at=now,
+                )
+
+                session.add(incident)
+                session.flush()
+
+                investigation = Investigation(
+                    id=investigation_ids[index],
+                    incident_id=incident.id,
+                    model_name="openai/gpt-oss-20b",
+                    status="completed",
+                    incident_context={
+                        "incident_id": str(incident.id),
+                        "service_name": incident.service_name,
+                        "incident_kind": incident.incident_kind,
+                        "severity": incident.severity,
+                        "title": incident.title,
+                        "first_observed_at": now.isoformat(),
+                        "last_observed_at": now.isoformat(),
+                    },
+                    report={
+                        "status": "completed",
+                        "summary": "Elevated error rate observed",
+                        "hypotheses": [
+                            {
+                                "statement": "Requests are failing",
+                                "confidence": "high",
+                                "evidence_ids": ["E1"],
+                            }
+                        ],
+                        "recommended_actions": [
+                            "Inspect operational metrics",
+                        ],
+                        "limitations": [
+                            "Synthetic integration evidence",
+                        ],
+                    },
+                    evidence=[
+                        {
+                            "evidence_id": "E1",
+                            "source": "prometheus",
+                            "observed_at": now.isoformat(),
+                            "summary": "error_rate_percent=100%",
+                        }
+                    ],
+                    tool_calls_used=1,
+                    created_at=now,
+                )
+
+                session.add(investigation)
+                session.flush()
+
+                return incident, investigation
+
+            first_incident, first_investigation = create_investigation(
+                0,
+                "demo-api",
+            )
+
+            second_incident, second_investigation = create_investigation(
+                1,
+                f"history-test-{incident_ids[1].hex}",
+            )
+
+            def create_attempt(
+                investigation,
+                status,
+                created_at,
+                requires_approval=False,
+            ):
+                values = {
+                    "id": uuid4(),
+                    "investigation_id": investigation.id,
+                    "model_name": "openai/gpt-oss-20b",
+                    "status": status,
+                    "created_at": created_at,
+                }
+
+                if status == "planned":
+                    actions = [
+                        "check_service_health",
+                        "inspect_service_metrics",
+                    ]
+
+                    if requires_approval:
+                        actions.append("reset_demo_fault")
+
+                    values.update(
+                        plan={
+                            "summary": "Synthetic remediation proposal",
+                            "actions": [
+                                {
+                                    "action": action,
+                                    "target_service": "demo-api",
+                                    "reason": "Verify operational health",
+                                    "evidence_ids": ["E1"],
+                                }
+                                for action in actions
+                            ],
+                            "limitations": [
+                                "Integration testing only",
+                            ],
+                        },
+                        risk_level=("medium" if requires_approval else "low"),
+                        changes_state=requires_approval,
+                        requires_approval=requires_approval,
+                    )
+
+                elif status == "abstained":
+                    values.update(
+                        abstention={
+                            "summary": "No safe remediation proposed",
+                            "limitations": [
+                                "Insufficient operational evidence",
+                            ],
+                        },
+                    )
+
+                else:
+                    values.update(
+                        error_code="planning_failed",
+                    )
+
+                attempt = RemediationAttempt(**values)
+
+                session.add(attempt)
+                session.flush()
+
+                return attempt
+
+            diagnostic = create_attempt(
+                first_investigation,
+                "planned",
+                now,
+            )
+
+            state_changing = create_attempt(
+                first_investigation,
+                "planned",
+                now + timedelta(seconds=1),
+                requires_approval=True,
+            )
+
+            abstained = create_attempt(
+                first_investigation,
+                "abstained",
+                now + timedelta(seconds=2),
+            )
+
+            failed = create_attempt(
+                first_investigation,
+                "failed",
+                now + timedelta(seconds=2),
+            )
+
+            unrelated = create_attempt(
+                second_investigation,
+                "failed",
+                now + timedelta(seconds=3),
+            )
+
+            expected_ids = [
+                *sorted(
+                    [abstained.id, failed.id],
+                    reverse=True,
+                ),
+                state_changing.id,
+                diagnostic.id,
+            ]
+
+            response = Response()
+
+            history = remediation.list_remediation_attempts(
+                response=response,
+                session=session,
+                investigation_id=first_investigation.id,
+            )
+
+            assert response.headers["cache-control"] == "no-store"
+            assert history.limit == 20
+            assert history.offset == 0
+            assert [item.id for item in history.items] == expected_ids
+
+            for item in history.items:
+                assert item.investigation_id == first_investigation.id
+                assert item.incident_id == first_incident.id
+                assert item.incident_title == first_incident.title
+                assert item.service_name == first_incident.service_name
+                assert item.model_name == "openai/gpt-oss-20b"
+
+                assert set(item.model_dump()) == {
+                    "id",
+                    "investigation_id",
+                    "incident_id",
+                    "incident_title",
+                    "service_name",
+                    "model_name",
+                    "status",
+                    "risk_level",
+                    "changes_state",
+                    "requires_approval",
+                    "created_at",
+                }
+
+            print("PASS: Three-table history query and serialization")
+
+            by_id = {item.id: item for item in history.items}
+
+            for attempt, expected in (
+                (diagnostic, ("low", False, False)),
+                (state_changing, ("medium", True, True)),
+                (abstained, (None, None, None)),
+                (failed, (None, None, None)),
+            ):
+                item = by_id[attempt.id]
+
+                assert item.status == attempt.status
+                assert item.created_at == attempt.created_at
+
+                assert (
+                    item.risk_level,
+                    item.changes_state,
+                    item.requires_approval,
+                ) == expected
+
+            print("PASS: Planning outcomes and risk classifications")
+
+            global_history = remediation.list_remediation_attempts(
+                response=Response(),
+                session=session,
+                limit=5,
+            )
+
+            assert [item.id for item in global_history.items] == [
+                unrelated.id,
+                *expected_ids,
+            ]
+
+            assert global_history.items[0].incident_id == second_incident.id
+            assert global_history.items[0].incident_title == second_incident.title
+            assert global_history.items[0].service_name == second_incident.service_name
+
+            print("PASS: Global history and deterministic ordering")
+
+            for status, expected in (
+                ("planned", [state_changing.id, diagnostic.id]),
+                ("abstained", [abstained.id]),
+                ("failed", [failed.id]),
+            ):
+                filtered = remediation.list_remediation_attempts(
+                    response=Response(),
+                    session=session,
+                    investigation_id=first_investigation.id,
+                    remediation_status=status,
+                )
+
+                assert [item.id for item in filtered.items] == expected
+
+            print("PASS: Investigation and outcome filters")
+
+            for offset in (0, 2):
+                page = remediation.list_remediation_attempts(
+                    response=Response(),
+                    session=session,
+                    investigation_id=first_investigation.id,
+                    limit=2,
+                    offset=offset,
+                )
+
+                assert page.limit == 2
+                assert page.offset == offset
+                assert [item.id for item in page.items] == (
+                    expected_ids[offset : offset + 2]
+                )
+
+            print("PASS: PostgreSQL pagination")
+
+            for investigation_id, offset in (
+                (uuid4(), 0),
+                (first_investigation.id, 4),
+            ):
+                empty = remediation.list_remediation_attempts(
+                    response=Response(),
+                    session=session,
+                    investigation_id=investigation_id,
+                    offset=offset,
+                )
+
+                assert empty.items == []
+
+            print("PASS: Empty remediation history")
+
+            session.rollback()
+
+        with session_scope(factory) as session:
+            remaining = session.scalars(
+                select(RemediationAttempt).where(
+                    RemediationAttempt.investigation_id.in_(investigation_ids)
+                )
+            ).all()
+
+            assert remaining == []
+
+        print("PASS: Synthetic integration records rolled back")
+
+    finally:
+        engine.dispose()
