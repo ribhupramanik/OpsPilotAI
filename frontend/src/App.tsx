@@ -4,6 +4,7 @@ import IncidentDetailPage from "./pages/IncidentDetailPage";
 import IncidentsPage from "./pages/IncidentsPage";
 import InvestigationResultPage from "./pages/InvestigationResultPage";
 import OverviewPage from "./pages/OverviewPage";
+import RemediationResultPage from "./pages/RemediationResultPage";
 import WorkspacePage from "./pages/WorkspacePage";
 import { OperatorSessionProvider } from "./features/auth/OperatorSessionProvider";
 import InvestigationsPage from "./pages/InvestigationsPage";
@@ -37,6 +38,11 @@ export default function App() {
                 description="Review remediation proposals, risk classifications and authorization decisions."
               />
             }
+          />
+
+          <Route
+            path="remediation/:attemptId"
+            element={<RemediationResultPage />}
           />
 
           <Route

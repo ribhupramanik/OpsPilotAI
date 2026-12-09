@@ -1,0 +1,715 @@
+import "@testing-library/jest-dom/vitest";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../../App";
+import { ApiError } from "../../lib/api/client";
+import {
+  createRemediationAttempt,
+  getInvestigation,
+  getRemediationAttempt,
+  listIncidents,
+} from "../../lib/api/endpoints";
+import type { Investigation, RemediationAttempt } from "../../lib/api/schemas";
+
+vi.mock("../../lib/api/endpoints", () => ({
+  createRemediationAttempt: vi.fn(),
+  getInvestigation: vi.fn(),
+  getRemediationAttempt: vi.fn(),
+  listIncidents: vi.fn(),
+  getDashboardSummary: vi.fn(),
+  getReadiness: vi.fn(),
+}));
+
+const createRemediationAttemptMock = vi.mocked(createRemediationAttempt);
+
+const getInvestigationMock = vi.mocked(getInvestigation);
+
+const getRemediationAttemptMock = vi.mocked(getRemediationAttempt);
+
+const listIncidentsMock = vi.mocked(listIncidents);
+
+const validToken = "a".repeat(64);
+
+const incidentId = "2dc97bf6-a65f-47c5-a967-5d51a05a0a11";
+
+const investigationId = "4a57e644-73de-40d4-9946-d3be5d7af6f0";
+
+const attemptId = "7c83da31-5f1c-4c12-a2c8-712ae2983bcd";
+
+const investigation = {
+  id: investigationId,
+  incident_id: incidentId,
+  model_name: "openai/gpt-oss-20b",
+  status: "completed",
+  incident_context: {
+    incident_id: incidentId,
+    service_name: "demo-api",
+    incident_kind: "elevated_error_rate",
+    severity: "critical",
+    title: "demo-api: Elevated error rate",
+    first_observed_at: "2026-12-09T04:51:00Z",
+    last_observed_at: "2026-12-09T04:52:05Z",
+  },
+  report: {
+    status: "completed",
+    summary: "Elevated HTTP error rates were observed.",
+    hypotheses: [
+      {
+        statement: "An upstream dependency may be unavailable.",
+        confidence: "medium",
+        evidence_ids: ["E1", "E3", "E5"],
+      },
+    ],
+    recommended_actions: ["Inspect operational service health."],
+    limitations: ["Dependency telemetry is unavailable."],
+  },
+  evidence: [
+    {
+      evidence_id: "E1",
+      source: "prometheus",
+      observed_at: "2026-12-09T04:52:05Z",
+      summary: "Service availability equals one.",
+    },
+    {
+      evidence_id: "E3",
+      source: "prometheus",
+      observed_at: "2026-12-09T04:52:05Z",
+      summary: "HTTP error rate equals 100 percent.",
+    },
+    {
+      evidence_id: "E5",
+      source: "loki",
+      observed_at: "2026-12-09T04:52:05Z",
+      summary: "HTTP 503 responses were observed.",
+    },
+  ],
+  tool_calls_used: 2,
+  error_code: null,
+  error_stage: null,
+  created_at: "2026-12-09T04:53:00Z",
+} satisfies Investigation;
+
+const planned = {
+  id: attemptId,
+  investigation_id: investigationId,
+  model_name: "openai/gpt-oss-20b",
+  status: "planned",
+  plan: {
+    summary: "Inspect and recover the sandbox service.",
+    actions: [
+      {
+        action: "check_service_health",
+        target_service: "demo-api",
+        reason: "Verify current service health.",
+        evidence_ids: ["E1"],
+      },
+      {
+        action: "inspect_service_metrics",
+        target_service: "demo-api",
+        reason: "Inspect the elevated error rate.",
+        evidence_ids: ["E3"],
+      },
+      {
+        action: "reset_demo_fault",
+        target_service: "demo-api",
+        reason: "Restore normal sandbox operation.",
+        evidence_ids: ["E3", "E5"],
+      },
+    ],
+    limitations: ["Upstream dependency telemetry is unavailable."],
+  },
+  abstention: null,
+  risk_level: "medium",
+  changes_state: true,
+  requires_approval: true,
+  error_code: null,
+  created_at: "2026-12-09T04:55:00Z",
+} satisfies RemediationAttempt;
+
+const abstained = {
+  ...planned,
+  status: "abstained",
+  plan: null,
+  abstention: {
+    summary: "No safe remediation can be proposed.",
+    limitations: ["Insufficient operational evidence."],
+  },
+  risk_level: null,
+  changes_state: null,
+  requires_approval: null,
+} satisfies RemediationAttempt;
+
+const failed = {
+  ...abstained,
+  status: "failed",
+  abstention: null,
+  error_code: "planning_failed",
+} satisfies RemediationAttempt;
+
+function renderResult(path = `/remediation/${attemptId}`) {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <App />
+    </MemoryRouter>,
+  );
+}
+
+async function connectOperator() {
+  const user = userEvent.setup();
+
+  await user.type(screen.getByLabelText("Operator token"), validToken);
+
+  await user.click(
+    screen.getByRole("button", {
+      name: "Connect",
+    }),
+  );
+
+  await screen.findByText("Connected");
+
+  return user;
+}
+
+beforeEach(() => {
+  createRemediationAttemptMock.mockReset();
+  getInvestigationMock.mockReset();
+  getRemediationAttemptMock.mockReset();
+  listIncidentsMock.mockReset();
+
+  createRemediationAttemptMock.mockResolvedValue({
+    attempt_id: attemptId,
+  });
+
+  getInvestigationMock.mockResolvedValue(investigation);
+
+  getRemediationAttemptMock.mockResolvedValue(planned);
+
+  listIncidentsMock.mockResolvedValue({
+    items: [],
+    limit: 1,
+    offset: 0,
+  });
+});
+
+afterEach(cleanup);
+
+describe("Remediation result workspace", () => {
+  it("protects persisted remediation results while disconnected", () => {
+    renderResult();
+
+    expect(
+      screen.getByRole("heading", {
+        name: "Remediation attempt",
+      }),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByText("Connect an operator session to access this workspace."),
+    ).toBeInTheDocument();
+
+    expect(getRemediationAttemptMock).not.toHaveBeenCalled();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+  });
+
+  it("retrieves and presents a persisted approval-required remediation plan", async () => {
+    renderResult();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Remediation attempt",
+      }),
+    ).toBeInTheDocument();
+
+    expect(await screen.findByText(planned.plan.summary)).toBeInTheDocument();
+
+    expect(screen.getByText("Planned")).toBeInTheDocument();
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "Risk classification",
+        }),
+      ).getByText("Medium"),
+    ).toBeInTheDocument();
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "State change",
+        }),
+      ).getByText("Yes"),
+    ).toBeInTheDocument();
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "Approval requirement",
+        }),
+      ).getByText("Required"),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText(planned.model_name)).toBeInTheDocument();
+
+    expect(screen.getByText("2026-12-09 04:55:00 UTC")).toBeInTheDocument();
+
+    expect(getRemediationAttemptMock).toHaveBeenCalledWith(
+      validToken,
+      attemptId,
+      expect.any(AbortSignal),
+    );
+
+    expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+
+    expect(
+      screen.getByText(
+        "This proposal does not authorize or execute remediation.",
+      ),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("button", {
+        name: /approve|reject|execute/i,
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("preserves action ordering, targets and supporting evidence identifiers", async () => {
+    renderResult();
+
+    await connectOperator();
+
+    const actionRegion = await screen.findByRole("region", {
+      name: "Proposed actions",
+    });
+
+    const actions = within(actionRegion).getAllByRole("article");
+
+    expect(actions).toHaveLength(3);
+
+    const labels = [
+      "Check service health",
+      "Inspect service metrics",
+      "Reset demo fault",
+    ];
+
+    for (const [index, action] of planned.plan.actions.entries()) {
+      const article = within(actions[index]);
+
+      expect(article.getByText(labels[index])).toBeInTheDocument();
+
+      expect(article.getByText(action.target_service)).toBeInTheDocument();
+
+      expect(article.getByText(action.reason)).toBeInTheDocument();
+
+      for (const identifier of action.evidence_ids) {
+        expect(article.getByText(identifier)).toBeInTheDocument();
+      }
+    }
+
+    expect(within(actions[0]).getByText("Read-only")).toBeInTheDocument();
+
+    expect(within(actions[1]).getByText("Read-only")).toBeInTheDocument();
+
+    expect(within(actions[2]).getByText("State-changing")).toBeInTheDocument();
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "Remediation limitations",
+        }),
+      ).getByText(planned.plan.limitations[0]),
+    ).toBeInTheDocument();
+  });
+
+  it("presents diagnostic-only plans without claiming approval is required", async () => {
+    getRemediationAttemptMock.mockResolvedValue({
+      ...planned,
+      plan: {
+        ...planned.plan,
+        actions: planned.plan.actions.slice(0, 2),
+        limitations: [],
+      },
+      risk_level: "low",
+      changes_state: false,
+      requires_approval: false,
+    });
+
+    renderResult();
+
+    await connectOperator();
+
+    await screen.findByText(planned.plan.summary);
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "Risk classification",
+        }),
+      ).getByText("Low"),
+    ).toBeInTheDocument();
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "State change",
+        }),
+      ).getByText("No"),
+    ).toBeInTheDocument();
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "Approval requirement",
+        }),
+      ).getByText("Not required"),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText("No limitations reported.")).toBeInTheDocument();
+
+    expect(screen.queryByText("Reset demo fault")).not.toBeInTheDocument();
+  });
+
+  it("presents abstention without inventing a remediation plan", async () => {
+    getRemediationAttemptMock.mockResolvedValue(abstained);
+
+    renderResult();
+
+    await connectOperator();
+
+    expect(await screen.findByText("Abstained")).toBeInTheDocument();
+
+    expect(screen.getByText(abstained.abstention.summary)).toBeInTheDocument();
+
+    expect(
+      screen.getByText(abstained.abstention.limitations[0]),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Proposed actions",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "Risk classification",
+        }),
+      ).getByText("Unavailable"),
+    ).toBeInTheDocument();
+
+    expect(
+      within(
+        screen.getByRole("region", {
+          name: "Approval requirement",
+        }),
+      ).getByText("Unavailable"),
+    ).toBeInTheDocument();
+  });
+
+  it("presents failed planning without exposing internal errors", async () => {
+    getRemediationAttemptMock.mockResolvedValue({
+      ...failed,
+      error_code: "sensitive_internal_error",
+    });
+
+    renderResult();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Remediation planning failed."),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText("Failed")).toBeInTheDocument();
+
+    expect(
+      screen.queryByText("sensitive_internal_error"),
+    ).not.toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Proposed actions",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+
+    expect(screen.getByText("Connected")).toBeInTheDocument();
+  });
+
+  it("rejects invalid remediation identifiers before retrieval", async () => {
+    renderResult("/remediation/invalid-identifier");
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Invalid remediation attempt identifier."),
+    ).toBeInTheDocument();
+
+    expect(getRemediationAttemptMock).not.toHaveBeenCalled();
+  });
+
+  it("displays a loading state during persisted result retrieval", async () => {
+    let resolveAttempt!: (value: RemediationAttempt) => void;
+
+    const pendingAttempt = new Promise<RemediationAttempt>((resolve) => {
+      resolveAttempt = resolve;
+    });
+
+    getRemediationAttemptMock.mockReturnValue(pendingAttempt);
+
+    renderResult();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Loading remediation results..."),
+    ).toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveAttempt(planned);
+    });
+
+    expect(await screen.findByText(planned.plan.summary)).toBeInTheDocument();
+  });
+
+  it("displays a not-found state for missing remediation attempts", async () => {
+    getRemediationAttemptMock.mockRejectedValue(
+      new ApiError("http_error", 404),
+    );
+
+    renderResult();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Remediation attempt not found."),
+    ).toBeInTheDocument();
+
+    expect(screen.getByText("Connected")).toBeInTheDocument();
+  });
+
+  it.each([
+    new ApiError("http_error", 503),
+    new Error("Sensitive internal failure"),
+  ])(
+    "sanitizes retrieval failures and allows read-only retries: %s",
+    async (error) => {
+      getRemediationAttemptMock.mockRejectedValueOnce(error);
+
+      renderResult();
+
+      const user = await connectOperator();
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Unable to load remediation results.",
+      );
+
+      expect(
+        screen.queryByText("Sensitive internal failure"),
+      ).not.toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Retry",
+        }),
+      );
+
+      expect(await screen.findByText(planned.plan.summary)).toBeInTheDocument();
+
+      expect(getRemediationAttemptMock).toHaveBeenCalledTimes(2);
+
+      expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("invalidates the operator session after an unauthorized result request", async () => {
+    getRemediationAttemptMock.mockRejectedValue(
+      new ApiError("http_error", 401),
+    );
+
+    renderResult();
+
+    const user = userEvent.setup();
+
+    await user.type(screen.getByLabelText("Operator token"), validToken);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Connect",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(getRemediationAttemptMock).toHaveBeenCalledTimes(1);
+    });
+
+    expect(await screen.findByText("Not connected")).toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+  });
+
+  it("removes persisted remediation results after disconnection", async () => {
+    renderResult();
+
+    const user = await connectOperator();
+
+    await screen.findByText(planned.plan.summary);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Disconnect",
+      }),
+    );
+
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+  });
+
+  it("cancels pending result retrieval on disconnection", async () => {
+    let resolveAttempt!: (value: RemediationAttempt) => void;
+
+    const pendingAttempt = new Promise<RemediationAttempt>((resolve) => {
+      resolveAttempt = resolve;
+    });
+
+    getRemediationAttemptMock.mockReturnValue(pendingAttempt);
+
+    renderResult();
+
+    const user = await connectOperator();
+
+    await waitFor(() => {
+      expect(getRemediationAttemptMock).toHaveBeenCalledTimes(1);
+    });
+
+    const signal = getRemediationAttemptMock.mock.calls[0][2];
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Disconnect",
+      }),
+    );
+
+    expect(signal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveAttempt(planned);
+      await pendingAttempt;
+    });
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+  });
+
+  it("opens a recorded remediation attempt and returns to the originating investigation", async () => {
+    renderResult(`/investigations/${investigationId}`);
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Generate remediation plan",
+      }),
+    );
+
+    await user.click(
+      await screen.findByRole("link", {
+        name: "View remediation attempt",
+      }),
+    );
+
+    expect(await screen.findByText(planned.plan.summary)).toBeInTheDocument();
+
+    const backLink = screen.getByRole("link", {
+      name: "Back to investigation",
+    });
+
+    expect(backLink).toHaveAttribute(
+      "href",
+      `/investigations/${investigationId}`,
+    );
+
+    await user.click(backLink);
+
+    expect(
+      await screen.findByText(investigation.report.summary),
+    ).toBeInTheDocument();
+
+    expect(
+      await screen.findByText("Remediation attempt recorded."),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("button", {
+        name: "Generate remediation plan",
+      }),
+    ).toBeDisabled();
+
+    expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("presents log inspection as a read-only action with an originating evidence reference", async () => {
+    getRemediationAttemptMock.mockResolvedValue({
+      ...planned,
+      plan: {
+        ...planned.plan,
+        actions: [
+          {
+            action: "inspect_service_logs",
+            target_service: "demo-api",
+            reason: "Inspect recent application errors.",
+            evidence_ids: ["E5"],
+          },
+        ],
+        limitations: [],
+      },
+      risk_level: "low",
+      changes_state: false,
+      requires_approval: false,
+    });
+
+    renderResult();
+
+    await connectOperator();
+
+    const region = await screen.findByRole("region", {
+      name: "Proposed actions",
+    });
+
+    const article = within(region).getByRole("article");
+
+    expect(
+      within(article).getByText("Inspect service logs"),
+    ).toBeInTheDocument();
+
+    expect(within(article).getByText("Read-only")).toBeInTheDocument();
+
+    expect(
+      within(article).getByText("Inspect recent application errors."),
+    ).toBeInTheDocument();
+
+    expect(
+      within(article).getByRole("link", {
+        name: "E5",
+      }),
+    ).toHaveAttribute("href", `/investigations/${investigationId}#evidence-E5`);
+
+    expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+  });
+});
