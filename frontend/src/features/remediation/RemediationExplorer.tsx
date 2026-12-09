@@ -19,6 +19,7 @@ import type {
 
 type RemediationExplorerProps = {
   token: string;
+  investigationId?: string;
 };
 
 type OutcomeFilter = "all" | RemediationStatus;
@@ -43,6 +44,7 @@ function formatTimestamp(value: string): string {
 
 export default function RemediationExplorer({
   token,
+  investigationId,
 }: RemediationExplorerProps) {
   const [outcome, setOutcome] = useState<OutcomeFilter>("all");
 
@@ -51,6 +53,9 @@ export default function RemediationExplorer({
   const filters: RemediationListFilters = {
     limit: PAGE_SIZE,
     offset,
+    ...(investigationId === undefined
+      ? {}
+      : { investigation_id: investigationId }),
     ...(outcome === "all" ? {} : { status: outcome }),
   };
 

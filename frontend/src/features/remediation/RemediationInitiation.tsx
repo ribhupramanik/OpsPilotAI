@@ -217,6 +217,27 @@ export default function RemediationInitiation({
           </button>
         </div>
 
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background p-4">
+          <div>
+            <p className="text-sm font-medium">
+              Persisted remediation history
+            </p>
+
+            <p className="mt-1 text-xs leading-relaxed text-muted">
+              Review previously recorded remediation
+              attempts for this investigation.
+            </p>
+          </div>
+
+          <Link
+            to={`/remediation?investigation_id=${investigation.id.toLowerCase()}`}
+            className="inline-flex items-center gap-2 text-xs font-medium text-accent transition-colors hover:text-foreground"
+          >
+            View investigation remediation history
+            <ArrowUpRight className="h-4 w-4" />
+          </Link>
+        </div>
+
         <p className="border-t border-border pt-4 text-xs leading-relaxed text-muted">
           Generating a proposal does not authorize or execute remediation.
         </p>
