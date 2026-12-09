@@ -12,7 +12,10 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App";
 import { ApiError } from "../../lib/api/client";
-import { listIncidents } from "../../lib/api/endpoints";
+import {
+  listIncidents,
+  listRemediationAttempts,
+} from "../../lib/api/endpoints";
 import type { IncidentListResponse } from "../../lib/api/schemas";
 import { useOperatorSessionContext } from "./operatorSessionContext";
 
@@ -31,6 +34,7 @@ vi.mock("recharts", async (importOriginal) => {
 
 vi.mock("../../lib/api/endpoints", () => ({
   listIncidents: vi.fn(),
+  listRemediationAttempts: vi.fn(),
 
   getReadiness: vi.fn(async () => ({
     status: "ready",
@@ -56,6 +60,9 @@ vi.mock("../../lib/api/endpoints", () => ({
 }));
 
 const listIncidentsMock = vi.mocked(listIncidents);
+const listRemediationAttemptsMock = vi.mocked(
+  listRemediationAttempts,
+);
 
 const validToken = "a".repeat(64);
 
@@ -75,6 +82,13 @@ function renderApplication(path = "/") {
 
 beforeEach(() => {
   listIncidentsMock.mockReset();
+  listRemediationAttemptsMock.mockReset();
+
+  listRemediationAttemptsMock.mockResolvedValue({
+    items: [],
+    limit: 20,
+    offset: 0,
+  });
 
   listIncidentsMock.mockImplementation(async (_token, filters = {}) => ({
     items: [],
@@ -288,8 +302,25 @@ describe("Operator authentication interface", () => {
     expect(screen.getByText("Connected")).toBeInTheDocument();
 
     expect(
-      screen.getByText("Workspace awaiting integration"),
+      await screen.findByText("No remediation attempts found."),
     ).toBeInTheDocument();
+
+    expect(
+      screen.queryByText("Workspace awaiting integration"),
+    ).not.toBeInTheDocument();
+
+    expect(listRemediationAttemptsMock).toHaveBeenCalledTimes(1);
+
+    expect(listRemediationAttemptsMock).toHaveBeenCalledWith(
+      validToken,
+      {
+        limit: 20,
+        offset: 0,
+      },
+      expect.any(AbortSignal),
+    );
+
+    expect(screen.getByText("Connected")).toBeInTheDocument();
 
     expect(listIncidentsMock).toHaveBeenCalledTimes(2);
 
