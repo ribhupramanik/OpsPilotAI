@@ -9,6 +9,7 @@ import RemediationPage from "./pages/RemediationPage";
 import WorkspacePage from "./pages/WorkspacePage";
 import { OperatorSessionProvider } from "./features/auth/OperatorSessionProvider";
 import InvestigationsPage from "./pages/InvestigationsPage";
+import RemediationReviewPage from "./pages/RemediationReviewPage";
 
 export default function App() {
   return (
@@ -31,14 +32,16 @@ export default function App() {
             element={<InvestigationResultPage />}
           />
 
-          <Route
-            path="remediation"
-            element={<RemediationPage />}
-          />
+          <Route path="remediation" element={<RemediationPage />} />
 
           <Route
             path="remediation/:attemptId"
             element={<RemediationResultPage />}
+          />
+
+          <Route
+            path="remediation/:attemptId/review"
+            element={<RemediationReviewPage />}
           />
 
           <Route
