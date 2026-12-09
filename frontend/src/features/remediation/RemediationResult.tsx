@@ -12,6 +12,7 @@ import { Link } from "react-router-dom";
 import PageHeading from "../../components/ui/PageHeading";
 import { ApiError } from "../../lib/api/client";
 import { getRemediationAttempt } from "../../lib/api/endpoints";
+import RemediationEvidenceVerification from "./RemediationEvidenceVerification";
 
 type RemediationResultProps = {
   token: string;
@@ -353,6 +354,11 @@ export default function RemediationResult({
             </ResultSection>
 
             <Limitations entries={attempt.plan.limitations} />
+
+            <RemediationEvidenceVerification
+              token={token}
+              attempt={attempt}
+            />
 
             <section
               aria-label="Authorization boundary"

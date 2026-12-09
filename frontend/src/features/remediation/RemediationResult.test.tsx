@@ -713,3 +713,356 @@ describe("Remediation result workspace", () => {
     expect(createRemediationAttemptMock).not.toHaveBeenCalled();
   });
 });
+
+describe("Remediation evidence verification", () => {
+  const verificationRegion = "Evidence reference verification";
+
+  it("verifies remediation evidence against the originating investigation", async () => {
+    renderResult();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Evidence references verified."),
+    ).toBeInTheDocument();
+
+    const region = screen.getByRole("region", {
+      name: verificationRegion,
+    });
+
+    expect(region).toHaveTextContent(
+      "3 unique evidence references verified across 3 proposed actions.",
+    );
+
+    expect(getInvestigationMock).toHaveBeenCalledWith(
+      validToken,
+      investigationId,
+      expect.any(AbortSignal),
+    );
+
+    expect(
+      within(region).getByText(
+        "Evidence verification does not establish authorization or current execution eligibility.",
+      ),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("button", {
+        name: /approve|reject|execute/i,
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      ...investigation,
+      id: incidentId,
+    },
+    {
+      ...investigation,
+      incident_context: {
+        ...investigation.incident_context,
+        service_name: "unsupported-service",
+      },
+    },
+    {
+      ...investigation,
+      status: "insufficient_evidence",
+      report: {
+        status: "insufficient_evidence",
+        summary: "Insufficient operational evidence.",
+        hypotheses: [],
+        recommended_actions: [],
+        limitations: ["Relevant telemetry was unavailable."],
+      },
+      evidence: [],
+    },
+  ] satisfies Investigation[])(
+    "rejects incompatible originating investigation records: %j",
+    async (origin) => {
+      getInvestigationMock.mockResolvedValue(origin);
+
+      renderResult();
+
+      await connectOperator();
+
+      expect(
+        await screen.findByText("Evidence verification failed."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.getByRole("region", {
+          name: verificationRegion,
+        }),
+      ).toHaveTextContent(
+        "The remediation proposal could not be validated against its originating investigation.",
+      );
+
+      expect(
+        screen.queryByText("Evidence references verified."),
+      ).not.toBeInTheDocument();
+
+      expect(screen.getByText(planned.plan.summary)).toBeInTheDocument();
+
+      expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects proposed actions referencing evidence absent from the originating investigation", async () => {
+    getRemediationAttemptMock.mockResolvedValue({
+      ...planned,
+      plan: {
+        ...planned.plan,
+        actions: planned.plan.actions.map((action) =>
+          action.action === "reset_demo_fault"
+            ? {
+                ...action,
+                evidence_ids: ["E3", "E99"],
+              }
+            : action,
+        ),
+      },
+    });
+
+    renderResult();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Evidence verification failed."),
+    ).toBeInTheDocument();
+
+    const region = screen.getByRole("region", {
+      name: verificationRegion,
+    });
+
+    expect(region).toHaveTextContent("Missing evidence references:");
+
+    expect(within(region).getByText("E99")).toBeInTheDocument();
+
+    expect(
+      screen.queryByText("Evidence references verified."),
+    ).not.toBeInTheDocument();
+
+    expect(screen.getByText(planned.plan.summary)).toBeInTheDocument();
+  });
+
+  it("does not claim evidence is verified while the originating investigation is loading", async () => {
+    let resolveInvestigation!: (value: Investigation) => void;
+
+    const pendingInvestigation = new Promise<Investigation>((resolve) => {
+      resolveInvestigation = resolve;
+    });
+
+    getInvestigationMock.mockReturnValue(pendingInvestigation);
+
+    renderResult();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Verifying remediation evidence..."),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByText("Evidence references verified."),
+    ).not.toBeInTheDocument();
+
+    expect(screen.getByText(planned.plan.summary)).toBeInTheDocument();
+
+    await act(async () => {
+      resolveInvestigation(investigation);
+      await pendingInvestigation;
+    });
+
+    expect(
+      await screen.findByText("Evidence references verified."),
+    ).toBeInTheDocument();
+  });
+
+  it("sanitizes investigation retrieval failures and allows evidence verification to be retried", async () => {
+    getInvestigationMock.mockRejectedValueOnce(
+      new Error("Sensitive investigation retrieval failure"),
+    );
+
+    renderResult();
+
+    const user = await connectOperator();
+
+    expect(
+      await screen.findByText("Unable to verify remediation evidence."),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByText("Sensitive investigation retrieval failure"),
+    ).not.toBeInTheDocument();
+
+    expect(
+      screen.queryByText("Evidence references verified."),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Retry evidence verification",
+      }),
+    );
+
+    expect(
+      await screen.findByText("Evidence references verified."),
+    ).toBeInTheDocument();
+
+    expect(getInvestigationMock).toHaveBeenCalledTimes(2);
+
+    expect(getRemediationAttemptMock).toHaveBeenCalledTimes(1);
+
+    expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+  });
+
+  it.each([abstained, failed])(
+    "does not retrieve supporting evidence for non-planned outcomes: $status",
+    async (attempt) => {
+      getRemediationAttemptMock.mockResolvedValue(attempt);
+
+      renderResult();
+
+      await connectOperator();
+
+      await screen.findByRole("region", {
+        name: "Remediation metadata",
+      });
+
+      expect(getInvestigationMock).not.toHaveBeenCalled();
+
+      expect(
+        screen.queryByRole("region", {
+          name: verificationRegion,
+        }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("invalidates the operator session after unauthorized evidence retrieval", async () => {
+    getInvestigationMock.mockRejectedValue(new ApiError("http_error", 401));
+
+    renderResult();
+
+    const user = userEvent.setup();
+
+    await user.type(screen.getByLabelText("Operator token"), validToken);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Connect",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(getInvestigationMock).toHaveBeenCalledTimes(1);
+    });
+
+    expect(await screen.findByText("Not connected")).toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: verificationRegion,
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("cancels pending evidence retrieval and removes protected data on disconnection", async () => {
+    let resolveInvestigation!: (value: Investigation) => void;
+
+    const pendingInvestigation = new Promise<Investigation>((resolve) => {
+      resolveInvestigation = resolve;
+    });
+
+    getInvestigationMock.mockReturnValue(pendingInvestigation);
+
+    renderResult();
+
+    const user = await connectOperator();
+
+    await screen.findByText("Verifying remediation evidence...");
+
+    const signal = getInvestigationMock.mock.calls[0][2];
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Disconnect",
+      }),
+    );
+
+    expect(signal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveInvestigation(investigation);
+      await pendingInvestigation;
+    });
+
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
+
+    expect(
+      screen.queryByText("Evidence references verified."),
+    ).not.toBeInTheDocument();
+
+    expect(screen.queryByText(planned.plan.summary)).not.toBeInTheDocument();
+  });
+
+  it("accepts equivalent investigation UUID casing during evidence verification", async () => {
+    getInvestigationMock.mockResolvedValue({
+      ...investigation,
+      id: investigationId.toUpperCase(),
+    });
+
+    renderResult();
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Evidence references verified."),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.getByRole("region", {
+        name: "Evidence reference verification",
+      }),
+    ).toHaveTextContent(
+      "3 unique evidence references verified across 3 proposed actions.",
+    );
+  });
+
+  it("reports repeated missing evidence references only once", async () => {
+    getRemediationAttemptMock.mockResolvedValue({
+      ...planned,
+      plan: {
+        ...planned.plan,
+        actions: planned.plan.actions.map((action) => ({
+          ...action,
+          evidence_ids: [...action.evidence_ids, "E99"],
+        })),
+      },
+    });
+
+    renderResult();
+
+    await connectOperator();
+
+    await screen.findByText("Evidence verification failed.");
+
+    const region = screen.getByRole("region", {
+      name: "Evidence reference verification",
+    });
+
+    expect(within(region).getAllByText("E99")).toHaveLength(1);
+
+    expect(
+      screen.queryByText("Evidence references verified."),
+    ).not.toBeInTheDocument();
+
+    expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+  });
+});
