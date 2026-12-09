@@ -1233,6 +1233,127 @@ describe("Fingerprint-bound remediation review", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("presents authorization controls without selecting or submitting a default decision", async () => {
+    renderResult(reviewPath);
+
+    await connectOperator();
+
+    const region = await screen.findByRole("region", {
+      name: "Record authorization decision",
+    });
+
+    const approve = within(region).getByRole("radio", {
+      name: "Approve",
+    });
+
+    const reject = within(region).getByRole("radio", {
+      name: "Reject",
+    });
+
+    const reason = within(region).getByRole("textbox", {
+      name: "Decision reason",
+    });
+
+    const submit = within(region).getByRole("button", {
+      name: "Record decision",
+    });
+
+    expect(approve).not.toBeChecked();
+    expect(reject).not.toBeChecked();
+    expect(reason).toHaveValue("");
+    expect(submit).toBeDisabled();
+
+    expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["Approve", "Reject"])(
+    "requires an explicit decision and a valid reason before enabling submission: %s",
+    async (decision) => {
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      const region = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      const reason = within(region).getByRole("textbox", {
+        name: "Decision reason",
+      });
+
+      const submit = within(region).getByRole("button", {
+        name: "Record decision",
+      });
+
+      await user.type(reason, "Reviewed the supporting evidence.");
+
+      expect(submit).toBeDisabled();
+
+      await user.click(
+        within(region).getByRole("radio", {
+          name: decision,
+        }),
+      );
+
+      expect(submit).toBeEnabled();
+
+      await user.clear(reason);
+      await user.type(reason, "   ");
+
+      expect(submit).toBeDisabled();
+
+      await user.clear(reason);
+      await user.paste("x".repeat(501));
+
+      expect(submit).toBeDisabled();
+
+      await user.clear(reason);
+      await user.paste("x".repeat(500));
+
+      expect(submit).toBeEnabled();
+
+      expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["approved", true],
+    ["rejected", true],
+    ["approved", false],
+    ["rejected", false],
+  ] as const)(
+    "does not expose authorization controls for an existing decision: %s, current=%s",
+    async (decision, matchesCurrentReview) => {
+      getRemediationReviewMock.mockResolvedValue({
+        ...review,
+        approval: {
+          ...approval,
+          decision,
+          review_fingerprint: matchesCurrentReview
+            ? reviewFingerprint
+            : previousReviewFingerprint,
+        },
+        approval_matches_current_review: matchesCurrentReview,
+      });
+
+      renderResult(reviewPath);
+
+      await connectOperator();
+
+      await screen.findByRole("region", {
+        name: "Authorization decision",
+      });
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
+    },
+  );
+
   it("opens the review from an approval-required remediation proposal and returns to the original result", async () => {
     renderResult();
 
@@ -1561,7 +1682,7 @@ describe("Fingerprint-bound remediation review", () => {
     expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
   });
 
-    it.each([
+  it.each([
     {
       ...review,
       attempt: failed,
@@ -1576,9 +1697,7 @@ describe("Fingerprint-bound remediation review", () => {
           summary: "Supporting evidence unavailable.",
           hypotheses: [],
           recommended_actions: [],
-          limitations: [
-            "Required telemetry was unavailable.",
-          ],
+          limitations: ["Required telemetry was unavailable."],
         },
         evidence: [],
       },
@@ -1586,34 +1705,25 @@ describe("Fingerprint-bound remediation review", () => {
   ] satisfies RemediationReview[])(
     "fails closed when an incompatible review reaches the presentation layer: %j",
     async (invalidReview) => {
-      getRemediationReviewMock.mockResolvedValue(
-        invalidReview,
-      );
+      getRemediationReviewMock.mockResolvedValue(invalidReview);
 
       renderResult(reviewPath);
 
       await connectOperator();
 
-      expect(
-        await screen.findByRole("alert"),
-      ).toHaveTextContent(
+      expect(await screen.findByRole("alert")).toHaveTextContent(
         "Invalid remediation review response.",
       );
 
-      expect(
-        screen.queryByText(reviewFingerprint),
-      ).not.toBeInTheDocument();
+      expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
 
-      expect(
-        recordRemediationApprovalMock,
-      ).not.toHaveBeenCalled();
+      expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
     },
   );
 
   it("presents the historical fault binding contained in the reviewed investigation", async () => {
     const faultState = {
-      instance_id:
-        "9c83da31-5f1c-4c12-a2c8-712ae2983bcd",
+      instance_id: "9c83da31-5f1c-4c12-a2c8-712ae2983bcd",
       generation: 3,
       mode: "dependency_failure",
       changed_at: "2026-12-09T04:51:00Z",
@@ -1634,36 +1744,23 @@ describe("Fingerprint-bound remediation review", () => {
 
     await connectOperator();
 
-    const region = await screen.findByRole(
-      "region",
-      {
-        name: "Reviewed investigation",
-      },
-    );
+    const region = await screen.findByRole("region", {
+      name: "Reviewed investigation",
+    });
 
-    expect(region).toHaveTextContent(
-      "Recorded fault-state binding",
-    );
+    expect(region).toHaveTextContent("Recorded fault-state binding");
 
-    expect(region).toHaveTextContent(
-      faultState.instance_id,
-    );
+    expect(region).toHaveTextContent(faultState.instance_id);
 
-    expect(
-      within(region).getByText("3"),
-    ).toBeInTheDocument();
+    expect(within(region).getByText("3")).toBeInTheDocument();
 
-    expect(region).toHaveTextContent(
-      "dependency_failure",
-    );
+    expect(region).toHaveTextContent("dependency_failure");
 
     expect(region).toHaveTextContent(
       "This is historical investigation context, not a live fault-state check.",
     );
 
-    expect(
-      recordRemediationApprovalMock,
-    ).not.toHaveBeenCalled();
+    expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
   });
 
   it("preserves a historical rejection without authorizing the current review", async () => {
@@ -1672,8 +1769,7 @@ describe("Fingerprint-bound remediation review", () => {
       approval: {
         ...approval,
         decision: "rejected",
-        review_fingerprint:
-          previousReviewFingerprint,
+        review_fingerprint: previousReviewFingerprint,
       },
       approval_matches_current_review: false,
     });
@@ -1682,20 +1778,13 @@ describe("Fingerprint-bound remediation review", () => {
 
     await connectOperator();
 
-    const region = await screen.findByRole(
-      "region",
-      {
-        name: "Authorization decision",
-      },
-    );
+    const region = await screen.findByRole("region", {
+      name: "Authorization decision",
+    });
 
-    expect(region).toHaveTextContent(
-      "Historical decision",
-    );
+    expect(region).toHaveTextContent("Historical decision");
 
-    expect(
-      within(region).getByText("Rejected"),
-    ).toBeInTheDocument();
+    expect(within(region).getByText("Rejected")).toBeInTheDocument();
 
     expect(region).toHaveTextContent(
       "This decision must not authorize the current proposal.",
@@ -1709,18 +1798,13 @@ describe("Fingerprint-bound remediation review", () => {
 
     await screen.findByText(reviewFingerprint);
 
-    let resolveReview!: (
-      value: RemediationReview,
-    ) => void;
+    let resolveReview!: (value: RemediationReview) => void;
 
-    const pendingReview =
-      new Promise<RemediationReview>((resolve) => {
-        resolveReview = resolve;
-      });
+    const pendingReview = new Promise<RemediationReview>((resolve) => {
+      resolveReview = resolve;
+    });
 
-    getRemediationReviewMock.mockReturnValueOnce(
-      pendingReview,
-    );
+    getRemediationReviewMock.mockReturnValueOnce(pendingReview);
 
     await user.click(
       screen.getByRole("button", {
@@ -1729,14 +1813,10 @@ describe("Fingerprint-bound remediation review", () => {
     );
 
     expect(
-      await screen.findByText(
-        "Loading remediation review...",
-      ),
+      await screen.findByText("Loading remediation review..."),
     ).toBeInTheDocument();
 
-    expect(
-      screen.queryByText(reviewFingerprint),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
 
     const updatedFingerprint = "d".repeat(64);
 
@@ -1749,20 +1829,12 @@ describe("Fingerprint-bound remediation review", () => {
       await pendingReview;
     });
 
-    expect(
-      await screen.findByText(updatedFingerprint),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(updatedFingerprint)).toBeInTheDocument();
 
-    expect(
-      screen.queryByText(reviewFingerprint),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
 
-    expect(
-      getRemediationReviewMock,
-    ).toHaveBeenCalledTimes(2);
+    expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
 
-    expect(
-      recordRemediationApprovalMock,
-    ).not.toHaveBeenCalled();
+    expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
   });
 });

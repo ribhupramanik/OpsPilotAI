@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -12,7 +12,11 @@ import { Link } from "react-router-dom";
 import PageHeading from "../../components/ui/PageHeading";
 import { ApiError } from "../../lib/api/client";
 import { getRemediationReview } from "../../lib/api/endpoints";
-import type { RemediationReview as Review } from "../../lib/api/schemas";
+import {
+  approvalRequestSchema,
+  type ApprovalDecision,
+  type RemediationReview as Review,
+} from "../../lib/api/schemas";
 
 type RemediationReviewProps = {
   token: string;
@@ -33,12 +37,7 @@ const riskLabels = {
 };
 
 function formatTimestamp(value: string): string {
-  return (
-    new Date(value)
-      .toISOString()
-      .slice(0, 19)
-      .replace("T", " ") + " UTC"
-  );
+  return new Date(value).toISOString().slice(0, 19).replace("T", " ") + " UTC";
 }
 
 function ReviewSection({
@@ -53,13 +52,9 @@ function ReviewSection({
       aria-label={title}
       className="rounded-xl border border-border bg-surface p-6"
     >
-      <h2 className="text-base font-semibold">
-        {title}
-      </h2>
+      <h2 className="text-base font-semibold">{title}</h2>
 
-      <div className="mt-5 space-y-4">
-        {children}
-      </div>
+      <div className="mt-5 space-y-4">{children}</div>
     </section>
   );
 }
@@ -73,9 +68,7 @@ function ReviewMetadata({
     <dl className="grid gap-5 sm:grid-cols-2">
       {entries.map(({ label, value }) => (
         <div key={label}>
-          <dt className="text-xs text-muted">
-            {label}
-          </dt>
+          <dt className="text-xs text-muted">{label}</dt>
 
           <dd className="mt-2 whitespace-pre-wrap break-all text-sm font-medium">
             {value}
@@ -95,16 +88,11 @@ function ReviewTextList({
 }) {
   return (
     <div className="space-y-3">
-      <h3 className="text-sm font-medium text-muted">
-        {title}
-      </h3>
+      <h3 className="text-sm font-medium text-muted">{title}</h3>
 
       <ul className="list-disc space-y-2 pl-5 text-sm leading-relaxed">
         {entries.map((entry, index) => (
-          <li
-            key={index}
-            className="whitespace-pre-wrap break-words"
-          >
+          <li key={index} className="whitespace-pre-wrap break-words">
             {entry}
           </li>
         ))}
@@ -113,11 +101,120 @@ function ReviewTextList({
   );
 }
 
-function AuthorizationDecision({
-  review,
+function AuthorizationForm({
+  reviewFingerprint,
 }: {
-  review: Review;
+  reviewFingerprint: string;
 }) {
+  const [decision, setDecision] = useState<ApprovalDecision | null>(null);
+
+  const [reason, setReason] = useState("");
+
+  const validation = approvalRequestSchema.safeParse({
+    decision,
+    reason,
+    review_fingerprint: reviewFingerprint,
+  });
+
+  return (
+    <ReviewSection title="Record authorization decision">
+      <p className="text-sm leading-relaxed text-muted">
+        Review the proposed actions, investigation and supporting evidence
+        before recording your decision.
+      </p>
+
+      <fieldset className="space-y-3">
+        <legend className="mb-3 text-sm font-medium">
+          Authorization decision
+        </legend>
+
+        <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-background p-4">
+          <input
+            type="radio"
+            name="authorization-decision"
+            value="approved"
+            checked={decision === "approved"}
+            onChange={() => setDecision("approved")}
+            className="mt-1 accent-accent"
+            aria-label="Approve"
+          />
+
+          <div>
+            <span className="text-sm font-semibold text-success">Approve</span>
+
+            <p className="mt-1 text-xs leading-relaxed text-muted">
+              Authorize the reviewed remediation proposal subject to
+              execution-time safety checks.
+            </p>
+          </div>
+        </label>
+
+        <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-background p-4">
+          <input
+            type="radio"
+            name="authorization-decision"
+            value="rejected"
+            checked={decision === "rejected"}
+            onChange={() => setDecision("rejected")}
+            className="mt-1 accent-accent"
+            aria-label="Reject"
+          />
+
+          <div>
+            <span className="text-sm font-semibold text-danger">Reject</span>
+
+            <p className="mt-1 text-xs leading-relaxed text-muted">
+              Decline authorization for the reviewed remediation proposal.
+            </p>
+          </div>
+        </label>
+      </fieldset>
+
+      <div className="space-y-2">
+        <label htmlFor="authorization-reason" className="text-sm font-medium">
+          Decision reason
+        </label>
+
+        <textarea
+          id="authorization-reason"
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+          rows={4}
+          placeholder="Explain the reasoning behind your decision."
+          aria-describedby="authorization-reason-requirements"
+          className="w-full resize-y rounded-lg border border-border bg-background p-3 text-sm outline-none transition-colors placeholder:text-muted focus:border-accent"
+        />
+
+        <div
+          id="authorization-reason-requirements"
+          className="flex flex-wrap justify-between gap-2 text-xs text-muted"
+        >
+          <span>A reason containing 1–500 characters is required.</span>
+
+          <span>{reason.trim().length}/500</span>
+        </div>
+      </div>
+
+      <div className="rounded-lg border border-warning/20 bg-warning/5 p-4">
+        <p className="text-xs leading-relaxed text-warning">
+          An authorization decision is final for this remediation attempt and is
+          bound to the reviewed fingerprint. Recording a decision does not
+          execute remediation.
+        </p>
+      </div>
+
+      <button
+        type="button"
+        disabled={!validation.success}
+        className="rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-background transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        Record decision
+      </button>
+    </ReviewSection>
+  );
+}
+
+function AuthorizationDecision({ review }: { review: Review }) {
   const { approval } = review;
 
   return (
@@ -129,8 +226,7 @@ function AuthorizationDecision({
           </p>
 
           <p className="mt-2 text-xs leading-relaxed text-muted">
-            This proposal is awaiting a human
-            authorization decision.
+            This proposal is awaiting a human authorization decision.
           </p>
         </div>
       ) : (
@@ -141,9 +237,7 @@ function AuthorizationDecision({
                 data-decision={approval.decision}
                 className="text-sm font-semibold data-[decision=approved]:text-success data-[decision=rejected]:text-danger"
               >
-                {approval.decision === "approved"
-                  ? "Approved"
-                  : "Rejected"}
+                {approval.decision === "approved" ? "Approved" : "Rejected"}
               </p>
 
               <p className="mt-2 text-xs text-muted">
@@ -157,19 +251,15 @@ function AuthorizationDecision({
               </p>
 
               <p className="mt-2 text-sm font-medium">
-                {approval.decision === "approved"
-                  ? "Approved"
-                  : "Rejected"}
+                {approval.decision === "approved" ? "Approved" : "Rejected"}
               </p>
 
               <p className="mt-3 text-xs leading-relaxed text-warning">
-                The recorded decision does not match
-                the current review.
+                The recorded decision does not match the current review.
               </p>
 
               <p className="mt-2 text-xs leading-relaxed text-muted">
-                This decision must not authorize
-                the current proposal.
+                This decision must not authorize the current proposal.
               </p>
             </div>
           )}
@@ -217,17 +307,8 @@ export default function RemediationReview({
   attemptId,
 }: RemediationReviewProps) {
   const result = useQuery({
-    queryKey: [
-      "remediation",
-      "review",
-      attemptId.toLowerCase(),
-    ],
-    queryFn: ({ signal }) =>
-      getRemediationReview(
-        token,
-        attemptId,
-        signal,
-      ),
+    queryKey: ["remediation", "review", attemptId.toLowerCase()],
+    queryFn: ({ signal }) => getRemediationReview(token, attemptId, signal),
     meta: {
       requiresOperator: true,
     },
@@ -265,9 +346,7 @@ export default function RemediationReview({
         >
           <LoaderCircle className="h-8 w-8 animate-spin text-accent" />
 
-          <p className="text-sm text-muted">
-            Loading remediation review...
-          </p>
+          <p className="text-sm text-muted">Loading remediation review...</p>
         </section>
       </>
     );
@@ -275,9 +354,7 @@ export default function RemediationReview({
 
   if (result.isError) {
     const status =
-      result.error instanceof ApiError
-        ? result.error.status
-        : undefined;
+      result.error instanceof ApiError ? result.error.status : undefined;
 
     const message =
       status === 404
@@ -294,16 +371,13 @@ export default function RemediationReview({
         <section className="flex min-h-80 flex-col items-center justify-center gap-4 rounded-xl border border-border bg-surface p-6 text-center">
           <AlertTriangle className="h-9 w-9 text-danger" />
 
-          <p
-            role="alert"
-            className="text-sm font-medium text-danger"
-          >
+          <p role="alert" className="text-sm font-medium text-danger">
             {message}
           </p>
 
           <p className="text-xs text-muted">
-            No authorization decision can be made
-            without a valid review response.
+            No authorization decision can be made without a valid review
+            response.
           </p>
 
           {status !== 404 && status !== 409 && (
@@ -324,20 +398,14 @@ export default function RemediationReview({
   const review = result.data;
   const { attempt, investigation } = review;
 
-  if (
-    attempt.status !== "planned" ||
-    investigation.status !== "completed"
-  ) {
+  if (attempt.status !== "planned" || investigation.status !== "completed") {
     return (
       <>
         {backLink}
         {heading}
 
         <section className="rounded-xl border border-danger/20 bg-surface p-6">
-          <p
-            role="alert"
-            className="text-sm font-medium text-danger"
-          >
+          <p role="alert" className="text-sm font-medium text-danger">
             Invalid remediation review response.
           </p>
         </section>
@@ -363,9 +431,8 @@ export default function RemediationReview({
               </p>
 
               <p className="mt-2 text-xs leading-relaxed text-muted">
-                The proposal, investigation and supporting
-                evidence were returned together by the
-                backend review endpoint.
+                The proposal, investigation and supporting evidence were
+                returned together by the backend review endpoint.
               </p>
             </div>
           </div>
@@ -374,9 +441,7 @@ export default function RemediationReview({
             <div className="flex items-center gap-2">
               <Fingerprint className="h-5 w-5 text-accent" />
 
-              <h3 className="text-sm font-medium">
-                Review fingerprint
-              </h3>
+              <h3 className="text-sm font-medium">Review fingerprint</h3>
             </div>
 
             <p className="mt-3 break-all font-mono text-xs leading-relaxed text-accent">
@@ -389,9 +454,8 @@ export default function RemediationReview({
           </div>
 
           <p className="text-xs leading-relaxed text-muted">
-            This fingerprint identifies the backend review
-            snapshot. It does not establish current
-            execution eligibility.
+            This fingerprint identifies the backend review snapshot. It does not
+            establish current execution eligibility.
           </p>
 
           <button
@@ -442,56 +506,50 @@ export default function RemediationReview({
             {attempt.plan.summary}
           </p>
 
-          <h3 className="text-sm font-semibold">
-            Ordered actions
-          </h3>
+          <h3 className="text-sm font-semibold">Ordered actions</h3>
 
           <div className="space-y-3">
-            {attempt.plan.actions.map(
-              (action, index) => (
-                <article
-                  key={action.action}
-                  className="rounded-lg border border-border bg-background p-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <h4 className="text-sm font-semibold">
-                      {index + 1}. {actionLabels[action.action]}
-                    </h4>
+            {attempt.plan.actions.map((action, index) => (
+              <article
+                key={action.action}
+                className="rounded-lg border border-border bg-background p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h4 className="text-sm font-semibold">
+                    {index + 1}. {actionLabels[action.action]}
+                  </h4>
 
-                    <span className="text-xs text-muted">
-                      {action.action === "reset_demo_fault"
-                        ? "State-changing"
-                        : "Read-only"}
+                  <span className="text-xs text-muted">
+                    {action.action === "reset_demo_fault"
+                      ? "State-changing"
+                      : "Read-only"}
+                  </span>
+                </div>
+
+                <p className="mt-3 font-mono text-xs text-muted">
+                  {action.target_service}
+                </p>
+
+                <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-relaxed">
+                  {action.reason}
+                </p>
+
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-muted">
+                    Supporting evidence:
+                  </span>
+
+                  {action.evidence_ids.map((identifier) => (
+                    <span
+                      key={identifier}
+                      className="rounded-md border border-accent/20 bg-accent/10 px-2 py-1 font-mono text-xs text-accent"
+                    >
+                      {identifier}
                     </span>
-                  </div>
-
-                  <p className="mt-3 font-mono text-xs text-muted">
-                    {action.target_service}
-                  </p>
-
-                  <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-relaxed">
-                    {action.reason}
-                  </p>
-
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-muted">
-                      Supporting evidence:
-                    </span>
-
-                    {action.evidence_ids.map(
-                      (identifier) => (
-                        <span
-                          key={identifier}
-                          className="rounded-md border border-accent/20 bg-accent/10 px-2 py-1 font-mono text-xs text-accent"
-                        >
-                          {identifier}
-                        </span>
-                      ),
-                    )}
-                  </div>
-                </article>
-              ),
-            )}
+                  ))}
+                </div>
+              </article>
+            ))}
           </div>
 
           <ReviewTextList
@@ -501,9 +559,7 @@ export default function RemediationReview({
         </ReviewSection>
 
         <ReviewSection title="Reviewed investigation">
-          <h3 className="text-sm font-semibold">
-            {context.title}
-          </h3>
+          <h3 className="text-sm font-semibold">{context.title}</h3>
 
           <ReviewMetadata
             entries={[
@@ -586,8 +642,8 @@ export default function RemediationReview({
               />
 
               <p className="text-xs text-muted">
-                This is historical investigation context,
-                not a live fault-state check.
+                This is historical investigation context, not a live fault-state
+                check.
               </p>
             </div>
           )}
@@ -596,30 +652,26 @@ export default function RemediationReview({
             {investigation.report.summary}
           </p>
 
-          <h3 className="text-sm font-semibold">
-            Root-cause hypotheses
-          </h3>
+          <h3 className="text-sm font-semibold">Root-cause hypotheses</h3>
 
-          {investigation.report.hypotheses.map(
-            (hypothesis, index) => (
-              <article
-                key={index}
-                className="space-y-3 rounded-lg border border-border bg-background p-4"
-              >
-                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-                  {hypothesis.statement}
-                </p>
+          {investigation.report.hypotheses.map((hypothesis, index) => (
+            <article
+              key={index}
+              className="space-y-3 rounded-lg border border-border bg-background p-4"
+            >
+              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                {hypothesis.statement}
+              </p>
 
-                <p className="text-xs text-muted">
-                  Confidence: {hypothesis.confidence}
-                </p>
+              <p className="text-xs text-muted">
+                Confidence: {hypothesis.confidence}
+              </p>
 
-                <p className="text-xs text-accent">
-                  Evidence: {hypothesis.evidence_ids.join(", ")}
-                </p>
-              </article>
-            ),
-          )}
+              <p className="text-xs text-accent">
+                Evidence: {hypothesis.evidence_ids.join(", ")}
+              </p>
+            </article>
+          ))}
 
           <ReviewTextList
             title="Investigation recommendations"
@@ -633,38 +685,41 @@ export default function RemediationReview({
         </ReviewSection>
 
         <ReviewSection title="Reviewed evidence">
-          {investigation.evidence.map(
-            (record) => (
-              <article
-                key={record.evidence_id}
-                className="space-y-3 rounded-lg border border-border bg-background p-4"
+          {investigation.evidence.map((record) => (
+            <article
+              key={record.evidence_id}
+              className="space-y-3 rounded-lg border border-border bg-background p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="font-mono text-xs font-semibold text-accent">
+                  {record.evidence_id}
+                </span>
+
+                <span className="text-xs text-muted">{record.source}</span>
+              </div>
+
+              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                {record.summary}
+              </p>
+
+              <time
+                dateTime={record.observed_at}
+                className="block text-xs text-muted"
               >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <span className="font-mono text-xs font-semibold text-accent">
-                    {record.evidence_id}
-                  </span>
-
-                  <span className="text-xs text-muted">
-                    {record.source}
-                  </span>
-                </div>
-
-                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-                  {record.summary}
-                </p>
-
-                <time
-                  dateTime={record.observed_at}
-                  className="block text-xs text-muted"
-                >
-                  {formatTimestamp(record.observed_at)}
-                </time>
-              </article>
-            ),
-          )}
+                {formatTimestamp(record.observed_at)}
+              </time>
+            </article>
+          ))}
         </ReviewSection>
 
         <AuthorizationDecision review={review} />
+
+        {review.approval === null && (
+          <AuthorizationForm
+            key={`${attempt.id}:${review.review_fingerprint}`}
+            reviewFingerprint={review.review_fingerprint}
+          />
+        )}
       </div>
     </>
   );
