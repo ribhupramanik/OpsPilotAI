@@ -334,3 +334,184 @@ export type InvestigationListFilters = z.input<
 export type InvestigationListResponse = z.infer<
   typeof investigationListResponseSchema
 >;
+
+export const remediationStatusSchema = z.enum([
+  "planned",
+  "abstained",
+  "failed",
+]);
+
+export const remediationRiskLevelSchema = z.enum(["low", "medium", "high"]);
+
+export const remediationActionTypeSchema = z.enum([
+  "check_service_health",
+  "inspect_service_metrics",
+  "inspect_service_logs",
+  "reset_demo_fault",
+]);
+
+const remediationEvidenceIdentifierSchema = z
+  .string()
+  .max(7)
+  .regex(/^E[1-9][0-9]{0,5}$/);
+
+const remediationDetailedTextSchema = z.string().trim().min(1).max(2000);
+
+const remediationShortTextSchema = z.string().trim().min(1).max(500);
+
+export const remediationActionSchema = z
+  .strictObject({
+    action: remediationActionTypeSchema,
+    target_service: z.literal("demo-api"),
+    reason: remediationDetailedTextSchema,
+    evidence_ids: z.array(remediationEvidenceIdentifierSchema).min(1).max(20),
+  })
+  .refine(
+    (action) =>
+      new Set(action.evidence_ids).size === action.evidence_ids.length,
+    {
+      message: "Duplicate remediation evidence identifiers",
+      path: ["evidence_ids"],
+    },
+  );
+
+export const remediationPlanSchema = z
+  .strictObject({
+    summary: remediationDetailedTextSchema,
+    actions: z.array(remediationActionSchema).min(1).max(4),
+    limitations: z.array(remediationShortTextSchema).max(10),
+  })
+  .refine(
+    (plan) =>
+      new Set(plan.actions.map((action) => action.action)).size ===
+      plan.actions.length,
+    {
+      message: "Duplicate remediation actions",
+      path: ["actions"],
+    },
+  )
+  .refine(
+    (plan) => {
+      const resetIndex = plan.actions.findIndex(
+        (action) => action.action === "reset_demo_fault",
+      );
+
+      if (resetIndex === -1) {
+        return true;
+      }
+
+      if (resetIndex !== plan.actions.length - 1) {
+        return false;
+      }
+
+      const diagnostics = new Set(
+        plan.actions.slice(0, resetIndex).map((action) => action.action),
+      );
+
+      return (
+        diagnostics.has("check_service_health") &&
+        diagnostics.has("inspect_service_metrics")
+      );
+    },
+    {
+      message: "Invalid remediation action sequence",
+      path: ["actions"],
+    },
+  );
+
+export const remediationAbstentionSchema = z.strictObject({
+  summary: remediationDetailedTextSchema,
+  limitations: z.array(remediationShortTextSchema).min(1).max(10),
+});
+
+const remediationResponseFields = {
+  id: z.uuid(),
+  investigation_id: z.uuid(),
+  model_name: z.string().min(1).max(100),
+  created_at: timestampSchema,
+};
+
+const plannedRemediationSchema = z.object({
+  ...remediationResponseFields,
+  status: z.literal("planned"),
+  plan: remediationPlanSchema,
+  abstention: z.null(),
+  risk_level: remediationRiskLevelSchema,
+  changes_state: z.boolean(),
+  requires_approval: z.boolean(),
+  error_code: z.null(),
+});
+
+const nonPlannedRemediationFields = {
+  ...remediationResponseFields,
+  plan: z.null(),
+  risk_level: z.null(),
+  changes_state: z.null(),
+  requires_approval: z.null(),
+};
+
+const abstainedRemediationSchema = z.object({
+  ...nonPlannedRemediationFields,
+  status: z.literal("abstained"),
+  abstention: remediationAbstentionSchema,
+  error_code: z.null(),
+});
+
+const failedRemediationSchema = z.object({
+  ...nonPlannedRemediationFields,
+  status: z.literal("failed"),
+  abstention: z.null(),
+  error_code: z.string().min(1).max(50),
+});
+
+export const remediationAttemptSchema = z
+  .discriminatedUnion("status", [
+    plannedRemediationSchema,
+    abstainedRemediationSchema,
+    failedRemediationSchema,
+  ])
+  .refine(
+    (attempt) => {
+      if (attempt.status !== "planned") {
+        return true;
+      }
+
+      const changesState = attempt.plan.actions.some(
+        (action) => action.action === "reset_demo_fault",
+      );
+
+      const expectedRisk = changesState ? "medium" : "low";
+
+      return (
+        attempt.risk_level === expectedRisk &&
+        attempt.changes_state === changesState &&
+        attempt.requires_approval === changesState
+      );
+    },
+    {
+      message: "Inconsistent remediation policy classification",
+      path: ["risk_level"],
+    },
+  );
+
+export const remediationCreatedSchema = z.object({
+  attempt_id: z.uuid(),
+});
+
+export type RemediationStatus = z.infer<typeof remediationStatusSchema>;
+
+export type RemediationRiskLevel = z.infer<typeof remediationRiskLevelSchema>;
+
+export type RemediationActionType = z.infer<typeof remediationActionTypeSchema>;
+
+export type RemediationAction = z.infer<typeof remediationActionSchema>;
+
+export type RemediationPlan = z.infer<typeof remediationPlanSchema>;
+
+export type RemediationAbstention = z.infer<typeof remediationAbstentionSchema>;
+
+export type RemediationAttempt = z.infer<typeof remediationAttemptSchema>;
+
+export type RemediationCreatedResponse = z.infer<
+  typeof remediationCreatedSchema
+>;

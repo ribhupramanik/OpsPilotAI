@@ -21,6 +21,10 @@ import {
   investigationListResponseSchema,
   type InvestigationListFilters,
   type InvestigationListResponse,
+  remediationCreatedSchema,
+  remediationAttemptSchema,
+  type RemediationCreatedResponse,
+  type RemediationAttempt,
 } from "./schemas";
 
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
@@ -208,4 +212,53 @@ export async function listInvestigations(
   }
 
   return response;
+}
+
+export async function createRemediationAttempt(
+  token: string,
+  investigationId: string,
+  signal?: AbortSignal,
+): Promise<RemediationCreatedResponse> {
+  const identifier = z.uuid().safeParse(investigationId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  return apiRequest(
+    `/investigations/${identifier.data}/remediation-attempts`,
+    remediationCreatedSchema,
+    {
+      method: "POST",
+      token,
+      signal,
+    },
+  );
+}
+
+export async function getRemediationAttempt(
+  token: string,
+  attemptId: string,
+  signal?: AbortSignal,
+): Promise<RemediationAttempt> {
+  const identifier = z.uuid().safeParse(attemptId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const attempt = await apiRequest(
+    `/remediation-attempts/${identifier.data}`,
+    remediationAttemptSchema,
+    {
+      token,
+      signal,
+    },
+  );
+
+  if (attempt.id.toLowerCase() !== identifier.data.toLowerCase()) {
+    throw new ApiError("invalid_response");
+  }
+
+  return attempt;
 }
