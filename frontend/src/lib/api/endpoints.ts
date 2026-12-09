@@ -25,6 +25,10 @@ import {
   remediationAttemptSchema,
   type RemediationCreatedResponse,
   type RemediationAttempt,
+  remediationListFiltersSchema,
+  remediationListResponseSchema,
+  type RemediationListFilters,
+  type RemediationListResponse,
 } from "./schemas";
 
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
@@ -261,4 +265,73 @@ export async function getRemediationAttempt(
   }
 
   return attempt;
+}
+
+export async function listRemediationAttempts(
+  token: string,
+  filters: RemediationListFilters = {},
+  signal?: AbortSignal,
+): Promise<RemediationListResponse> {
+  const parsed = remediationListFiltersSchema.safeParse(filters);
+
+  if (!parsed.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const { investigation_id, status, limit, offset } = parsed.data;
+
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+
+  if (investigation_id !== undefined) {
+    params.set("investigation_id", investigation_id);
+  }
+
+  if (status !== undefined) {
+    params.set("status", status);
+  }
+
+  const response = await apiRequest(
+    `/remediation-attempts?${params.toString()}`,
+    remediationListResponseSchema,
+    {
+      token,
+      signal,
+    },
+  );
+
+  if (
+    response.limit !== limit ||
+    response.offset !== offset ||
+    response.items.length > limit
+  ) {
+    throw new ApiError("invalid_response");
+  }
+
+  const identifiers = new Set<string>();
+
+  for (const attempt of response.items) {
+    const identifier = attempt.id.toLowerCase();
+
+    if (identifiers.has(identifier)) {
+      throw new ApiError("invalid_response");
+    }
+
+    identifiers.add(identifier);
+
+    if (
+      investigation_id !== undefined &&
+      attempt.investigation_id.toLowerCase() !== investigation_id.toLowerCase()
+    ) {
+      throw new ApiError("invalid_response");
+    }
+
+    if (status !== undefined && attempt.status !== status) {
+      throw new ApiError("invalid_response");
+    }
+  }
+
+  return response;
 }

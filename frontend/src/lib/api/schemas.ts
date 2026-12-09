@@ -515,3 +515,86 @@ export type RemediationAttempt = z.infer<typeof remediationAttemptSchema>;
 export type RemediationCreatedResponse = z.infer<
   typeof remediationCreatedSchema
 >;
+
+const remediationSummaryFields = {
+  id: z.uuid(),
+  investigation_id: z.uuid(),
+  incident_id: z.uuid(),
+  incident_title: z.string().trim().min(1).max(255),
+  service_name: z.string().trim().min(1).max(100),
+  model_name: z.string().min(1).max(100),
+  created_at: timestampSchema,
+};
+
+const plannedRemediationSummarySchema = z.object({
+  ...remediationSummaryFields,
+  status: z.literal("planned"),
+  risk_level: remediationRiskLevelSchema,
+  changes_state: z.boolean(),
+  requires_approval: z.boolean(),
+});
+
+const nonPlannedRemediationSummaryFields = {
+  ...remediationSummaryFields,
+  risk_level: z.null(),
+  changes_state: z.null(),
+  requires_approval: z.null(),
+};
+
+const abstainedRemediationSummarySchema = z.object({
+  ...nonPlannedRemediationSummaryFields,
+  status: z.literal("abstained"),
+});
+
+const failedRemediationSummarySchema = z.object({
+  ...nonPlannedRemediationSummaryFields,
+  status: z.literal("failed"),
+});
+
+export const remediationSummarySchema = z
+  .discriminatedUnion("status", [
+    plannedRemediationSummarySchema,
+    abstainedRemediationSummarySchema,
+    failedRemediationSummarySchema,
+  ])
+  .refine(
+    (attempt) => {
+      if (attempt.status !== "planned") {
+        return true;
+      }
+
+      const expectedRisk = attempt.changes_state ? "medium" : "low";
+
+      return (
+        attempt.risk_level === expectedRisk &&
+        attempt.requires_approval === attempt.changes_state
+      );
+    },
+    {
+      message: "Inconsistent remediation summary classification",
+      path: ["risk_level"],
+    },
+  );
+
+export const remediationListFiltersSchema = z.strictObject({
+  investigation_id: z.uuid().optional(),
+  status: remediationStatusSchema.optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+  offset: z.number().int().nonnegative().default(0),
+});
+
+export const remediationListResponseSchema = z.object({
+  items: z.array(remediationSummarySchema).max(100),
+  limit: z.number().int().min(1).max(100),
+  offset: z.number().int().nonnegative(),
+});
+
+export type RemediationSummary = z.infer<typeof remediationSummarySchema>;
+
+export type RemediationListFilters = z.input<
+  typeof remediationListFiltersSchema
+>;
+
+export type RemediationListResponse = z.infer<
+  typeof remediationListResponseSchema
+>;
