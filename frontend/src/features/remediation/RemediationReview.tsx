@@ -28,6 +28,8 @@ import {
   type RemediationReview as Review,
 } from "../../lib/api/schemas";
 
+import ExecutionInitiation from "./ExecutionInitiation";
+
 type RemediationReviewProps = {
   token: string;
   attemptId: string;
@@ -549,7 +551,6 @@ export default function RemediationReview({
       return;
     }
 
-
     const canReconcile =
       refreshedReview.approval !== null ||
       refreshedReview.review_fingerprint !== conflict.reviewFingerprint;
@@ -1003,6 +1004,12 @@ export default function RemediationReview({
             }
           />
         )}
+
+        <ExecutionInitiation
+          token={token}
+          review={review}
+          allowConfirmation={submissionStatus !== "error"}
+        />
       </div>
     </>
   );
