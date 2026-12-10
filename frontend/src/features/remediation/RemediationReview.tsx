@@ -22,6 +22,7 @@ import {
 } from "../../lib/api/endpoints";
 import {
   approvalRequestSchema,
+  remediationReviewSchema,
   type ApprovalDecision,
   type ApprovalRequest,
   type RemediationReview as Review,
@@ -31,6 +32,16 @@ type RemediationReviewProps = {
   token: string;
   attemptId: string;
 };
+
+class AuthorizationConflict extends Error {
+  constructor(
+    readonly reviewFingerprint: string,
+    readonly fingerprintVersion: Review["fingerprint_version"],
+  ) {
+    super("Authorization conflict");
+    this.name = "AuthorizationConflict";
+  }
+}
 
 const actionLabels = {
   check_service_health: "Check service health",
@@ -336,15 +347,27 @@ export default function RemediationReview({
 
   const submissionController = useRef<AbortController | null>(null);
 
+  const [recoveredAuthorization, setRecoveredAuthorization] = useState<{
+    error: unknown;
+    review: Review;
+  } | null>(null);
+
   const mutationKey = ["remediation", "authorization", attemptId.toLowerCase()];
 
-  const [submissionStatus] = useMutationState({
+  const [submission] = useMutationState({
     filters: {
       mutationKey,
       exact: true,
     },
-    select: (entry) => entry.state.status,
+    select: (entry) => entry.state,
   });
+
+  const submissionStatus = submission?.status;
+
+  const conflict =
+    submission?.error instanceof AuthorizationConflict
+      ? submission.error
+      : null;
 
   useLayoutEffect(() => {
     return () => {
@@ -369,7 +392,21 @@ export default function RemediationReview({
         attemptId,
         request,
         signal,
-      );
+      ).catch((error: unknown) => {
+        if (
+          !signal.aborted &&
+          error instanceof ApiError &&
+          error.code === "http_error" &&
+          error.status === 409
+        ) {
+          throw new AuthorizationConflict(
+            request.review_fingerprint,
+            fingerprintVersion,
+          );
+        }
+
+        throw error;
+      });
 
       signal.throwIfAborted();
 
@@ -436,6 +473,86 @@ export default function RemediationReview({
       fingerprintVersion,
     });
   }
+
+  async function refreshReview() {
+    setRecoveredAuthorization(null);
+
+    if (submissionStatus !== "error") {
+      await result.refetch();
+      return;
+    }
+
+    const mutationCache = queryClient.getMutationCache();
+
+    const cachedSubmission = mutationCache.find({
+      mutationKey,
+      exact: true,
+    });
+
+    const submissionError = submission?.error;
+
+    submissionController.current?.abort();
+
+    const controller = new AbortController();
+
+    submissionController.current = controller;
+
+    const refreshed = await result.refetch();
+
+    if (
+      controller.signal.aborted ||
+      !refreshed.isSuccess ||
+      cachedSubmission === undefined ||
+      cachedSubmission.state.status !== "error" ||
+      cachedSubmission.state.error !== submissionError ||
+      mutationCache.find({
+        mutationKey,
+        exact: true,
+      }) !== cachedSubmission
+    ) {
+      return;
+    }
+
+    const validation = remediationReviewSchema.safeParse(refreshed.data);
+
+    if (!validation.success) {
+      return;
+    }
+
+    const refreshedReview = validation.data;
+
+    if (refreshedReview.attempt.id.toLowerCase() !== attemptId.toLowerCase()) {
+      return;
+    }
+
+    if (conflict === null) {
+      if (refreshedReview.approval !== null) {
+        setRecoveredAuthorization({
+          error: submissionError,
+          review: refreshed.data,
+        });
+      }
+
+      return;
+    }
+
+    if (refreshedReview.fingerprint_version !== conflict.fingerprintVersion) {
+      return;
+    }
+
+    const canReconcile =
+      refreshedReview.approval !== null ||
+      refreshedReview.review_fingerprint !== conflict.reviewFingerprint;
+
+    if (!canReconcile) {
+      return;
+    }
+
+    mutationCache.remove(cachedSubmission);
+
+    mutation.reset();
+  }
+
   const heading = (
     <PageHeading
       title="Remediation review"
@@ -506,7 +623,7 @@ export default function RemediationReview({
           {status !== 404 && status !== 409 && (
             <button
               type="button"
-              onClick={() => void result.refetch()}
+              onClick={() => void refreshReview()}
               className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-4 py-2 text-sm font-medium transition-colors hover:border-accent hover:text-accent"
             >
               <RefreshCw className="h-4 w-4" />
@@ -520,6 +637,14 @@ export default function RemediationReview({
 
   const review = result.data;
   const { attempt, investigation } = review;
+
+  const hasRecoveredAuthorization =
+    submissionStatus === "error" &&
+    conflict === null &&
+    recoveredAuthorization !== null &&
+    recoveredAuthorization.error === submission?.error &&
+    recoveredAuthorization.review === review &&
+    review.approval !== null;
 
   if (attempt.status !== "planned" || investigation.status !== "completed") {
     return (
@@ -583,7 +708,7 @@ export default function RemediationReview({
 
           <button
             type="button"
-            onClick={() => void result.refetch()}
+            onClick={() => void refreshReview()}
             className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-accent hover:border-accent"
           >
             <RefreshCw className="h-4 w-4" />
@@ -835,20 +960,26 @@ export default function RemediationReview({
           ))}
         </ReviewSection>
 
-        {submissionStatus !== "error" && (
+        {(submissionStatus !== "error" || hasRecoveredAuthorization) && (
           <AuthorizationDecision review={review} />
         )}
 
         {submissionStatus === "error" && (
           <ReviewSection title="Authorization submission">
             <p role="alert" className="text-sm font-medium text-warning">
-              Unable to verify the authorization submission.
+              {conflict !== null
+                ? "Authorization conflict. Refresh the review before continuing."
+                : hasRecoveredAuthorization
+                  ? "A persisted authorization decision was retrieved. The original submission outcome remains unconfirmed."
+                  : "Unable to verify the authorization submission."}
             </p>
 
             <p className="text-xs leading-relaxed text-muted">
-              The decision may already have been recorded. Do not submit another
-              decision. Refresh the review to inspect the persisted
-              authorization state.
+              {conflict !== null
+                ? "The submitted decision conflicts with the persisted remediation state. Retrieve a fresh review before making another authorization decision."
+                : hasRecoveredAuthorization
+                  ? "The displayed decision represents the persisted authorization state. No additional authorization submission is permitted."
+                  : "The decision may already have been recorded. Do not submit another decision. Refresh the review to inspect the persisted authorization state."}
             </p>
           </ReviewSection>
         )}
