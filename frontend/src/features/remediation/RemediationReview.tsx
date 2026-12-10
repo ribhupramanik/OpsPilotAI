@@ -1,5 +1,10 @@
-import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useMutation,
+  useMutationState,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -11,10 +16,14 @@ import {
 import { Link } from "react-router-dom";
 import PageHeading from "../../components/ui/PageHeading";
 import { ApiError } from "../../lib/api/client";
-import { getRemediationReview } from "../../lib/api/endpoints";
+import {
+  getRemediationReview,
+  recordRemediationApproval,
+} from "../../lib/api/endpoints";
 import {
   approvalRequestSchema,
   type ApprovalDecision,
+  type ApprovalRequest,
   type RemediationReview as Review,
 } from "../../lib/api/schemas";
 
@@ -103,8 +112,10 @@ function ReviewTextList({
 
 function AuthorizationForm({
   reviewFingerprint,
+  onRecordDecision,
 }: {
   reviewFingerprint: string;
+  onRecordDecision: (request: ApprovalRequest) => void;
 }) {
   const [decision, setDecision] = useState<ApprovalDecision | null>(null);
 
@@ -206,6 +217,11 @@ function AuthorizationForm({
       <button
         type="button"
         disabled={!validation.success}
+        onClick={() => {
+          if (validation.success) {
+            onRecordDecision(validation.data);
+          }
+        }}
         className="rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-background transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
       >
         Record decision
@@ -316,7 +332,103 @@ export default function RemediationReview({
     retry: false,
     refetchOnMount: "always",
   });
+  const queryClient = useQueryClient();
 
+  const submissionController = useRef<AbortController | null>(null);
+
+  const mutationKey = ["remediation", "authorization", attemptId.toLowerCase()];
+
+  const [submissionStatus] = useMutationState({
+    filters: {
+      mutationKey,
+      exact: true,
+    },
+    select: (entry) => entry.state.status,
+  });
+
+  useLayoutEffect(() => {
+    return () => {
+      submissionController.current?.abort();
+      submissionController.current = null;
+    };
+  }, [token, attemptId]);
+
+  const mutation = useMutation({
+    mutationKey,
+    mutationFn: async ({
+      request,
+      signal,
+    }: {
+      request: ApprovalRequest;
+      signal: AbortSignal;
+    }) => {
+      const acknowledgement = await recordRemediationApproval(
+        token,
+        attemptId,
+        request,
+        signal,
+      );
+
+      signal.throwIfAborted();
+
+      const verification = await result.refetch({
+        throwOnError: true,
+      });
+
+      signal.throwIfAborted();
+
+      const persistedReview = verification.data;
+      const persistedApproval = persistedReview?.approval;
+
+      if (
+        persistedReview === undefined ||
+        persistedApproval === undefined ||
+        persistedApproval === null ||
+        persistedReview.attempt.id.toLowerCase() !== attemptId.toLowerCase() ||
+        persistedApproval.id.toLowerCase() !==
+          acknowledgement.approval_id.toLowerCase() ||
+        persistedApproval.remediation_attempt_id.toLowerCase() !==
+          attemptId.toLowerCase() ||
+        persistedApproval.decision !== request.decision ||
+        persistedApproval.reason !== request.reason ||
+        persistedApproval.review_fingerprint !== request.review_fingerprint ||
+        persistedReview.review_fingerprint !== request.review_fingerprint ||
+        persistedApproval.fingerprint_version !==
+          persistedReview.fingerprint_version ||
+        persistedReview.approval_matches_current_review !== true
+      ) {
+        throw new ApiError("invalid_response");
+      }
+
+      return persistedApproval;
+    },
+    meta: {
+      requiresOperator: true,
+    },
+    retry: false,
+    networkMode: "always",
+    gcTime: Infinity,
+  });
+
+  function submitDecision(request: ApprovalRequest) {
+    const existingSubmission = queryClient.getMutationCache().find({
+      mutationKey,
+      exact: true,
+    });
+
+    if (existingSubmission !== undefined) {
+      return;
+    }
+
+    const controller = new AbortController();
+
+    submissionController.current = controller;
+
+    mutation.mutate({
+      request,
+      signal: controller.signal,
+    });
+  }
   const heading = (
     <PageHeading
       title="Remediation review"
@@ -334,7 +446,7 @@ export default function RemediationReview({
     </Link>
   );
 
-  if (result.isPending || result.isFetching) {
+  if (result.isPending || result.isFetching || submissionStatus === "pending") {
     return (
       <>
         {backLink}
@@ -346,7 +458,11 @@ export default function RemediationReview({
         >
           <LoaderCircle className="h-8 w-8 animate-spin text-accent" />
 
-          <p className="text-sm text-muted">Loading remediation review...</p>
+          <p className="text-sm text-muted">
+            {submissionStatus === "pending"
+              ? "Recording and verifying authorization decision..."
+              : "Loading remediation review..."}
+          </p>
         </section>
       </>
     );
@@ -714,10 +830,25 @@ export default function RemediationReview({
 
         <AuthorizationDecision review={review} />
 
-        {review.approval === null && (
+        {submissionStatus === "error" && (
+          <ReviewSection title="Authorization submission">
+            <p role="alert" className="text-sm font-medium text-warning">
+              Unable to verify the authorization submission.
+            </p>
+
+            <p className="text-xs leading-relaxed text-muted">
+              The decision may already have been recorded. Do not submit another
+              decision. Refresh the review to inspect the persisted
+              authorization state.
+            </p>
+          </ReviewSection>
+        )}
+
+        {review.approval === null && submissionStatus === undefined && (
           <AuthorizationForm
             key={`${attempt.id}:${review.review_fingerprint}`}
             reviewFingerprint={review.review_fingerprint}
+            onRecordDecision={submitDecision}
           />
         )}
       </div>

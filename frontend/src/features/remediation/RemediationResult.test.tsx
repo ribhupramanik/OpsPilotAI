@@ -1837,4 +1837,130 @@ describe("Fingerprint-bound remediation review", () => {
 
     expect(recordRemediationApprovalMock).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["Approve", "approved", "Approved"],
+    ["Reject", "rejected", "Rejected"],
+  ] as const)(
+    "submits a fingerprint-bound authorization and verifies the persisted decision: %s",
+    async (choice, decision, label) => {
+      const reason = "Reviewed the supporting operational evidence.";
+
+      const persistedApproval: Approval = {
+        ...approval,
+        decision,
+        reason,
+      };
+
+      const persistedReview: RemediationReview = {
+        ...review,
+        approval: persistedApproval,
+        approval_matches_current_review: true,
+      };
+
+      let resolveVerification!: (value: RemediationReview) => void;
+
+      const pendingVerification = new Promise<RemediationReview>((resolve) => {
+        resolveVerification = resolve;
+      });
+
+      getRemediationReviewMock
+        .mockResolvedValueOnce(review)
+        .mockReturnValueOnce(pendingVerification);
+
+      recordRemediationApprovalMock.mockResolvedValue({
+        approval_id: approvalId,
+      });
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      const form = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      await user.click(
+        within(form).getByRole("radio", {
+          name: choice,
+        }),
+      );
+
+      await user.type(
+        within(form).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+        `  ${reason}  `,
+      );
+
+      await user.click(
+        within(form).getByRole("button", {
+          name: "Record decision",
+        }),
+      );
+
+      await waitFor(() => {
+        expect(recordRemediationApprovalMock).toHaveBeenCalledWith(
+          validToken,
+          attemptId,
+          {
+            decision,
+            reason,
+            review_fingerprint: reviewFingerprint,
+          },
+          expect.any(AbortSignal),
+        );
+      });
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      await waitFor(() => {
+        expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+      });
+
+      expect(getRemediationReviewMock).toHaveBeenNthCalledWith(
+        2,
+        validToken,
+        attemptId,
+        expect.any(AbortSignal),
+      );
+
+      const unverifiedDecision = screen.queryByRole("region", {
+        name: "Authorization decision",
+      });
+
+      if (unverifiedDecision !== null) {
+        expect(
+          within(unverifiedDecision).queryByText(label),
+        ).not.toBeInTheDocument();
+      }
+
+      await act(async () => {
+        resolveVerification(persistedReview);
+        await pendingVerification;
+      });
+
+      await waitFor(() => {
+        const region = screen.getByRole("region", {
+          name: "Authorization decision",
+        });
+
+        expect(within(region).getByText(label)).toBeInTheDocument();
+
+        expect(region).toHaveTextContent(reason);
+
+        expect(region).toHaveTextContent(
+          "Decision matches the current review.",
+        );
+      });
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+    },
+  );
 });
