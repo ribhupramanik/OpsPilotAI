@@ -35,6 +35,12 @@ import {
   type ApprovalRequest,
   type ApprovalCreatedResponse,
   type RemediationReview,
+  executionRequestSchema,
+  executionCreatedSchema,
+  type ExecutionRequest,
+  type ExecutionCreatedResponse,
+  executionSchema,
+  type RemediationExecution,
 } from "./schemas";
 
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
@@ -342,7 +348,6 @@ export async function listRemediationAttempts(
   return response;
 }
 
-
 export async function getRemediationReview(
   token: string,
   attemptId: string,
@@ -363,10 +368,7 @@ export async function getRemediationReview(
     },
   );
 
-  if (
-    review.attempt.id.toLowerCase() !==
-    identifier.data.toLowerCase()
-  ) {
+  if (review.attempt.id.toLowerCase() !== identifier.data.toLowerCase()) {
     throw new ApiError("invalid_response");
   }
 
@@ -396,4 +398,86 @@ export async function recordRemediationApproval(
       signal,
     },
   );
+}
+
+export async function createRemediationExecution(
+  token: string,
+  attemptId: string,
+  request: ExecutionRequest,
+  signal?: AbortSignal,
+): Promise<ExecutionCreatedResponse> {
+  const identifier = z.uuid().safeParse(attemptId);
+  const parsed = executionRequestSchema.safeParse(request);
+
+  if (!identifier.success || !parsed.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  return apiRequest(
+    `/remediation-attempts/${identifier.data}/executions`,
+    executionCreatedSchema,
+    {
+      method: "POST",
+      token,
+      body: parsed.data,
+      signal,
+    },
+  );
+}
+
+export async function getRemediationExecution(
+  token: string,
+  executionId: string,
+  signal?: AbortSignal,
+): Promise<RemediationExecution> {
+  const identifier = z.uuid().safeParse(executionId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const execution = await apiRequest(
+    `/executions/${identifier.data}`,
+    executionSchema,
+    {
+      token,
+      signal,
+    },
+  );
+
+  if (execution.id.toLowerCase() !== identifier.data.toLowerCase()) {
+    throw new ApiError("invalid_response");
+  }
+
+  return execution;
+}
+
+export async function getRemediationExecutionForAttempt(
+  token: string,
+  attemptId: string,
+  signal?: AbortSignal,
+): Promise<RemediationExecution> {
+  const identifier = z.uuid().safeParse(attemptId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const execution = await apiRequest(
+    `/remediation-attempts/${identifier.data}/execution`,
+    executionSchema,
+    {
+      token,
+      signal,
+    },
+  );
+
+  if (
+    execution.remediation_attempt_id.toLowerCase() !==
+    identifier.data.toLowerCase()
+  ) {
+    throw new ApiError("invalid_response");
+  }
+
+  return execution;
 }
