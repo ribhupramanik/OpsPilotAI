@@ -252,24 +252,22 @@ function ExecutionAvailability({
   }
 
   if (submission?.status === "success") {
-    const verifiedExecution = executionSchema.safeParse(submission.data);
+    const verifiedExecution = executionSchema.parse(submission.data);
 
-    if (verifiedExecution.success) {
-      return (
-        <div className="space-y-4">
-          <p className="rounded-lg border border-success/20 bg-success/5 p-4 text-sm font-medium text-success">
-            Persisted execution verified.
-          </p>
+    return (
+      <div className="space-y-4">
+        <p className="rounded-lg border border-success/20 bg-success/5 p-4 text-sm font-medium text-success">
+          Persisted execution verified.
+        </p>
 
-          <ExecutionRecord execution={verifiedExecution.data} />
+        <ExecutionRecord execution={verifiedExecution} />
 
-          <p className="text-xs leading-relaxed text-muted">
-            Verification confirms the persisted execution record, not successful
-            remediation.
-          </p>
-        </div>
-      );
-    }
+        <p className="text-xs leading-relaxed text-muted">
+          Verification confirms the persisted execution record, not successful
+          remediation.
+        </p>
+      </div>
+    );
   }
 
   if (submission !== undefined) {
@@ -296,11 +294,7 @@ function ExecutionAvailability({
               <p role="alert" className="text-sm text-danger">
                 Unable to retrieve the persisted execution.
               </p>
-            ) : result.data === null ? (
-              <p className="text-sm text-warning">
-                No persisted execution could be confirmed.
-              </p>
-            ) : result.data !== undefined ? (
+            ) : result.data ? (
               <>
                 <p className="text-sm text-warning">
                   A persisted execution was retrieved. The original submission
@@ -309,7 +303,11 @@ function ExecutionAvailability({
 
                 <ExecutionRecord execution={result.data} />
               </>
-            ) : null}
+            ) : (
+              <p className="text-sm text-warning">
+                No persisted execution could be confirmed.
+              </p>
+            )}
           </>
         )}
 
