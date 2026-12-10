@@ -1963,4 +1963,100 @@ describe("Fingerprint-bound remediation review", () => {
       expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    {
+      scenario: "mismatched approval identifier",
+      overrides: {
+        id: "00000000-0000-4000-8000-000000000001",
+      },
+    },
+    {
+      scenario: "mismatched authorization decision",
+      overrides: {
+        decision: "rejected",
+      },
+    },
+    {
+      scenario: "mismatched decision reason",
+      overrides: {
+        reason: "A different authorization reason.",
+      },
+    },
+  ] as const)(
+    "fails closed when persisted authorization verification detects a $scenario",
+    async ({ overrides }) => {
+      const reason = "Reviewed the supporting operational evidence.";
+
+      const persistedApproval: Approval = {
+        ...approval,
+        decision: "approved",
+        reason,
+        ...overrides,
+      };
+
+      const persistedReview: RemediationReview = {
+        ...review,
+        approval: persistedApproval,
+        approval_matches_current_review: true,
+      };
+
+      getRemediationReviewMock
+        .mockResolvedValueOnce(review)
+        .mockResolvedValueOnce(persistedReview);
+
+      recordRemediationApprovalMock.mockResolvedValue({
+        approval_id: approvalId,
+      });
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      const form = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      await user.click(
+        within(form).getByRole("radio", {
+          name: "Approve",
+        }),
+      );
+
+      await user.type(
+        within(form).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+        reason,
+      );
+
+      await user.click(
+        within(form).getByRole("button", {
+          name: "Record decision",
+        }),
+      );
+
+      expect(
+        await screen.findByText(
+          "Unable to verify the authorization submission.",
+        ),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+    },
+  );
 });

@@ -828,7 +828,9 @@ export default function RemediationReview({
           ))}
         </ReviewSection>
 
-        <AuthorizationDecision review={review} />
+        {submissionStatus !== "error" && (
+          <AuthorizationDecision review={review} />
+        )}
 
         {submissionStatus === "error" && (
           <ReviewSection title="Authorization submission">
