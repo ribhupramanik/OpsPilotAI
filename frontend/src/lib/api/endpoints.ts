@@ -41,6 +41,10 @@ import {
   type ExecutionCreatedResponse,
   executionSchema,
   type RemediationExecution,
+  recoveryHistorySchema,
+  recoveryReconciliationSchema,
+  type RecoveryHistory,
+  type RecoveryReconciliationResponse,
 } from "./schemas";
 
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
@@ -480,4 +484,65 @@ export async function getRemediationExecutionForAttempt(
   }
 
   return execution;
+}
+
+export async function getRemediationRecoveryAttempts(
+  token: string,
+  executionId: string,
+  signal?: AbortSignal,
+): Promise<RecoveryHistory> {
+  const identifier = z.uuid().safeParse(executionId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const attempts = await apiRequest(
+    `/executions/${identifier.data}/recovery-attempts`,
+    recoveryHistorySchema,
+    {
+      token,
+      signal,
+    },
+  );
+
+  if (
+    attempts.some(
+      (attempt) =>
+        attempt.execution_id.toLowerCase() !== identifier.data.toLowerCase(),
+    )
+  ) {
+    throw new ApiError("invalid_response");
+  }
+
+  return attempts;
+}
+export async function reconcileRemediationRecovery(
+  token: string,
+  executionId: string,
+  signal?: AbortSignal,
+): Promise<RecoveryReconciliationResponse> {
+  const identifier = z.uuid().safeParse(executionId);
+
+  if (!identifier.success) {
+    throw new ApiError("invalid_request");
+  }
+
+  const reconciliation = await apiRequest(
+    `/executions/${identifier.data}/recovery/reconcile`,
+    recoveryReconciliationSchema,
+    {
+      method: "POST",
+      token,
+      signal,
+    },
+  );
+
+  if (
+    reconciliation.execution_id.toLowerCase() !== identifier.data.toLowerCase()
+  ) {
+    throw new ApiError("invalid_response");
+  }
+
+  return reconciliation;
 }
