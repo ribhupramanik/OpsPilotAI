@@ -5823,4 +5823,296 @@ describe("Execution results workspace", () => {
 
     expect(createRemediationExecutionMock).not.toHaveBeenCalled();
   });
+
+  it("presents diagnostic-only executions without claiming state-changing recovery", async () => {
+    const diagnosticExecution: RemediationExecution = {
+      ...succeededExecution,
+      approval_id: null,
+      changes_state: false,
+      requires_approval: false,
+      acknowledgement_received_at: null,
+      verification_result: null,
+      plan_snapshot: {
+        ...planned.plan,
+        actions: planned.plan.actions.slice(0, 2),
+        limitations: [],
+      },
+      action_results: succeededExecution.action_results.slice(0, 2),
+    };
+
+    getRemediationExecutionMock.mockResolvedValue(diagnosticExecution);
+
+    renderResult(executionPath);
+
+    await connectOperator();
+
+    const stateChange = await screen.findByRole("region", {
+      name: "State change",
+    });
+
+    expect(stateChange).toHaveTextContent("No");
+
+    expect(
+      screen.getByRole("region", {
+        name: "Approval requirement",
+      }),
+    ).toHaveTextContent("Not required");
+
+    expect(
+      screen.getByRole("region", {
+        name: "Execution metadata",
+      }),
+    ).toHaveTextContent("Not required");
+
+    expect(
+      screen.getByRole("region", {
+        name: "Executed plan snapshot",
+      }),
+    ).toHaveTextContent("No limitations reported.");
+
+    const recovery = screen.getByRole("region", {
+      name: "Recovery verification",
+    });
+
+    expect(recovery).toHaveTextContent(
+      "State-changing recovery verification is not required for this diagnostic-only execution.",
+    );
+
+    expect(recovery).not.toHaveTextContent("Recovery verified.");
+
+    expect(screen.queryByText("Reset demo fault")).not.toBeInTheDocument();
+  });
+
+  it("preserves failed action results and does not claim subsequent actions succeeded", async () => {
+    const partialExecution: RemediationExecution = {
+      ...failedExecution,
+      error_code: "metrics_unavailable",
+      action_results: [
+        recoveringExecution.action_results[0],
+        {
+          action: "inspect_service_metrics",
+          status: "failed",
+          details: {
+            service_name: "demo-api",
+          },
+          error_code: "metrics_unavailable",
+        },
+      ],
+    };
+
+    getRemediationExecutionMock.mockResolvedValue(partialExecution);
+
+    renderResult(executionPath);
+
+    await connectOperator();
+
+    const region = await screen.findByRole("region", {
+      name: "Ordered action results",
+    });
+
+    const actions = within(region).getAllByRole("article");
+
+    expect(actions).toHaveLength(3);
+
+    expect(actions[0]).toHaveTextContent("Succeeded");
+
+    expect(actions[1]).toHaveTextContent("Failed");
+
+    expect(actions[1]).toHaveTextContent("metrics_unavailable");
+
+    expect(actions[2]).toHaveTextContent("Not executed");
+
+    expect(
+      screen.getByRole("region", {
+        name: "Actions succeeded",
+      }),
+    ).toHaveTextContent("1 / 3");
+
+    expect(
+      screen.getByRole("region", {
+        name: "Execution error",
+      }),
+    ).toHaveTextContent("metrics_unavailable");
+
+    expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
+  });
+
+  it("does not interpret an acknowledged indeterminate execution as verified recovery", async () => {
+    getRemediationExecutionMock.mockResolvedValue({
+      ...recoveringExecution,
+      status: "indeterminate",
+      error_code: "recovery_indeterminate",
+      finished_at: finishedAt,
+      verification_result: {
+        status: "indeterminate",
+        evidence: {
+          health_endpoint_ok: false,
+        },
+      },
+    });
+
+    renderResult(executionPath);
+
+    await connectOperator();
+
+    const region = await screen.findByRole("region", {
+      name: "Recovery verification",
+    });
+
+    expect(region).toHaveTextContent("Reset acknowledged.");
+
+    expect(region).toHaveTextContent(
+      "Independent recovery has not been verified.",
+    );
+
+    expect(region).toHaveTextContent("health_endpoint_ok");
+
+    expect(region).not.toHaveTextContent("Recovery verified.");
+
+    expect(
+      screen.getByRole("region", {
+        name: "Execution status",
+      }),
+    ).toHaveTextContent("Indeterminate");
+  });
+
+  it("rejects execution records with inconsistent lifecycle timestamps", async () => {
+    getRemediationExecutionMock.mockResolvedValue({
+      ...pendingExecution,
+      finished_at: finishedAt,
+    });
+
+    renderResult(executionPath);
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Unable to load execution results."),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Execution metadata",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Ordered action results",
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("accepts equivalent execution UUID casing", async () => {
+    getRemediationExecutionMock.mockResolvedValue({
+      ...pendingExecution,
+      id: executionId.toUpperCase(),
+    });
+
+    renderResult(executionPath);
+
+    await connectOperator();
+
+    const region = await screen.findByRole("region", {
+      name: "Execution metadata",
+    });
+
+    expect(region).toHaveTextContent(executionId.toUpperCase());
+
+    expect(
+      screen.getByRole("region", {
+        name: "Execution status",
+      }),
+    ).toHaveTextContent("Pending");
+  });
+
+  it("removes stale execution results during refresh and after a retrieval failure", async () => {
+    let rejectRefresh!: (error: unknown) => void;
+
+    const pendingRefresh = new Promise<RemediationExecution>((_, reject) => {
+      rejectRefresh = reject;
+    });
+
+    getRemediationExecutionMock
+      .mockResolvedValueOnce(succeededExecution)
+      .mockReturnValueOnce(pendingRefresh);
+
+    renderResult(executionPath);
+
+    const user = await connectOperator();
+
+    expect(await screen.findByText("Recovery verified.")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Refresh execution",
+      }),
+    );
+
+    expect(
+      await screen.findByText("Loading execution results..."),
+    ).toBeInTheDocument();
+
+    expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectRefresh(new ApiError("http_error", 503));
+    });
+
+    expect(
+      await screen.findByText("Unable to load execution results."),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Execution metadata",
+      }),
+    ).not.toBeInTheDocument();
+
+    getRemediationExecutionMock.mockResolvedValueOnce(succeededExecution);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Retry",
+      }),
+    );
+
+    expect(await screen.findByText("Recovery verified.")).toBeInTheDocument();
+
+    expect(getRemediationExecutionMock).toHaveBeenCalledTimes(3);
+
+    expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+  });
+
+  it("removes previously retrieved execution evidence after operator disconnection", async () => {
+    getRemediationExecutionMock.mockResolvedValue(succeededExecution);
+
+    renderResult(executionPath);
+
+    const user = await connectOperator();
+
+    expect(await screen.findByText("Recovery verified.")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Disconnect",
+      }),
+    );
+
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Execution metadata",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Ordered action results",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
+  });
 });
