@@ -599,11 +599,7 @@ export type RemediationListResponse = z.infer<
   typeof remediationListResponseSchema
 >;
 
-
-export const approvalDecisionSchema = z.enum([
-  "approved",
-  "rejected",
-]);
+export const approvalDecisionSchema = z.enum(["approved", "rejected"]);
 
 export const reviewFingerprintSchema = z
   .string()
@@ -657,18 +653,15 @@ export const remediationReviewSchema = z
       }
 
       const availableReferences = new Set(
-        investigation.evidence.map(
-          (evidence) => evidence.evidence_id,
-        ),
+        investigation.evidence.map((evidence) => evidence.evidence_id),
       );
 
       return attempt.plan.actions.every(
         (action) =>
           action.target_service ===
             investigation.incident_context.service_name &&
-          action.evidence_ids.every(
-            (identifier) =>
-              availableReferences.has(identifier),
+          action.evidence_ids.every((identifier) =>
+            availableReferences.has(identifier),
           ),
       );
     },
@@ -691,13 +684,9 @@ export const remediationReviewSchema = z
       }
 
       const matchesCurrentReview =
-        review.approval.review_fingerprint ===
-        review.review_fingerprint;
+        review.approval.review_fingerprint === review.review_fingerprint;
 
-      return (
-        review.approval_matches_current_review ===
-        matchesCurrentReview
-      );
+      return review.approval_matches_current_review === matchesCurrentReview;
     },
     {
       message: "Inconsistent persisted approval metadata",
@@ -705,22 +694,58 @@ export const remediationReviewSchema = z
     },
   );
 
-export type ApprovalDecision = z.infer<
-  typeof approvalDecisionSchema
->;
+export type ApprovalDecision = z.infer<typeof approvalDecisionSchema>;
 
-export type ApprovalRequest = z.infer<
-  typeof approvalRequestSchema
->;
+export type ApprovalRequest = z.infer<typeof approvalRequestSchema>;
 
-export type ApprovalCreatedResponse = z.infer<
-  typeof approvalCreatedSchema
->;
+export type ApprovalCreatedResponse = z.infer<typeof approvalCreatedSchema>;
 
-export type Approval = z.infer<
-  typeof approvalSchema
->;
+export type Approval = z.infer<typeof approvalSchema>;
 
-export type RemediationReview = z.infer<
-  typeof remediationReviewSchema
->;
+export type RemediationReview = z.infer<typeof remediationReviewSchema>;
+
+export const executionRequestSchema = z.strictObject({
+  review_fingerprint: reviewFingerprintSchema,
+});
+
+export const executionCreatedSchema = z.object({
+  execution_id: z.uuid(),
+});
+
+export type ExecutionRequest = z.infer<typeof executionRequestSchema>;
+
+export type ExecutionCreatedResponse = z.infer<typeof executionCreatedSchema>;
+
+export const executionStatusSchema = z.enum([
+  "pending",
+  "running",
+  "pending_recovery",
+  "succeeded",
+  "failed",
+  "blocked",
+  "indeterminate",
+]);
+
+const executionJsonObjectSchema = z.record(z.string(), z.json());
+
+export const executionSchema = z.object({
+  id: z.uuid(),
+  remediation_attempt_id: z.uuid(),
+  approval_id: z.uuid().nullable(),
+  operator_id: z.string().trim().min(1).max(255),
+  status: executionStatusSchema,
+  plan_snapshot: executionJsonObjectSchema,
+  changes_state: z.boolean(),
+  requires_approval: z.boolean(),
+  action_results: z.array(executionJsonObjectSchema),
+  verification_result: executionJsonObjectSchema.nullable(),
+  error_code: z.string().trim().min(1).max(50).nullable(),
+  created_at: timestampSchema,
+  started_at: timestampSchema.nullable(),
+  acknowledgement_received_at: timestampSchema.nullable(),
+  finished_at: timestampSchema.nullable(),
+});
+
+export type ExecutionStatus = z.infer<typeof executionStatusSchema>;
+
+export type RemediationExecution = z.infer<typeof executionSchema>;
