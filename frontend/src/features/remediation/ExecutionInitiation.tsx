@@ -17,6 +17,7 @@ import {
   type RemediationExecution,
   type RemediationReview,
 } from "../../lib/api/schemas";
+import { Link } from "react-router-dom";
 
 type ExecutionInitiationProps = {
   token: string;
@@ -62,19 +63,28 @@ function ExecutionConfirmation({ onExecute }: { onExecute: () => void }) {
 
 function ExecutionRecord({ execution }: { execution: RemediationExecution }) {
   return (
-    <dl className="space-y-3 rounded-lg border border-border bg-background p-4">
-      <div>
-        <dt className="text-xs text-muted">Execution identifier</dt>
+    <div className="space-y-4">
+      <dl className="space-y-3 rounded-lg border border-border bg-background p-4">
+        <div>
+          <dt className="text-xs text-muted">Execution identifier</dt>
 
-        <dd className="mt-1 break-all font-mono text-sm">{execution.id}</dd>
-      </div>
+          <dd className="mt-1 break-all font-mono text-sm">{execution.id}</dd>
+        </div>
 
-      <div>
-        <dt className="text-xs text-muted">Execution status</dt>
+        <div>
+          <dt className="text-xs text-muted">Execution status</dt>
 
-        <dd className="mt-1 text-sm font-medium">{execution.status}</dd>
-      </div>
-    </dl>
+          <dd className="mt-1 text-sm font-medium">{execution.status}</dd>
+        </div>
+      </dl>
+
+      <Link
+        to={`/executions/${execution.id}`}
+        className="inline-flex rounded-lg border border-border bg-background px-4 py-2 text-sm font-medium text-accent hover:border-accent"
+      >
+        View execution results
+      </Link>
+    </div>
   );
 }
 

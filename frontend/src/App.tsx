@@ -10,6 +10,7 @@ import WorkspacePage from "./pages/WorkspacePage";
 import { OperatorSessionProvider } from "./features/auth/OperatorSessionProvider";
 import InvestigationsPage from "./pages/InvestigationsPage";
 import RemediationReviewPage from "./pages/RemediationReviewPage";
+import ExecutionResultPage from "./pages/ExecutionResultPage";
 
 export default function App() {
   return (
@@ -42,6 +43,11 @@ export default function App() {
           <Route
             path="remediation/:attemptId/review"
             element={<RemediationReviewPage />}
+          />
+
+          <Route
+            path="executions/:executionId"
+            element={<ExecutionResultPage />}
           />
 
           <Route
