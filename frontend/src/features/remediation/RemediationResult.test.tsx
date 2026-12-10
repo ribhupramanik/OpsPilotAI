@@ -3582,12 +3582,448 @@ describe("Fingerprint-bound remediation review", () => {
     expect(getRemediationReviewMock).toHaveBeenCalledTimes(6);
   });
 
+  it.each(["pending POST", "pending verification GET"] as const)(
+    "cancels authorization operations on operator disconnection: %s",
+    async (phase) => {
+      const reason = "Reviewed the supporting operational evidence.";
+
+      const persistedReview: RemediationReview = {
+        ...review,
+        approval: {
+          ...approval,
+          decision: "approved",
+          reason,
+        },
+        approval_matches_current_review: true,
+      };
+
+      let resolveSubmission!: (value: { approval_id: string }) => void;
+
+      const pendingSubmission = new Promise<{
+        approval_id: string;
+      }>((resolve) => {
+        resolveSubmission = resolve;
+      });
+
+      let resolveVerification!: (value: RemediationReview) => void;
+
+      const pendingVerification = new Promise<RemediationReview>((resolve) => {
+        resolveVerification = resolve;
+      });
+
+      getRemediationReviewMock.mockResolvedValueOnce(review);
+
+      if (phase === "pending POST") {
+        recordRemediationApprovalMock.mockReturnValueOnce(pendingSubmission);
+      } else {
+        recordRemediationApprovalMock.mockResolvedValueOnce({
+          approval_id: approvalId,
+        });
+
+        getRemediationReviewMock.mockReturnValueOnce(pendingVerification);
+      }
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      const form = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      await user.click(
+        within(form).getByRole("radio", {
+          name: "Approve",
+        }),
+      );
+
+      await user.type(
+        within(form).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+        reason,
+      );
+
+      await user.click(
+        within(form).getByRole("button", {
+          name: "Record decision",
+        }),
+      );
+
+      await waitFor(() => {
+        expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+      });
+
+      expect(
+        await screen.findByText(
+          "Recording and verifying authorization decision...",
+        ),
+      ).toBeInTheDocument();
+
+      const submissionSignal = recordRemediationApprovalMock.mock.calls[0][3]!;
+
+      expect(submissionSignal.aborted).toBe(false);
+
+      if (phase === "pending verification GET") {
+        await waitFor(() => {
+          expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+        });
+      }
+
+      const verificationSignal =
+        phase === "pending verification GET"
+          ? getRemediationReviewMock.mock.calls[1][2]!
+          : null;
+
+      if (verificationSignal !== null) {
+        expect(verificationSignal.aborted).toBe(false);
+      }
+
+      await user.click(
+        screen.getByRole("button", {
+          name: /disconnect/i,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(submissionSignal.aborted).toBe(true);
+      });
+
+      if (verificationSignal !== null) {
+        await waitFor(() => {
+          expect(verificationSignal.aborted).toBe(true);
+        });
+      }
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      await act(async () => {
+        if (phase === "pending POST") {
+          resolveSubmission({
+            approval_id: approvalId,
+          });
+
+          await pendingSubmission;
+        } else {
+          resolveVerification(persistedReview);
+
+          await pendingVerification;
+        }
+      });
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+
+      expect(screen.queryByText(reason)).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Recording and verifying authorization decision..."),
+      ).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(
+        phase === "pending POST" ? 1 : 2,
+      );
+    },
+  );
+
+  it.each(["authorization POST", "verification GET"] as const)(
+    "invalidates the operator session after unauthorized authorization operations: %s",
+    async (phase) => {
+      const reason = "Reviewed the supporting operational evidence.";
+
+      getRemediationReviewMock.mockResolvedValueOnce(review);
+
+      if (phase === "authorization POST") {
+        recordRemediationApprovalMock.mockRejectedValueOnce(
+          new ApiError("http_error", 401),
+        );
+      } else {
+        recordRemediationApprovalMock.mockResolvedValueOnce({
+          approval_id: approvalId,
+        });
+
+        getRemediationReviewMock.mockRejectedValueOnce(
+          new ApiError("http_error", 401),
+        );
+      }
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      const form = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      await user.click(
+        within(form).getByRole("radio", {
+          name: "Approve",
+        }),
+      );
+
+      await user.type(
+        within(form).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+        reason,
+      );
+
+      await user.click(
+        within(form).getByRole("button", {
+          name: "Record decision",
+        }),
+      );
+
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("button", {
+            name: /disconnect/i,
+          }),
+        ).not.toBeInTheDocument();
+      });
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+
+      expect(screen.queryByText(reason)).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Recording and verifying authorization decision..."),
+      ).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock.mock.calls[0][3]!.aborted).toBe(
+        true,
+      );
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(
+        phase === "authorization POST" ? 1 : 2,
+      );
+    },
+  );
+
   it.each([
-  "pending POST",
-  "pending verification GET",
-] as const)(
-  "cancels authorization operations on operator disconnection: %s",
-  async (phase) => {
+    "uncertain submission recovery",
+    "conflict reconciliation",
+  ] as const)(
+    "isolates cancelled authorization recovery from a newly connected session: %s",
+    async (phase) => {
+      const originalReason = "Reviewed the original operational evidence.";
+
+      const persistedReason =
+        "Authorization from the previous operator session.";
+
+      const persistedReview: RemediationReview = {
+        ...review,
+        approval: {
+          ...approval,
+          decision: "approved",
+          reason: persistedReason,
+        },
+        approval_matches_current_review: true,
+      };
+
+      const freshReview: RemediationReview = {
+        ...review,
+        review_fingerprint: previousReviewFingerprint,
+      };
+
+      let resolveRecovery!: (value: RemediationReview) => void;
+
+      const pendingRecovery = new Promise<RemediationReview>((resolve) => {
+        resolveRecovery = resolve;
+      });
+
+      recordRemediationApprovalMock.mockRejectedValueOnce(
+        phase === "conflict reconciliation"
+          ? new ApiError("http_error", 409)
+          : new Error("Sensitive authorization transport failure"),
+      );
+
+      getRemediationReviewMock
+        .mockResolvedValueOnce(review)
+        .mockReturnValueOnce(pendingRecovery)
+        .mockResolvedValueOnce(freshReview);
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      const form = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      await user.click(
+        within(form).getByRole("radio", {
+          name: "Approve",
+        }),
+      );
+
+      await user.type(
+        within(form).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+        originalReason,
+      );
+
+      await user.click(
+        within(form).getByRole("button", {
+          name: "Record decision",
+        }),
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        phase === "conflict reconciliation"
+          ? "Authorization conflict. Refresh the review before continuing."
+          : "Unable to verify the authorization submission.",
+      );
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Refresh review",
+        }),
+      );
+
+      await waitFor(() => {
+        expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+      });
+
+      expect(
+        await screen.findByText("Loading remediation review..."),
+      ).toBeInTheDocument();
+
+      const recoverySignal = getRemediationReviewMock.mock.calls[1][2]!;
+
+      expect(recoverySignal.aborted).toBe(false);
+
+      await user.click(
+        screen.getByRole("button", {
+          name: /disconnect/i,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(recoverySignal.aborted).toBe(true);
+      });
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      await connectOperator();
+
+      const freshForm = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      expect(screen.getByText(previousReviewFingerprint)).toBeInTheDocument();
+
+      expect(
+        within(freshForm).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+      ).toHaveValue("");
+
+      expect(
+        within(freshForm).getByRole("button", {
+          name: "Record decision",
+        }),
+      ).toBeDisabled();
+
+      await act(async () => {
+        resolveRecovery(persistedReview);
+
+        await pendingRecovery;
+      });
+
+      const currentForm = screen.getByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      expect(
+        within(currentForm).getByRole("radio", {
+          name: "Approve",
+        }),
+      ).not.toBeChecked();
+
+      expect(
+        within(currentForm).getByRole("radio", {
+          name: "Reject",
+        }),
+      ).not.toBeChecked();
+
+      expect(
+        within(currentForm).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+      ).toHaveValue("");
+
+      expect(
+        within(currentForm).getByRole("button", {
+          name: "Record decision",
+        }),
+      ).toBeDisabled();
+
+      expect(screen.getByText(previousReviewFingerprint)).toBeInTheDocument();
+
+      expect(screen.queryByText(reviewFingerprint)).not.toBeInTheDocument();
+
+      expect(screen.queryByText(persistedReason)).not.toBeInTheDocument();
+
+      expect(screen.queryByText(originalReason)).not.toBeInTheDocument();
+
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("blocks synchronous duplicate authorization events before the next render", async () => {
     const reason = "Reviewed the supporting operational evidence.";
 
     const persistedReview: RemediationReview = {
@@ -3600,9 +4036,7 @@ describe("Fingerprint-bound remediation review", () => {
       approval_matches_current_review: true,
     };
 
-    let resolveSubmission!: (value: {
-      approval_id: string;
-    }) => void;
+    let resolveSubmission!: (value: { approval_id: string }) => void;
 
     const pendingSubmission = new Promise<{
       approval_id: string;
@@ -3610,29 +4044,11 @@ describe("Fingerprint-bound remediation review", () => {
       resolveSubmission = resolve;
     });
 
-    let resolveVerification!: (value: RemediationReview) => void;
+    recordRemediationApprovalMock.mockReturnValueOnce(pendingSubmission);
 
-    const pendingVerification = new Promise<RemediationReview>(
-      (resolve) => {
-        resolveVerification = resolve;
-      },
-    );
-
-    getRemediationReviewMock.mockResolvedValueOnce(review);
-
-    if (phase === "pending POST") {
-      recordRemediationApprovalMock.mockReturnValueOnce(
-        pendingSubmission,
-      );
-    } else {
-      recordRemediationApprovalMock.mockResolvedValueOnce({
-        approval_id: approvalId,
-      });
-
-      getRemediationReviewMock.mockReturnValueOnce(
-        pendingVerification,
-      );
-    }
+    getRemediationReviewMock
+      .mockResolvedValueOnce(review)
+      .mockResolvedValueOnce(persistedReview);
 
     renderResult(reviewPath);
 
@@ -3655,11 +4071,16 @@ describe("Fingerprint-bound remediation review", () => {
       reason,
     );
 
-    await user.click(
-      within(form).getByRole("button", {
-        name: "Record decision",
-      }),
-    );
+    const button = within(form).getByRole("button", {
+      name: "Record decision",
+    });
+
+    expect(button).toBeEnabled();
+
+    act(() => {
+      button.click();
+      button.click();
+    });
 
     await waitFor(() => {
       expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
@@ -3671,41 +4092,94 @@ describe("Fingerprint-bound remediation review", () => {
       ),
     ).toBeInTheDocument();
 
-    const submissionSignal =
-      recordRemediationApprovalMock.mock.calls[0][3]!;
+    expect(getRemediationReviewMock).toHaveBeenCalledTimes(1);
 
-    expect(submissionSignal.aborted).toBe(false);
-
-    if (phase === "pending verification GET") {
-      await waitFor(() => {
-        expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveSubmission({
+        approval_id: approvalId,
       });
-    }
 
-    const verificationSignal =
-      phase === "pending verification GET"
-        ? getRemediationReviewMock.mock.calls[1][2]!
-        : null;
+      await pendingSubmission;
+    });
 
-    if (verificationSignal !== null) {
-      expect(verificationSignal.aborted).toBe(false);
-    }
+    const region = await screen.findByRole("region", {
+      name: "Authorization decision",
+    });
+
+    expect(within(region).getByText("Approved")).toBeInTheDocument();
+
+    expect(region).toHaveTextContent("Decision matches the current review.");
+
+    expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+    expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains conflict protection when the refreshed fingerprint version is incompatible", async () => {
+    const incompatibleReview = {
+      ...review,
+      review_fingerprint: previousReviewFingerprint,
+      fingerprint_version: 2,
+    } as unknown as RemediationReview;
+
+    const compatibleReview: RemediationReview = {
+      ...review,
+      review_fingerprint: previousReviewFingerprint,
+    };
+
+    recordRemediationApprovalMock.mockRejectedValueOnce(
+      new ApiError("http_error", 409),
+    );
+
+    getRemediationReviewMock
+      .mockResolvedValueOnce(review)
+      .mockResolvedValueOnce(incompatibleReview)
+      .mockResolvedValueOnce(compatibleReview);
+
+    renderResult(reviewPath);
+
+    const user = await connectOperator();
+
+    const form = await screen.findByRole("region", {
+      name: "Record authorization decision",
+    });
+
+    await user.click(
+      within(form).getByRole("radio", {
+        name: "Approve",
+      }),
+    );
+
+    await user.type(
+      within(form).getByRole("textbox", {
+        name: "Decision reason",
+      }),
+      "Reviewed the supporting operational evidence.",
+    );
+
+    await user.click(
+      within(form).getByRole("button", {
+        name: "Record decision",
+      }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Authorization conflict. Refresh the review before continuing.",
+    );
 
     await user.click(
       screen.getByRole("button", {
-        name: /disconnect/i,
+        name: "Refresh review",
       }),
     );
 
     await waitFor(() => {
-      expect(submissionSignal.aborted).toBe(true);
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
     });
 
-    if (verificationSignal !== null) {
-      await waitFor(() => {
-        expect(verificationSignal.aborted).toBe(true);
-      });
-    }
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Authorization conflict. Refresh the review before continuing.",
+    );
 
     expect(
       screen.queryByRole("region", {
@@ -3717,53 +4191,34 @@ describe("Fingerprint-bound remediation review", () => {
       screen.queryByRole("region", {
         name: "Record authorization decision",
       }),
-    ).not.toBeInTheDocument();
-
-    await act(async () => {
-      if (phase === "pending POST") {
-        resolveSubmission({
-          approval_id: approvalId,
-        });
-
-        await pendingSubmission;
-      } else {
-        resolveVerification(persistedReview);
-
-        await pendingVerification;
-      }
-    });
-
-    expect(
-      screen.queryByRole("region", {
-        name: "Authorization decision",
-      }),
-    ).not.toBeInTheDocument();
-
-    expect(
-      screen.queryByRole("region", {
-        name: "Record authorization decision",
-      }),
-    ).not.toBeInTheDocument();
-
-    expect(
-      screen.queryByText(reviewFingerprint),
-    ).not.toBeInTheDocument();
-
-    expect(
-      screen.queryByText(reason),
-    ).not.toBeInTheDocument();
-
-    expect(
-      screen.queryByText(
-        "Recording and verifying authorization decision...",
-      ),
     ).not.toBeInTheDocument();
 
     expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
 
-    expect(getRemediationReviewMock).toHaveBeenCalledTimes(
-      phase === "pending POST" ? 1 : 2,
+    await user.click(
+      screen.getByRole("button", {
+        name: "Refresh review",
+      }),
     );
-  },
-);
+
+    const refreshedForm = await screen.findByRole("region", {
+      name: "Record authorization decision",
+    });
+
+    expect(
+      within(refreshedForm).getByRole("button", {
+        name: "Record decision",
+      }),
+    ).toBeDisabled();
+
+    expect(
+      within(refreshedForm).getByRole("textbox", {
+        name: "Decision reason",
+      }),
+    ).toHaveValue("");
+
+    expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+    expect(getRemediationReviewMock).toHaveBeenCalledTimes(3);
+  });
 });

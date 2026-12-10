@@ -34,12 +34,18 @@ type RemediationReviewProps = {
 };
 
 class AuthorizationConflict extends Error {
+  readonly reviewFingerprint: string;
+  readonly fingerprintVersion: Review["fingerprint_version"];
+
   constructor(
-    readonly reviewFingerprint: string,
-    readonly fingerprintVersion: Review["fingerprint_version"],
+    reviewFingerprint: string,
+    fingerprintVersion: Review["fingerprint_version"],
   ) {
     super("Authorization conflict");
+
     this.name = "AuthorizationConflict";
+    this.reviewFingerprint = reviewFingerprint;
+    this.fingerprintVersion = fingerprintVersion;
   }
 }
 
