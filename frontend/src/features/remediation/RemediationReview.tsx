@@ -234,11 +234,11 @@ function AuthorizationForm({
       <button
         type="button"
         disabled={!validation.success}
-        onClick={() => {
-          if (validation.success) {
-            onRecordDecision(validation.data);
-          }
-        }}
+        onClick={
+          validation.success
+            ? () => onRecordDecision(validation.data)
+            : undefined
+        }
         className="rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-background transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
       >
         Record decision
@@ -519,6 +519,13 @@ export default function RemediationReview({
       return;
     }
 
+    if (
+      conflict !== null &&
+      refreshed.data?.fingerprint_version !== conflict.fingerprintVersion
+    ) {
+      return;
+    }
+
     const validation = remediationReviewSchema.safeParse(refreshed.data);
 
     if (!validation.success) {
@@ -542,9 +549,6 @@ export default function RemediationReview({
       return;
     }
 
-    if (refreshedReview.fingerprint_version !== conflict.fingerprintVersion) {
-      return;
-    }
 
     const canReconcile =
       refreshedReview.approval !== null ||
