@@ -728,23 +728,143 @@ export const executionStatusSchema = z.enum([
 
 const executionJsonObjectSchema = z.record(z.string(), z.json());
 
-export const executionSchema = z.object({
-  id: z.uuid(),
-  remediation_attempt_id: z.uuid(),
-  approval_id: z.uuid().nullable(),
-  operator_id: z.string().trim().min(1).max(255),
-  status: executionStatusSchema,
-  plan_snapshot: executionJsonObjectSchema,
-  changes_state: z.boolean(),
-  requires_approval: z.boolean(),
-  action_results: z.array(executionJsonObjectSchema),
-  verification_result: executionJsonObjectSchema.nullable(),
-  error_code: z.string().trim().min(1).max(50).nullable(),
-  created_at: timestampSchema,
-  started_at: timestampSchema.nullable(),
-  acknowledgement_received_at: timestampSchema.nullable(),
-  finished_at: timestampSchema.nullable(),
-});
+export const executionSchema = z
+  .object({
+    id: z.uuid(),
+    remediation_attempt_id: z.uuid(),
+    approval_id: z.uuid().nullable(),
+    operator_id: z.string().trim().min(1).max(255),
+    status: executionStatusSchema,
+    plan_snapshot: executionJsonObjectSchema,
+    changes_state: z.boolean(),
+    requires_approval: z.boolean(),
+    action_results: z.array(executionJsonObjectSchema),
+    verification_result: executionJsonObjectSchema.nullable(),
+    error_code: z.string().trim().min(1).max(50).nullable(),
+    created_at: timestampSchema,
+    started_at: timestampSchema.nullable(),
+    acknowledgement_received_at: timestampSchema.nullable(),
+    finished_at: timestampSchema.nullable(),
+  })
+  .superRefine((execution, context) => {
+    const terminal = [
+      "succeeded",
+      "failed",
+      "blocked",
+      "indeterminate",
+    ].includes(execution.status);
+
+    const requiresError = ["failed", "blocked", "indeterminate"].includes(
+      execution.status,
+    );
+
+    if (execution.status === "pending" && execution.started_at !== null) {
+      context.addIssue({
+        code: "custom",
+        path: ["started_at"],
+        message: "Pending execution cannot have started.",
+      });
+    }
+
+    if (
+      execution.status !== "pending" &&
+      execution.status !== "blocked" &&
+      execution.started_at === null
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["started_at"],
+        message: "Execution requires a start timestamp.",
+      });
+    }
+
+    if (terminal !== (execution.finished_at !== null)) {
+      context.addIssue({
+        code: "custom",
+        path: ["finished_at"],
+        message: "Finish timestamp is inconsistent with execution status.",
+      });
+    }
+
+    if (requiresError !== (execution.error_code !== null)) {
+      context.addIssue({
+        code: "custom",
+        path: ["error_code"],
+        message: "Error code is inconsistent with execution status.",
+      });
+    }
+
+    const createdAt = Date.parse(execution.created_at);
+
+    if (
+      execution.started_at !== null &&
+      Date.parse(execution.started_at) < createdAt
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["started_at"],
+        message: "Execution cannot start before creation.",
+      });
+    }
+
+    if (execution.finished_at !== null) {
+      const finishedAt = Date.parse(execution.finished_at);
+
+      if (finishedAt < createdAt) {
+        context.addIssue({
+          code: "custom",
+          path: ["finished_at"],
+          message: "Execution cannot finish before creation.",
+        });
+      }
+
+      if (
+        execution.started_at !== null &&
+        finishedAt < Date.parse(execution.started_at)
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["finished_at"],
+          message: "Execution cannot finish before starting.",
+        });
+      }
+    }
+
+    if (execution.changes_state && !execution.requires_approval) {
+      context.addIssue({
+        code: "custom",
+        path: ["requires_approval"],
+        message: "State-changing execution requires approval.",
+      });
+    }
+
+    if (execution.requires_approval !== (execution.approval_id !== null)) {
+      context.addIssue({
+        code: "custom",
+        path: ["approval_id"],
+        message:
+          "Approval identifier is inconsistent with approval requirements.",
+      });
+    }
+
+    if (execution.status === "pending") {
+      if (execution.action_results.length !== 0) {
+        context.addIssue({
+          code: "custom",
+          path: ["action_results"],
+          message: "Pending execution cannot contain action results.",
+        });
+      }
+
+      if (execution.verification_result !== null) {
+        context.addIssue({
+          code: "custom",
+          path: ["verification_result"],
+          message: "Pending execution cannot contain verification results.",
+        });
+      }
+    }
+  });
 
 export type ExecutionStatus = z.infer<typeof executionStatusSchema>;
 

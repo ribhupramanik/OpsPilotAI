@@ -440,3 +440,316 @@ describe.each([
     });
   },
 );
+
+describe("Persisted execution consistency", () => {
+  const runningExecution = {
+    ...pendingExecution,
+    status: "running",
+    started_at: startedAt,
+  };
+
+  const failedExecution = {
+    ...runningExecution,
+    status: "failed",
+    finished_at: finishedAt,
+    error_code: "diagnostic_failed",
+  };
+
+  const blockedBeforeStart = {
+    ...pendingExecution,
+    status: "blocked",
+    finished_at: finishedAt,
+    error_code: "execution_blocked",
+  };
+
+  const blockedAfterStart = {
+    ...blockedBeforeStart,
+    started_at: startedAt,
+  };
+
+  const indeterminateExecution = {
+    ...runningExecution,
+    status: "indeterminate",
+    finished_at: finishedAt,
+    error_code: "execution_indeterminate",
+  };
+
+  const approvalRequiredExecution = {
+    ...pendingExecution,
+    approval_id: approvalId,
+    changes_state: true,
+    requires_approval: true,
+    plan_snapshot: {
+      ...pendingExecution.plan_snapshot,
+      actions: [
+        ...pendingExecution.plan_snapshot.actions,
+        {
+          action: "inspect_service_metrics",
+          target_service: "demo-api",
+          reason: "Inspect operational service metrics.",
+          evidence_ids: ["E1"],
+        },
+        {
+          action: "reset_demo_fault",
+          target_service: "demo-api",
+          reason: "Recover the sandbox service.",
+          evidence_ids: ["E1"],
+        },
+      ],
+    },
+  };
+
+  const pendingRecoveryExecution = {
+    ...approvalRequiredExecution,
+    status: "pending_recovery",
+    started_at: startedAt,
+    acknowledgement_received_at: "2026-12-10T05:30:02Z",
+  };
+
+  it.each([
+    ["pending", pendingExecution],
+    ["running", runningExecution],
+    ["succeeded", succeededExecution],
+    ["failed", failedExecution],
+    ["blocked before starting", blockedBeforeStart],
+    ["blocked after starting", blockedAfterStart],
+    ["indeterminate", indeterminateExecution],
+    ["approval-required pending", approvalRequiredExecution],
+    ["pending recovery", pendingRecoveryExecution],
+    [
+      "equal execution timestamps",
+      {
+        ...succeededExecution,
+        started_at: createdAt,
+        finished_at: createdAt,
+      },
+    ],
+  ] as const)(
+    "accepts valid execution lifecycle metadata: %s",
+    async (_scenario, execution) => {
+      respond(execution);
+
+      await expect(
+        getRemediationExecution(token, executionId),
+      ).resolves.toEqual(execution);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    [
+      "pending execution with start timestamp",
+      {
+        ...pendingExecution,
+        started_at: startedAt,
+      },
+    ],
+    [
+      "pending execution with finish timestamp",
+      {
+        ...pendingExecution,
+        finished_at: finishedAt,
+      },
+    ],
+    [
+      "running execution without start timestamp",
+      {
+        ...runningExecution,
+        started_at: null,
+      },
+    ],
+    [
+      "running execution with finish timestamp",
+      {
+        ...runningExecution,
+        finished_at: finishedAt,
+      },
+    ],
+    [
+      "pending recovery without start timestamp",
+      {
+        ...pendingRecoveryExecution,
+        started_at: null,
+      },
+    ],
+    [
+      "pending recovery with finish timestamp",
+      {
+        ...pendingRecoveryExecution,
+        finished_at: finishedAt,
+      },
+    ],
+    [
+      "successful execution without start timestamp",
+      {
+        ...succeededExecution,
+        started_at: null,
+      },
+    ],
+    [
+      "successful execution without finish timestamp",
+      {
+        ...succeededExecution,
+        finished_at: null,
+      },
+    ],
+    [
+      "failed execution without start timestamp",
+      {
+        ...failedExecution,
+        started_at: null,
+      },
+    ],
+    [
+      "failed execution without finish timestamp",
+      {
+        ...failedExecution,
+        finished_at: null,
+      },
+    ],
+    [
+      "indeterminate execution without start timestamp",
+      {
+        ...indeterminateExecution,
+        started_at: null,
+      },
+    ],
+    [
+      "indeterminate execution without finish timestamp",
+      {
+        ...indeterminateExecution,
+        finished_at: null,
+      },
+    ],
+    [
+      "blocked execution without finish timestamp",
+      {
+        ...blockedBeforeStart,
+        finished_at: null,
+      },
+    ],
+    [
+      "execution starting before creation",
+      {
+        ...runningExecution,
+        started_at: "2026-12-10T05:29:59Z",
+      },
+    ],
+    [
+      "execution finishing before creation",
+      {
+        ...blockedBeforeStart,
+        finished_at: "2026-12-10T05:29:59Z",
+      },
+    ],
+    [
+      "execution finishing before starting",
+      {
+        ...succeededExecution,
+        started_at: finishedAt,
+        finished_at: startedAt,
+      },
+    ],
+    [
+      "pending execution with terminal error",
+      {
+        ...pendingExecution,
+        error_code: "unexpected_error",
+      },
+    ],
+    [
+      "running execution with terminal error",
+      {
+        ...runningExecution,
+        error_code: "unexpected_error",
+      },
+    ],
+    [
+      "pending recovery with terminal error",
+      {
+        ...pendingRecoveryExecution,
+        error_code: "unexpected_error",
+      },
+    ],
+    [
+      "successful execution with terminal error",
+      {
+        ...succeededExecution,
+        error_code: "unexpected_error",
+      },
+    ],
+    [
+      "failed execution without error code",
+      {
+        ...failedExecution,
+        error_code: null,
+      },
+    ],
+    [
+      "blocked execution without error code",
+      {
+        ...blockedBeforeStart,
+        error_code: null,
+      },
+    ],
+    [
+      "indeterminate execution without error code",
+      {
+        ...indeterminateExecution,
+        error_code: null,
+      },
+    ],
+    [
+      "state-changing execution without approval requirement",
+      {
+        ...approvalRequiredExecution,
+        requires_approval: false,
+        approval_id: null,
+      },
+    ],
+    [
+      "approval-required execution without approval identifier",
+      {
+        ...approvalRequiredExecution,
+        approval_id: null,
+      },
+    ],
+    [
+      "execution containing an unnecessary approval identifier",
+      {
+        ...pendingExecution,
+        approval_id: approvalId,
+      },
+    ],
+    [
+      "pending execution containing action results",
+      {
+        ...pendingExecution,
+        action_results: succeededExecution.action_results,
+      },
+    ],
+    [
+      "pending execution containing verification results",
+      {
+        ...pendingExecution,
+        verification_result: {
+          status: "verified",
+        },
+      },
+    ],
+  ] as const)(
+    "rejects inconsistent execution lifecycle metadata: %s",
+    async (_scenario, execution) => {
+      respond(execution);
+
+      await expect(
+        getRemediationExecution(token, executionId),
+      ).rejects.toMatchObject({
+        code: "invalid_response",
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+});
