@@ -14,6 +14,7 @@ import {
   executionSchema,
   type RemediationExecution,
 } from "../../lib/api/schemas";
+import ExecutionRecovery from "./ExecutionRecovery";
 
 type ExecutionResultProps = {
   token: string;
@@ -496,9 +497,12 @@ export default function ExecutionResult({
 
       <RecoveryVerification execution={execution} />
 
+      <ExecutionRecovery token={token} execution={execution} />
+
       <p className="text-xs leading-relaxed text-muted">
-        This workspace is read-only. Refreshing execution results does not
-        submit or repeat remediation.
+        Refreshing execution results and recovery history does not submit or
+        repeat remediation. Recovery reconciliation requires explicit operator
+        interaction.
       </p>
     </div>
   );

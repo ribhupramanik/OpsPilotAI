@@ -22,6 +22,8 @@ import {
   getRemediationExecutionForAttempt,
   createRemediationExecution,
   getRemediationExecution,
+  getRemediationRecoveryAttempts,
+  reconcileRemediationRecovery,
 } from "../../lib/api/endpoints";
 import type {
   Investigation,
@@ -43,12 +45,22 @@ vi.mock("../../lib/api/endpoints", () => ({
   getRemediationExecutionForAttempt: vi.fn(),
   createRemediationExecution: vi.fn(),
   getRemediationExecution: vi.fn(),
+  getRemediationRecoveryAttempts: vi.fn(),
+  reconcileRemediationRecovery: vi.fn(),
 }));
 
 const getRemediationExecutionMock = vi.mocked(getRemediationExecution);
 
 const getRemediationExecutionForAttemptMock = vi.mocked(
   getRemediationExecutionForAttempt,
+);
+
+const getRemediationRecoveryAttemptsMock = vi.mocked(
+  getRemediationRecoveryAttempts,
+);
+
+const reconcileRemediationRecoveryMock = vi.mocked(
+  reconcileRemediationRecovery,
 );
 
 const createRemediationExecutionMock = vi.mocked(createRemediationExecution);
@@ -240,6 +252,12 @@ beforeEach(() => {
   listIncidentsMock.mockReset();
   getRemediationReviewMock.mockReset();
   recordRemediationApprovalMock.mockReset();
+
+  getRemediationRecoveryAttemptsMock.mockReset();
+
+  reconcileRemediationRecoveryMock.mockReset();
+
+  getRemediationRecoveryAttemptsMock.mockResolvedValue([]);
 
   getRemediationExecutionMock.mockReset();
 
@@ -5766,6 +5784,424 @@ describe("Execution results workspace", () => {
     ).not.toBeInTheDocument();
   });
 
+  describe("Recovery management", () => {
+    const historyRegion = "Recovery attempt history";
+
+    const reconcileButton = "Reconcile recovery";
+
+    async function openRecoveryWorkspace(
+      execution: RemediationExecution = recoveringExecution,
+    ) {
+      getRemediationExecutionMock.mockResolvedValue(execution);
+
+      renderResult(executionPath);
+
+      return await connectOperator();
+    }
+
+    it("does not retrieve recovery history without authentication", () => {
+      renderResult(executionPath);
+
+      expect(getRemediationRecoveryAttemptsMock).not.toHaveBeenCalled();
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it("retrieves persisted recovery history without automatically initiating reconciliation", async () => {
+      await openRecoveryWorkspace();
+
+      const region = await screen.findByRole("region", {
+        name: historyRegion,
+      });
+
+      expect(
+        await within(region).findByText("No recovery attempts recorded."),
+      ).toBeInTheDocument();
+
+      expect(getRemediationRecoveryAttemptsMock).toHaveBeenCalledWith(
+        validToken,
+        executionId,
+        expect.any(AbortSignal),
+      );
+
+      expect(getRemediationRecoveryAttemptsMock).toHaveBeenCalledTimes(1);
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it("presents ordered recovery attempts with persisted outcomes and timestamps", async () => {
+      getRemediationRecoveryAttemptsMock.mockResolvedValue([
+        firstRecoveryAttempt,
+        secondRecoveryAttempt,
+      ]);
+
+      await openRecoveryWorkspace(succeededExecution);
+
+      const region = await screen.findByRole("region", {
+        name: historyRegion,
+      });
+
+      const attempts = within(region).getAllByRole("article");
+
+      expect(attempts).toHaveLength(2);
+
+      expect(attempts[0]).toHaveTextContent("Attempt #1");
+
+      expect(attempts[0]).toHaveTextContent("Retry");
+
+      expect(attempts[0]).toHaveTextContent("recovery_not_verified");
+
+      expect(attempts[0]).toHaveTextContent("2026-12-10 08:00:34 UTC");
+
+      expect(attempts[0]).toHaveTextContent("2026-12-10 08:01:34 UTC");
+
+      expect(attempts[0]).toHaveTextContent("2026-12-10 08:00:40 UTC");
+
+      expect(attempts[1]).toHaveTextContent("Attempt #2");
+
+      expect(attempts[1]).toHaveTextContent("Succeeded");
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it("prevents reconciliation while recovery history is loading", async () => {
+      getRemediationRecoveryAttemptsMock.mockImplementation(
+        () => new Promise<RecoveryAttempts>(() => {}),
+      );
+
+      await openRecoveryWorkspace();
+
+      expect(
+        await screen.findByText("Loading recovery attempts..."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("button", {
+          name: reconcileButton,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it("fails closed after recovery history retrieval fails and allows a read-only retry", async () => {
+      getRemediationRecoveryAttemptsMock
+        .mockRejectedValueOnce(
+          new Error("Sensitive recovery retrieval failure"),
+        )
+        .mockResolvedValueOnce([]);
+
+      const user = await openRecoveryWorkspace();
+
+      expect(
+        await screen.findByText("Unable to load recovery attempts."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Sensitive recovery retrieval failure"),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("button", {
+          name: reconcileButton,
+        }),
+      ).not.toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Refresh recovery history",
+        }),
+      );
+
+      expect(
+        await screen.findByText("No recovery attempts recorded."),
+      ).toBeInTheDocument();
+
+      expect(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      ).toBeEnabled();
+
+      expect(getRemediationRecoveryAttemptsMock).toHaveBeenCalledTimes(2);
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects recovery records belonging to another execution", async () => {
+      getRemediationRecoveryAttemptsMock.mockResolvedValue([
+        {
+          ...firstRecoveryAttempt,
+          execution_id: "00000000-0000-4000-8000-000000000001",
+        },
+      ]);
+
+      await openRecoveryWorkspace();
+
+      expect(
+        await screen.findByText("Unable to load recovery attempts."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("button", {
+          name: reconcileButton,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      pendingExecution,
+      runningExecution,
+      blockedExecution,
+      failedExecution,
+      indeterminateExecution,
+      succeededExecution,
+    ])(
+      "does not permit reconciliation for execution status $status",
+      async (execution) => {
+        await openRecoveryWorkspace(execution);
+
+        await screen.findByText("No recovery attempts recorded.");
+
+        expect(
+          screen.queryByRole("button", {
+            name: reconcileButton,
+          }),
+        ).not.toBeInTheDocument();
+
+        expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("requires explicit operator interaction to initiate reconciliation", async () => {
+      reconcileRemediationRecoveryMock.mockResolvedValue({
+        execution_id: executionId,
+        result: "waiting_for_window",
+      });
+
+      const user = await openRecoveryWorkspace();
+
+      const button = await screen.findByRole("button", {
+        name: reconcileButton,
+      });
+
+      expect(button).toBeEnabled();
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+
+      await user.click(button);
+
+      await waitFor(() => {
+        expect(reconcileRemediationRecoveryMock).toHaveBeenCalledWith(
+          validToken,
+          executionId,
+          expect.any(AbortSignal),
+        );
+      });
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it("prevents synchronous duplicate reconciliation requests", async () => {
+      reconcileRemediationRecoveryMock.mockImplementation(
+        () => new Promise<never>(() => {}),
+      );
+
+      await openRecoveryWorkspace();
+
+      const button = await screen.findByRole("button", {
+        name: reconcileButton,
+      });
+
+      await act(async () => {
+        button.click();
+        button.click();
+      });
+
+      expect(
+        await screen.findByText("Reconciling recovery..."),
+      ).toBeInTheDocument();
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it("independently retrieves persisted execution and recovery records after reconciliation", async () => {
+      let resolveVerification!: (execution: RemediationExecution) => void;
+
+      const pendingVerification = new Promise<RemediationExecution>(
+        (resolve) => {
+          resolveVerification = resolve;
+        },
+      );
+
+      getRemediationExecutionMock
+        .mockResolvedValueOnce(recoveringExecution)
+        .mockReturnValueOnce(pendingVerification);
+
+      getRemediationRecoveryAttemptsMock
+        .mockResolvedValueOnce([])
+        .mockResolvedValue([firstRecoveryAttempt, secondRecoveryAttempt]);
+
+      reconcileRemediationRecoveryMock.mockResolvedValue({
+        execution_id: executionId,
+        result: "succeeded",
+      });
+
+      renderResult(executionPath);
+
+      const user = await connectOperator();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(getRemediationExecutionMock).toHaveBeenCalledTimes(2);
+      });
+
+      expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
+
+      await act(async () => {
+        resolveVerification(succeededExecution);
+      });
+
+      expect(await screen.findByText("Recovery verified.")).toBeInTheDocument();
+
+      const region = await screen.findByRole("region", {
+        name: historyRegion,
+      });
+
+      await waitFor(() => {
+        expect(region).toHaveTextContent("Attempt #2");
+
+        expect(region).toHaveTextContent("Succeeded");
+      });
+
+      expect(
+        getRemediationRecoveryAttemptsMock.mock.calls.length,
+      ).toBeGreaterThanOrEqual(2);
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+      expect(
+        screen.queryByRole("button", {
+          name: reconcileButton,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it("does not automatically repeat an uncertain reconciliation request", async () => {
+      reconcileRemediationRecoveryMock.mockRejectedValue(
+        new ApiError("network_error"),
+      );
+
+      const user = await openRecoveryWorkspace();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      );
+
+      expect(
+        await screen.findByText("Unable to confirm recovery reconciliation."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.getByRole("button", {
+          name: reconcileButton,
+        }),
+      ).toBeDisabled();
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+
+      expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
+    });
+
+    it("invalidates the operator session after unauthorized recovery history retrieval", async () => {
+      getRemediationRecoveryAttemptsMock.mockRejectedValue(
+        new ApiError("http_error", 401),
+      );
+
+      getRemediationExecutionMock.mockResolvedValue(recoveringExecution);
+
+      renderResult(executionPath);
+
+      const user = userEvent.setup();
+
+      await user.type(screen.getByLabelText("Operator token"), validToken);
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Connect",
+        }),
+      );
+
+      await waitFor(() => {
+        expect(getRemediationRecoveryAttemptsMock).toHaveBeenCalledTimes(1);
+      });
+
+      expect(await screen.findByText("Not connected")).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: historyRegion,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it("cancels pending recovery history retrieval on disconnection", async () => {
+      let resolveHistory!: (attempts: RecoveryAttempts) => void;
+
+      getRemediationRecoveryAttemptsMock.mockImplementation(
+        () =>
+          new Promise<RecoveryAttempts>((resolve) => {
+            resolveHistory = resolve;
+          }),
+      );
+
+      const user = await openRecoveryWorkspace();
+
+      await screen.findByText("Loading recovery attempts...");
+
+      const signal = getRemediationRecoveryAttemptsMock.mock.calls[0][2];
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Disconnect",
+        }),
+      );
+
+      expect(signal?.aborted).toBe(true);
+
+      await act(async () => {
+        resolveHistory([firstRecoveryAttempt]);
+      });
+
+      expect(
+        screen.queryByRole("region", {
+          name: historyRegion,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+  });
+
   it("opens an existing execution and returns to the originating remediation attempt", async () => {
     getRemediationReviewMock.mockResolvedValue({
       ...review,
@@ -6115,4 +6551,28 @@ describe("Execution results workspace", () => {
 
     expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
   });
+
+  type RecoveryAttempts = Awaited<
+    ReturnType<typeof getRemediationRecoveryAttempts>
+  >;
+
+  const firstRecoveryAttempt: RecoveryAttempts[number] = {
+    execution_id: executionId,
+    attempt_number: 1,
+    status: "retry",
+    started_at: "2026-12-10T08:00:34Z",
+    lease_expires_at: "2026-12-10T08:01:34Z",
+    finished_at: "2026-12-10T08:00:40Z",
+    error_code: "recovery_not_verified",
+  };
+
+  const secondRecoveryAttempt: RecoveryAttempts[number] = {
+    execution_id: executionId,
+    attempt_number: 2,
+    status: "succeeded",
+    started_at: "2026-12-10T08:01:10Z",
+    lease_expires_at: "2026-12-10T08:02:10Z",
+    finished_at: finishedAt,
+    error_code: null,
+  };
 });
