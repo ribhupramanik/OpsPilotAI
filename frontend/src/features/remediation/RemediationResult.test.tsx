@@ -19,12 +19,15 @@ import {
   listIncidents,
   getRemediationReview,
   recordRemediationApproval,
+  getRemediationExecutionForAttempt,
+  createRemediationExecution,
 } from "../../lib/api/endpoints";
 import type {
   Investigation,
   RemediationAttempt,
   Approval,
   RemediationReview,
+  RemediationExecution,
 } from "../../lib/api/schemas";
 
 vi.mock("../../lib/api/endpoints", () => ({
@@ -36,7 +39,15 @@ vi.mock("../../lib/api/endpoints", () => ({
   getReadiness: vi.fn(),
   getRemediationReview: vi.fn(),
   recordRemediationApproval: vi.fn(),
+  getRemediationExecutionForAttempt: vi.fn(),
+  createRemediationExecution: vi.fn(),
 }));
+
+const getRemediationExecutionForAttemptMock = vi.mocked(
+  getRemediationExecutionForAttempt,
+);
+
+const createRemediationExecutionMock = vi.mocked(createRemediationExecution);
 
 const getRemediationReviewMock = vi.mocked(getRemediationReview);
 
@@ -225,6 +236,14 @@ beforeEach(() => {
   listIncidentsMock.mockReset();
   getRemediationReviewMock.mockReset();
   recordRemediationApprovalMock.mockReset();
+
+  getRemediationExecutionForAttemptMock.mockReset();
+
+  createRemediationExecutionMock.mockReset();
+
+  getRemediationExecutionForAttemptMock.mockRejectedValue(
+    new ApiError("http_error", 404),
+  );
 
   createRemediationAttemptMock.mockResolvedValue({
     attempt_id: attemptId,
@@ -4221,4 +4240,267 @@ describe("Fingerprint-bound remediation review", () => {
 
     expect(getRemediationReviewMock).toHaveBeenCalledTimes(3);
   });
+});
+
+describe("Remediation execution initiation", () => {
+  const reviewPath = `/remediation/${attemptId}/review`;
+
+  const executionId = "9c83da31-5f1c-4c12-a2c8-712ae2983bcd";
+
+  const authorizedReview: RemediationReview = {
+    ...review,
+    investigation: {
+      ...investigation,
+      incident_context: {
+        ...investigation.incident_context,
+        fault_state: {
+          instance_id: "ac83da31-5f1c-4c12-a2c8-712ae2983bcd",
+          generation: 3,
+          mode: "error_rate",
+          changed_at: "2026-12-09T04:50:00Z",
+        },
+      },
+    },
+    approval,
+    approval_matches_current_review: true,
+  };
+
+  const existingExecution: RemediationExecution = {
+    id: executionId,
+    remediation_attempt_id: attemptId,
+    approval_id: approvalId,
+    operator_id: "local-operator",
+    status: "pending",
+    plan_snapshot: planned.plan,
+    changes_state: true,
+    requires_approval: true,
+    action_results: [],
+    verification_result: null,
+    error_code: null,
+    created_at: "2026-12-09T04:57:00Z",
+    started_at: null,
+    acknowledgement_received_at: null,
+    finished_at: null,
+  };
+
+  const confirmationLabel =
+    "I confirm execution of the reviewed remediation plan.";
+
+  it("does not check execution records without authentication", async () => {
+    renderResult(reviewPath);
+
+    expect(
+      await screen.findByRole("heading", {
+        name: "Remediation review",
+      }),
+    ).toBeInTheDocument();
+
+    expect(getRemediationExecutionForAttemptMock).not.toHaveBeenCalled();
+
+    expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+  });
+
+  it("requires explicit confirmation after checking execution availability", async () => {
+    getRemediationReviewMock.mockResolvedValue(authorizedReview);
+
+    renderResult(reviewPath);
+
+    const user = await connectOperator();
+
+    expect(
+      await screen.findByText("No existing execution found."),
+    ).toBeInTheDocument();
+
+    expect(getRemediationExecutionForAttemptMock).toHaveBeenCalledTimes(1);
+
+    expect(getRemediationExecutionForAttemptMock).toHaveBeenCalledWith(
+      validToken,
+      attemptId,
+      expect.any(AbortSignal),
+    );
+
+    const region = screen.getByRole("region", {
+      name: "Execution initiation",
+    });
+
+    expect(region).toHaveTextContent(
+      "Final execution eligibility is determined by the backend.",
+    );
+
+    const confirmation = within(region).getByRole("checkbox", {
+      name: confirmationLabel,
+    });
+
+    expect(confirmation).not.toBeChecked();
+
+    expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+
+    await user.click(confirmation);
+
+    expect(confirmation).toBeChecked();
+
+    expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "missing approval",
+      {
+        ...authorizedReview,
+        approval: null,
+        approval_matches_current_review: null,
+      },
+    ],
+    [
+      "rejected approval",
+      {
+        ...authorizedReview,
+        approval: {
+          ...approval,
+          decision: "rejected",
+        },
+      },
+    ],
+    [
+      "historical approval",
+      {
+        ...authorizedReview,
+        approval: {
+          ...approval,
+          review_fingerprint: previousReviewFingerprint,
+        },
+        approval_matches_current_review: false,
+      },
+    ],
+    [
+      "missing historical fault binding",
+      {
+        ...authorizedReview,
+        investigation,
+      },
+    ],
+  ] as const)(
+    "prevents execution confirmation with %s",
+    async (_scenario, snapshot) => {
+      getRemediationReviewMock.mockResolvedValue(snapshot);
+
+      renderResult(reviewPath);
+
+      await connectOperator();
+
+      const region = await screen.findByRole("region", {
+        name: "Execution initiation",
+      });
+
+      expect(region).toHaveTextContent(
+        "Execution confirmation is unavailable.",
+      );
+
+      expect(
+        within(region).queryByRole("checkbox", {
+          name: confirmationLabel,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(getRemediationExecutionForAttemptMock).not.toHaveBeenCalled();
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("prevents confirmation while checking execution availability", async () => {
+    getRemediationReviewMock.mockResolvedValue(authorizedReview);
+
+    getRemediationExecutionForAttemptMock.mockImplementation(
+      () => new Promise<RemediationExecution>(() => {}),
+    );
+
+    renderResult(reviewPath);
+
+    await connectOperator();
+
+    expect(
+      await screen.findByText("Checking existing execution..."),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("checkbox", {
+        name: confirmationLabel,
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    existingExecution,
+    {
+      ...existingExecution,
+      status: "blocked",
+      error_code: "execution_blocked",
+      finished_at: "2026-12-09T04:57:01Z",
+    } satisfies RemediationExecution,
+  ])(
+    "prevents another execution when a $status execution exists",
+    async (execution) => {
+      getRemediationReviewMock.mockResolvedValue(authorizedReview);
+
+      getRemediationExecutionForAttemptMock.mockResolvedValue(execution);
+
+      renderResult(reviewPath);
+
+      await connectOperator();
+
+      expect(
+        await screen.findByText(
+          "An execution already exists for this remediation attempt.",
+        ),
+      ).toBeInTheDocument();
+
+      const region = screen.getByRole("region", {
+        name: "Execution initiation",
+      });
+
+      expect(region).toHaveTextContent(executionId);
+
+      expect(
+        within(region).queryByRole("checkbox", {
+          name: confirmationLabel,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    new ApiError("http_error", 503),
+    new ApiError("network_error"),
+    new ApiError("invalid_response"),
+  ])(
+    "fails closed when execution availability cannot be verified: %s",
+    async (error) => {
+      getRemediationReviewMock.mockResolvedValue(authorizedReview);
+
+      getRemediationExecutionForAttemptMock.mockRejectedValue(error);
+
+      renderResult(reviewPath);
+
+      await connectOperator();
+
+      expect(
+        await screen.findByText("Unable to verify existing execution records."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("checkbox", {
+          name: confirmationLabel,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(getRemediationExecutionForAttemptMock).toHaveBeenCalledTimes(1);
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    },
+  );
 });
