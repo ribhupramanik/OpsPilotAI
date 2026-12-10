@@ -21,6 +21,7 @@ import {
   recordRemediationApproval,
   getRemediationExecutionForAttempt,
   createRemediationExecution,
+  getRemediationExecution,
 } from "../../lib/api/endpoints";
 import type {
   Investigation,
@@ -41,7 +42,10 @@ vi.mock("../../lib/api/endpoints", () => ({
   recordRemediationApproval: vi.fn(),
   getRemediationExecutionForAttempt: vi.fn(),
   createRemediationExecution: vi.fn(),
+  getRemediationExecution: vi.fn(),
 }));
+
+const getRemediationExecutionMock = vi.mocked(getRemediationExecution);
 
 const getRemediationExecutionForAttemptMock = vi.mocked(
   getRemediationExecutionForAttempt,
@@ -236,6 +240,8 @@ beforeEach(() => {
   listIncidentsMock.mockReset();
   getRemediationReviewMock.mockReset();
   recordRemediationApprovalMock.mockReset();
+
+  getRemediationExecutionMock.mockReset();
 
   getRemediationExecutionForAttemptMock.mockReset();
 
@@ -4503,4 +4509,757 @@ describe("Remediation execution initiation", () => {
       expect(createRemediationExecutionMock).not.toHaveBeenCalled();
     },
   );
+
+  describe("Execution submission", () => {
+    const persistedExecution: RemediationExecution = {
+      ...existingExecution,
+      status: "blocked",
+      error_code: "execution_blocked",
+      finished_at: "2026-12-09T04:57:01Z",
+    };
+
+    const executionButtonName = "Execute remediation";
+
+    const submittingMessage = "Submitting and verifying execution...";
+
+    const uncertainMessage = "Unable to verify the execution submission.";
+
+    async function openExecutionConfirmation() {
+      getRemediationReviewMock.mockResolvedValue(authorizedReview);
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      await screen.findByText("No existing execution found.");
+
+      return user;
+    }
+
+    async function confirmExecution() {
+      const user = await openExecutionConfirmation();
+
+      await user.click(
+        screen.getByRole("checkbox", {
+          name: confirmationLabel,
+        }),
+      );
+
+      return user;
+    }
+
+    it("requires explicit confirmation before enabling execution", async () => {
+      const user = await openExecutionConfirmation();
+
+      const button = screen.getByRole("button", {
+        name: executionButtonName,
+      });
+
+      const confirmation = screen.getByRole("checkbox", {
+        name: confirmationLabel,
+      });
+
+      expect(button).toBeDisabled();
+
+      await user.click(button);
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+
+      await user.click(confirmation);
+
+      expect(button).toBeEnabled();
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+
+      await user.click(confirmation);
+
+      expect(button).toBeDisabled();
+    });
+
+    it("submits a fingerprint-bound request and verifies the persisted execution", async () => {
+      createRemediationExecutionMock.mockResolvedValue({
+        execution_id: executionId,
+      });
+
+      getRemediationExecutionMock.mockResolvedValue(persistedExecution);
+
+      const user = await confirmExecution();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      );
+
+      expect(
+        await screen.findByText("Persisted execution verified."),
+      ).toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledWith(
+        validToken,
+        attemptId,
+        {
+          review_fingerprint: reviewFingerprint,
+        },
+        expect.any(AbortSignal),
+      );
+
+      expect(getRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationExecutionMock).toHaveBeenCalledWith(
+        validToken,
+        executionId,
+        expect.any(AbortSignal),
+      );
+
+      const region = screen.getByRole("region", {
+        name: "Execution initiation",
+      });
+
+      expect(region).toHaveTextContent(executionId);
+
+      expect(region).toHaveTextContent("blocked");
+
+      expect(
+        within(region).queryByRole("button", {
+          name: executionButtonName,
+        }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("prevents synchronous duplicate execution submissions", async () => {
+      createRemediationExecutionMock.mockImplementation(
+        () => new Promise<{ execution_id: string }>(() => {}),
+      );
+
+      await confirmExecution();
+
+      const button = screen.getByRole("button", {
+        name: executionButtonName,
+      });
+
+      act(() => {
+        button.click();
+        button.click();
+      });
+
+      expect(await screen.findByText(submittingMessage)).toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it("does not present an execution as verified while persisted retrieval is pending", async () => {
+      createRemediationExecutionMock.mockResolvedValue({
+        execution_id: executionId,
+      });
+
+      getRemediationExecutionMock.mockImplementation(
+        () => new Promise<RemediationExecution>(() => {}),
+      );
+
+      const user = await confirmExecution();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(getRemediationExecutionMock).toHaveBeenCalledTimes(1);
+      });
+
+      expect(screen.getByText(submittingMessage)).toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Persisted execution verified."),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("button", {
+          name: executionButtonName,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        "mismatched execution identifier",
+        {
+          ...persistedExecution,
+          id: "00000000-0000-4000-8000-000000000001",
+        },
+      ],
+      [
+        "mismatched remediation attempt identifier",
+        {
+          ...persistedExecution,
+          remediation_attempt_id: "00000000-0000-4000-8000-000000000001",
+        },
+      ],
+      [
+        "mismatched approval identifier",
+        {
+          ...persistedExecution,
+          approval_id: "00000000-0000-4000-8000-000000000001",
+        },
+      ],
+      [
+        "mismatched persisted plan",
+        {
+          ...persistedExecution,
+          plan_snapshot: {
+            ...persistedExecution.plan_snapshot,
+            summary: "A different remediation proposal.",
+          },
+        },
+      ],
+      [
+        "mismatched state-change classification",
+        {
+          ...persistedExecution,
+          changes_state: false,
+        },
+      ],
+      [
+        "mismatched approval classification",
+        {
+          ...persistedExecution,
+          requires_approval: false,
+        },
+      ],
+    ] as const)(
+      "fails closed when verification detects %s",
+      async (_scenario, execution) => {
+        createRemediationExecutionMock.mockResolvedValue({
+          execution_id: executionId,
+        });
+
+        getRemediationExecutionMock.mockResolvedValue(execution);
+
+        const user = await confirmExecution();
+
+        await user.click(
+          screen.getByRole("button", {
+            name: executionButtonName,
+          }),
+        );
+
+        expect(await screen.findByText(uncertainMessage)).toBeInTheDocument();
+
+        expect(
+          screen.queryByText("Persisted execution verified."),
+        ).not.toBeInTheDocument();
+
+        expect(
+          screen.queryByRole("button", {
+            name: executionButtonName,
+          }),
+        ).not.toBeInTheDocument();
+
+        expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      new ApiError("network_error"),
+      new ApiError("http_error", 409),
+      new ApiError("http_error", 503),
+    ])(
+      "prevents repeated submissions after an execution request failure: %s",
+      async (error) => {
+        createRemediationExecutionMock.mockRejectedValue(error);
+
+        const user = await confirmExecution();
+
+        await user.click(
+          screen.getByRole("button", {
+            name: executionButtonName,
+          }),
+        );
+
+        expect(await screen.findByText(uncertainMessage)).toBeInTheDocument();
+
+        expect(
+          screen.queryByRole("button", {
+            name: executionButtonName,
+          }),
+        ).not.toBeInTheDocument();
+
+        expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+        expect(getRemediationExecutionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("retains submission protection when read-only recovery finds no execution", async () => {
+      createRemediationExecutionMock.mockRejectedValue(
+        new ApiError("network_error"),
+      );
+
+      const user = await confirmExecution();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      );
+
+      await screen.findByText(uncertainMessage);
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Refresh execution record",
+        }),
+      );
+
+      expect(
+        await screen.findByText("No persisted execution could be confirmed."),
+      ).toBeInTheDocument();
+
+      expect(getRemediationExecutionForAttemptMock).toHaveBeenCalledTimes(2);
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+      expect(
+        screen.queryByRole("button", {
+          name: executionButtonName,
+        }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("recovers an uncertain submission through read-only execution retrieval", async () => {
+      createRemediationExecutionMock.mockResolvedValue({
+        execution_id: executionId,
+      });
+
+      getRemediationExecutionMock.mockRejectedValue(
+        new ApiError("network_error"),
+      );
+
+      const user = await confirmExecution();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      );
+
+      await screen.findByText(uncertainMessage);
+
+      getRemediationExecutionForAttemptMock.mockResolvedValue(
+        persistedExecution,
+      );
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Refresh execution record",
+        }),
+      );
+
+      expect(
+        await screen.findByText(
+          "A persisted execution was retrieved. The original submission outcome remains unconfirmed.",
+        ),
+      ).toBeInTheDocument();
+
+      const region = screen.getByRole("region", {
+        name: "Execution initiation",
+      });
+
+      expect(region).toHaveTextContent(executionId);
+
+      expect(region).toHaveTextContent("blocked");
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationExecutionForAttemptMock).toHaveBeenCalledTimes(2);
+
+      expect(
+        within(region).queryByRole("button", {
+          name: executionButtonName,
+        }),
+      ).not.toBeInTheDocument();
+    });
+  it.each([false, true])(
+    "preserves execution submission protection across navigation with changed fingerprint: %s",
+    async (changedFingerprint) => {
+      let resolveSubmission!: (response: { execution_id: string }) => void;
+
+      createRemediationExecutionMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSubmission = resolve;
+          }),
+      );
+
+      const user = await confirmExecution();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      );
+
+      await screen.findByText(submittingMessage);
+
+      const signal = createRemediationExecutionMock.mock.calls[0][3];
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Back to remediation attempt",
+        }),
+      );
+
+      expect(signal?.aborted).toBe(true);
+
+      await act(async () => {
+        resolveSubmission({
+          execution_id: executionId,
+        });
+      });
+
+      if (changedFingerprint) {
+        getRemediationReviewMock.mockResolvedValue({
+          ...authorizedReview,
+          review_fingerprint: previousReviewFingerprint,
+          approval: {
+            ...approval,
+            review_fingerprint: previousReviewFingerprint,
+          },
+        });
+      }
+
+      await user.click(
+        await screen.findByRole("link", {
+          name: "Review remediation proposal",
+        }),
+      );
+
+      expect(await screen.findByText(uncertainMessage)).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("button", {
+          name: executionButtonName,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationExecutionMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["submission", "verification"] as const)(
+    "invalidates the operator session after unauthorized execution %s",
+    async (stage) => {
+      if (stage === "submission") {
+        createRemediationExecutionMock.mockRejectedValue(
+          new ApiError("http_error", 401),
+        );
+      } else {
+        createRemediationExecutionMock.mockResolvedValue({
+          execution_id: executionId,
+        });
+
+        getRemediationExecutionMock.mockRejectedValue(
+          new ApiError("http_error", 401),
+        );
+      }
+
+      const user = await confirmExecution();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      );
+
+      expect(
+        await screen.findByRole("button", {
+          name: "Connect",
+        }),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Execution initiation",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("invalidates the operator session after unauthorized execution availability retrieval", async () => {
+    let rejectAvailability!: (error: unknown) => void;
+
+    getRemediationReviewMock.mockResolvedValue(authorizedReview);
+
+    getRemediationExecutionForAttemptMock.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectAvailability = reject;
+        }),
+    );
+
+    renderResult(reviewPath);
+
+    await connectOperator();
+
+    await screen.findByText("Checking existing execution...");
+
+    await act(async () => {
+      rejectAvailability(new ApiError("http_error", 401));
+    });
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Connect",
+      }),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Execution initiation",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["submission", "verification"] as const)(
+    "isolates cancelled execution %s from a newly connected session",
+    async (stage) => {
+      let completeRequest!: () => void;
+
+      if (stage === "submission") {
+        createRemediationExecutionMock.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              completeRequest = () =>
+                resolve({
+                  execution_id: executionId,
+                });
+            }),
+        );
+      } else {
+        createRemediationExecutionMock.mockResolvedValue({
+          execution_id: executionId,
+        });
+
+        getRemediationExecutionMock.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              completeRequest = () => resolve(persistedExecution);
+            }),
+        );
+      }
+
+      const user = await confirmExecution();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      );
+
+      await screen.findByText(submittingMessage);
+
+      if (stage === "verification") {
+        await waitFor(() => {
+          expect(getRemediationExecutionMock).toHaveBeenCalledTimes(1);
+        });
+      }
+
+      const signal =
+        stage === "submission"
+          ? createRemediationExecutionMock.mock.calls[0][3]
+          : getRemediationExecutionMock.mock.calls[0][2];
+
+      await user.click(
+        screen.getByRole("button", {
+          name: /disconnect/i,
+        }),
+      );
+
+      expect(signal?.aborted).toBe(true);
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Execution initiation",
+        }),
+      ).not.toBeInTheDocument();
+
+      await connectOperator();
+
+      await screen.findByText("No existing execution found.");
+
+      await act(async () => {
+        completeRequest();
+      });
+
+      expect(
+        screen.getByRole("checkbox", {
+          name: confirmationLabel,
+        }),
+      ).not.toBeChecked();
+
+      expect(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      ).toBeDisabled();
+
+      expect(
+        screen.queryByText("Persisted execution verified."),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationExecutionMock).toHaveBeenCalledTimes(
+        stage === "submission" ? 0 : 1,
+      );
+    },
+  );
+
+  it("cancels execution availability retrieval on disconnection", async () => {
+    getRemediationReviewMock.mockResolvedValue(authorizedReview);
+
+    getRemediationExecutionForAttemptMock.mockImplementationOnce(
+      () => new Promise<RemediationExecution>(() => {}),
+    );
+
+    renderResult(reviewPath);
+
+    const user = await connectOperator();
+
+    await screen.findByText("Checking existing execution...");
+
+    const signal = getRemediationExecutionForAttemptMock.mock.calls[0][2];
+
+    await user.click(
+      screen.getByRole("button", {
+        name: /disconnect/i,
+      }),
+    );
+
+    expect(signal?.aborted).toBe(true);
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Execution initiation",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "incorrect remediation attempt",
+      {
+        ...persistedExecution,
+        remediation_attempt_id: "00000000-0000-4000-8000-000000000001",
+      },
+    ],
+    [
+      "inconsistent execution lifecycle",
+      {
+        ...persistedExecution,
+        status: "pending",
+      },
+    ],
+  ] as const)(
+    "rejects invalid execution submission recovery records: %s",
+    async (_scenario, execution) => {
+      createRemediationExecutionMock.mockRejectedValue(
+        new ApiError("network_error"),
+      );
+
+      const user = await confirmExecution();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      );
+
+      await screen.findByText(uncertainMessage);
+
+      getRemediationExecutionForAttemptMock.mockResolvedValue(execution);
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Refresh execution record",
+        }),
+      );
+
+      expect(
+        await screen.findByText("Unable to retrieve the persisted execution."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.queryByText(
+          "A persisted execution was retrieved. The original submission outcome remains unconfirmed.",
+        ),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("button", {
+          name: executionButtonName,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("requires fresh execution confirmation after the reviewed fingerprint changes", async () => {
+    const user = await confirmExecution();
+
+    expect(
+      screen.getByRole("button", {
+        name: executionButtonName,
+      }),
+    ).toBeEnabled();
+
+    getRemediationReviewMock.mockResolvedValue({
+      ...authorizedReview,
+      review_fingerprint: previousReviewFingerprint,
+      approval: {
+        ...approval,
+        review_fingerprint: previousReviewFingerprint,
+      },
+    });
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Refresh review",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("checkbox", {
+          name: confirmationLabel,
+        }),
+      ).not.toBeChecked();
+
+      expect(
+        screen.getByRole("button", {
+          name: executionButtonName,
+        }),
+      ).toBeDisabled();
+    });
+
+    expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+  });
+});
 });
