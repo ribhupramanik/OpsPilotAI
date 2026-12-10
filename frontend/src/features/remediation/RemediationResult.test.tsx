@@ -2059,4 +2059,172 @@ describe("Fingerprint-bound remediation review", () => {
       expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
     },
   );
+
+  it.each([
+    [
+      "missing persisted approval",
+      (
+        snapshot: RemediationReview,
+        _persisted: Approval,
+      ): RemediationReview => ({
+        ...snapshot,
+        approval: null,
+        approval_matches_current_review: null,
+      }),
+    ],
+    [
+      "mismatched review attempt identifier",
+      (
+        snapshot: RemediationReview,
+        _persisted: Approval,
+      ): RemediationReview => ({
+        ...snapshot,
+        attempt: {
+          ...snapshot.attempt,
+          id: "00000000-0000-4000-8000-000000000001",
+        },
+      }),
+    ],
+    [
+      "mismatched approval attempt identifier",
+      (
+        snapshot: RemediationReview,
+        persisted: Approval,
+      ): RemediationReview => ({
+        ...snapshot,
+        approval: {
+          ...persisted,
+          remediation_attempt_id: "00000000-0000-4000-8000-000000000001",
+        },
+      }),
+    ],
+    [
+      "mismatched approval fingerprint",
+      (
+        snapshot: RemediationReview,
+        persisted: Approval,
+      ): RemediationReview => ({
+        ...snapshot,
+        approval: {
+          ...persisted,
+          review_fingerprint: previousReviewFingerprint,
+        },
+      }),
+    ],
+    [
+      "changed review fingerprint",
+      (
+        snapshot: RemediationReview,
+        _persisted: Approval,
+      ): RemediationReview => ({
+        ...snapshot,
+        review_fingerprint: previousReviewFingerprint,
+      }),
+    ],
+    [
+      "mismatched fingerprint version",
+      (snapshot: RemediationReview, persisted: Approval): RemediationReview =>
+        ({
+          ...snapshot,
+          approval: {
+            ...persisted,
+            fingerprint_version: 2,
+          },
+        }) as unknown as RemediationReview,
+    ],
+    [
+      "approval not matching the current review",
+      (
+        snapshot: RemediationReview,
+        _persisted: Approval,
+      ): RemediationReview => ({
+        ...snapshot,
+        approval_matches_current_review: false,
+      }),
+    ],
+    [
+      "changed fingerprint versions in both records",
+      (snapshot: RemediationReview, persisted: Approval): RemediationReview =>
+        ({
+          ...snapshot,
+          fingerprint_version: 2,
+          approval: {
+            ...persisted,
+            fingerprint_version: 2,
+          },
+        }) as unknown as RemediationReview,
+    ],
+  ] as const)(
+    "rejects an incompatible persisted authorization snapshot: %s",
+    async (_scenario, transform) => {
+      const reason = "Reviewed the supporting operational evidence.";
+
+      const persistedApproval: Approval = {
+        ...approval,
+        decision: "approved",
+        reason,
+      };
+
+      const persistedReview: RemediationReview = {
+        ...review,
+        approval: persistedApproval,
+        approval_matches_current_review: true,
+      };
+
+      getRemediationReviewMock
+        .mockResolvedValueOnce(review)
+        .mockResolvedValueOnce(transform(persistedReview, persistedApproval));
+
+      recordRemediationApprovalMock.mockResolvedValue({
+        approval_id: approvalId,
+      });
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      const form = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      await user.click(
+        within(form).getByRole("radio", {
+          name: "Approve",
+        }),
+      );
+
+      await user.type(
+        within(form).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+        reason,
+      );
+
+      await user.click(
+        within(form).getByRole("button", {
+          name: "Record decision",
+        }),
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        /Unable to verify the authorization submission\.|Invalid remediation review response\./,
+      );
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+    },
+  );
 });

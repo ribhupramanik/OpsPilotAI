@@ -358,9 +358,11 @@ export default function RemediationReview({
     mutationFn: async ({
       request,
       signal,
+      fingerprintVersion,
     }: {
       request: ApprovalRequest;
       signal: AbortSignal;
+      fingerprintVersion: Review["fingerprint_version"];
     }) => {
       const acknowledgement = await recordRemediationApproval(
         token,
@@ -395,6 +397,7 @@ export default function RemediationReview({
         persistedReview.review_fingerprint !== request.review_fingerprint ||
         persistedApproval.fingerprint_version !==
           persistedReview.fingerprint_version ||
+        persistedReview.fingerprint_version !== fingerprintVersion ||
         persistedReview.approval_matches_current_review !== true
       ) {
         throw new ApiError("invalid_response");
@@ -410,7 +413,10 @@ export default function RemediationReview({
     gcTime: Infinity,
   });
 
-  function submitDecision(request: ApprovalRequest) {
+  function submitDecision(
+    request: ApprovalRequest,
+    fingerprintVersion: Review["fingerprint_version"],
+  ) {
     const existingSubmission = queryClient.getMutationCache().find({
       mutationKey,
       exact: true,
@@ -427,6 +433,7 @@ export default function RemediationReview({
     mutation.mutate({
       request,
       signal: controller.signal,
+      fingerprintVersion,
     });
   }
   const heading = (
@@ -848,9 +855,11 @@ export default function RemediationReview({
 
         {review.approval === null && submissionStatus === undefined && (
           <AuthorizationForm
-            key={`${attempt.id}:${review.review_fingerprint}`}
+            key={`${attempt.id}:${review.review_fingerprint}:${review.fingerprint_version}`}
             reviewFingerprint={review.review_fingerprint}
-            onRecordDecision={submitDecision}
+            onRecordDecision={(request) =>
+              submitDecision(request, review.fingerprint_version)
+            }
           />
         )}
       </div>
