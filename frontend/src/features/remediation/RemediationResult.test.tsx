@@ -2227,4 +2227,324 @@ describe("Fingerprint-bound remediation review", () => {
       expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
     },
   );
+
+  it.each([
+    ["Approve", "approved", "Approved"],
+    ["Reject", "rejected", "Rejected"],
+  ] as const)(
+    "prevents duplicate authorization submissions throughout recording and verification: %s",
+    async (choice, decision, label) => {
+      const reason = "Reviewed the supporting operational evidence.";
+
+      const persistedApproval: Approval = {
+        ...approval,
+        decision,
+        reason,
+      };
+
+      const persistedReview: RemediationReview = {
+        ...review,
+        approval: persistedApproval,
+        approval_matches_current_review: true,
+      };
+
+      let resolveSubmission!: (value: { approval_id: string }) => void;
+
+      const pendingSubmission = new Promise<{
+        approval_id: string;
+      }>((resolve) => {
+        resolveSubmission = resolve;
+      });
+
+      let resolveVerification!: (value: RemediationReview) => void;
+
+      const pendingVerification = new Promise<RemediationReview>((resolve) => {
+        resolveVerification = resolve;
+      });
+
+      recordRemediationApprovalMock.mockReturnValueOnce(pendingSubmission);
+
+      getRemediationReviewMock
+        .mockResolvedValueOnce(review)
+        .mockReturnValueOnce(pendingVerification);
+
+      renderResult(reviewPath);
+
+      const user = await connectOperator();
+
+      const form = await screen.findByRole("region", {
+        name: "Record authorization decision",
+      });
+
+      await user.click(
+        within(form).getByRole("radio", {
+          name: choice,
+        }),
+      );
+
+      await user.type(
+        within(form).getByRole("textbox", {
+          name: "Decision reason",
+        }),
+        reason,
+      );
+
+      await user.dblClick(
+        within(form).getByRole("button", {
+          name: "Record decision",
+        }),
+      );
+
+      expect(
+        await screen.findByText(
+          "Recording and verifying authorization decision...",
+        ),
+      ).toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(1);
+
+      expect(
+        screen.queryByRole("button", {
+          name: "Record decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      await act(async () => {
+        resolveSubmission({
+          approval_id: approvalId,
+        });
+
+        await pendingSubmission;
+      });
+
+      await waitFor(() => {
+        expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+      });
+
+      expect(
+        screen.getByText("Recording and verifying authorization decision..."),
+      ).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolveVerification(persistedReview);
+
+        await pendingVerification;
+      });
+
+      await waitFor(() => {
+        const region = screen.getByRole("region", {
+          name: "Authorization decision",
+        });
+
+        expect(within(region).getByText(label)).toBeInTheDocument();
+
+        expect(region).toHaveTextContent(
+          "Decision matches the current review.",
+        );
+      });
+
+      expect(
+        screen.queryByText("Recording and verifying authorization decision..."),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Record authorization decision",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([
+  ["unchanged fingerprint", reviewFingerprint],
+  ["changed fingerprint", previousReviewFingerprint],
+] as const)(
+  "preserves authorization submission protection across workspace navigation: %s",
+  async (_scenario, returnedFingerprint) => {
+    const reason = "Reviewed the supporting operational evidence.";
+
+    let resolveSubmission!: (value: {
+      approval_id: string;
+    }) => void;
+
+    const pendingSubmission = new Promise<{
+      approval_id: string;
+    }>((resolve) => {
+      resolveSubmission = resolve;
+    });
+
+    recordRemediationApprovalMock.mockReturnValueOnce(
+      pendingSubmission,
+    );
+
+    getRemediationReviewMock
+      .mockResolvedValueOnce(review)
+      .mockResolvedValue({
+        ...review,
+        review_fingerprint: returnedFingerprint,
+      });
+
+    renderResult(reviewPath);
+
+    const user = await connectOperator();
+
+    const form = await screen.findByRole("region", {
+      name: "Record authorization decision",
+    });
+
+    await user.click(
+      within(form).getByRole("radio", {
+        name: "Approve",
+      }),
+    );
+
+    await user.type(
+      within(form).getByRole("textbox", {
+        name: "Decision reason",
+      }),
+      reason,
+    );
+
+    await user.click(
+      within(form).getByRole("button", {
+        name: "Record decision",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+    });
+
+    const submissionSignal =
+      recordRemediationApprovalMock.mock.calls[0][3]!;
+
+    expect(submissionSignal.aborted).toBe(false);
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Back to remediation attempt",
+      }),
+    );
+
+    await screen.findByRole("heading", {
+      name: "Remediation attempt",
+    });
+
+    await waitFor(() => {
+      expect(submissionSignal.aborted).toBe(true);
+    });
+
+    await user.click(
+      await screen.findByRole("link", {
+        name: "Review remediation proposal",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+    });
+
+    expect(
+      await screen.findByText(
+        "Recording and verifying authorization decision...",
+      ),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Record authorization decision",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveSubmission({
+        approval_id: approvalId,
+      });
+
+      await pendingSubmission;
+    });
+
+    expect(
+      await screen.findByText(
+        "Unable to verify the authorization submission.",
+      ),
+    ).toBeInTheDocument();
+
+    expect(
+      await screen.findByText(returnedFingerprint),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Authorization decision",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Record authorization decision",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+    expect(getRemediationReviewMock).toHaveBeenCalledTimes(2);
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Back to remediation attempt",
+      }),
+    );
+
+    await user.click(
+      await screen.findByRole("link", {
+        name: "Review remediation proposal",
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        "Unable to verify the authorization submission.",
+      ),
+    ).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole("region", {
+        name: "Record authorization decision",
+      }),
+    ).not.toBeInTheDocument();
+
+    expect(recordRemediationApprovalMock).toHaveBeenCalledTimes(1);
+
+    expect(getRemediationReviewMock).toHaveBeenCalledTimes(3);
+  },
+);
 });
