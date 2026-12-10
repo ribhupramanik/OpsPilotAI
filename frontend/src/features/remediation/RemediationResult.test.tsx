@@ -5841,7 +5841,7 @@ describe("Execution results workspace", () => {
         name: historyRegion,
       });
 
-      const attempts = within(region).getAllByRole("article");
+      const attempts = await within(region).findAllByRole("article");
 
       expect(attempts).toHaveLength(2);
 
@@ -6162,6 +6162,370 @@ describe("Execution results workspace", () => {
       ).not.toBeInTheDocument();
 
       expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it("presents an active recovery lease without inventing a completion timestamp", async () => {
+      getRemediationRecoveryAttemptsMock.mockResolvedValue([
+        {
+          ...firstRecoveryAttempt,
+          status: "running",
+          finished_at: null,
+          error_code: null,
+        },
+      ]);
+
+      await openRecoveryWorkspace();
+
+      const region = await screen.findByRole("region", {
+        name: historyRegion,
+      });
+
+      const attempt = await within(region).findByRole("article");
+
+      expect(attempt).toHaveTextContent("Attempt #1");
+      expect(attempt).toHaveTextContent("Running");
+      expect(attempt).toHaveTextContent("Not recorded");
+
+      expect(attempt).toHaveTextContent("2026-12-10 08:01:34 UTC");
+
+      expect(attempt).not.toHaveTextContent("Error code:");
+
+      expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+    });
+
+    it.each(["succeeded", "indeterminate", "manual_review"] as const)(
+      "blocks reconciliation when persisted history contains a terminal attempt: %s",
+      async (status) => {
+        getRemediationRecoveryAttemptsMock.mockResolvedValue([
+          {
+            ...firstRecoveryAttempt,
+            status,
+            error_code: status === "succeeded" ? null : "recovery_not_verified",
+          },
+        ]);
+
+        await openRecoveryWorkspace();
+
+        expect(
+          await screen.findByText(/A terminal recovery attempt is recorded/),
+        ).toBeInTheDocument();
+
+        expect(
+          screen.queryByRole("button", {
+            name: reconcileButton,
+          }),
+        ).not.toBeInTheDocument();
+
+        expect(reconcileRemediationRecoveryMock).not.toHaveBeenCalled();
+
+        expect(
+          screen.queryByText("Recovery verified."),
+        ).not.toBeInTheDocument();
+      },
+    );
+
+    it.each([
+      {
+        scenario: "mismatched execution identifier",
+        response: {
+          execution_id: "00000000-0000-4000-8000-000000000001",
+          result: "succeeded",
+        },
+      },
+      {
+        scenario: "unsupported reconciliation result",
+        response: {
+          execution_id: executionId,
+          result: "unsupported_result",
+        },
+      },
+    ])(
+      "fails closed after an invalid reconciliation acknowledgement: $scenario",
+      async ({ response }) => {
+        reconcileRemediationRecoveryMock.mockResolvedValue(
+          response as Awaited<ReturnType<typeof reconcileRemediationRecovery>>,
+        );
+
+        const user = await openRecoveryWorkspace();
+
+        await user.click(
+          await screen.findByRole("button", {
+            name: reconcileButton,
+          }),
+        );
+
+        expect(
+          await screen.findByText("Unable to confirm recovery reconciliation."),
+        ).toBeInTheDocument();
+
+        expect(
+          screen.getByRole("button", {
+            name: reconcileButton,
+          }),
+        ).toBeDisabled();
+
+        expect(
+          screen.queryByText("Recovery verified."),
+        ).not.toBeInTheDocument();
+
+        expect(getRemediationExecutionMock).toHaveBeenCalledTimes(1);
+
+        expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+        expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("invalidates the operator session after unauthorized reconciliation", async () => {
+      reconcileRemediationRecoveryMock.mockRejectedValue(
+        new ApiError("http_error", 401),
+      );
+
+      const user = await openRecoveryWorkspace();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      );
+
+      expect(await screen.findByText("Not connected")).toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: historyRegion,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByRole("region", {
+          name: "Execution metadata",
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it("cancels reconciliation and isolates its late response from a newly connected session", async () => {
+      let resolveReconciliation!: (
+        response: Awaited<ReturnType<typeof reconcileRemediationRecovery>>,
+      ) => void;
+
+      reconcileRemediationRecoveryMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReconciliation = resolve;
+          }),
+      );
+
+      const user = await openRecoveryWorkspace();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      );
+
+      await screen.findByText("Reconciling recovery...");
+
+      const signal = reconcileRemediationRecoveryMock.mock.calls[0][2];
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Disconnect",
+        }),
+      );
+
+      expect(signal?.aborted).toBe(true);
+
+      expect(
+        screen.queryByRole("region", {
+          name: historyRegion,
+        }),
+      ).not.toBeInTheDocument();
+
+      await connectOperator();
+
+      expect(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      ).toBeEnabled();
+
+      await act(async () => {
+        resolveReconciliation({
+          execution_id: executionId,
+          result: "succeeded",
+        });
+      });
+
+      expect(
+        screen.getByRole("button", {
+          name: reconcileButton,
+        }),
+      ).toBeEnabled();
+
+      expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
+
+      expect(
+        screen.queryByText("Last reconciliation response"),
+      ).not.toBeInTheDocument();
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+      expect(getRemediationExecutionMock).toHaveBeenCalledTimes(2);
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it("preserves uncertain reconciliation protection across workspace navigation", async () => {
+      let resolveReconciliation!: (
+        response: Awaited<ReturnType<typeof reconcileRemediationRecovery>>,
+      ) => void;
+
+      reconcileRemediationRecoveryMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReconciliation = resolve;
+          }),
+      );
+
+      getRemediationReviewMock.mockResolvedValue({
+        ...review,
+        investigation: {
+          ...investigation,
+          incident_context: {
+            ...investigation.incident_context,
+            fault_state: {
+              instance_id: "ac83da31-5f1c-4c12-a2c8-712ae2983bcd",
+              generation: 3,
+              mode: "error_rate",
+              changed_at: "2026-12-09T04:50:00Z",
+            },
+          },
+        },
+        approval,
+        approval_matches_current_review: true,
+      });
+
+      getRemediationExecutionForAttemptMock.mockResolvedValue(
+        recoveringExecution,
+      );
+
+      const user = await openRecoveryWorkspace();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      );
+
+      await screen.findByText("Reconciling recovery...");
+
+      const signal = reconcileRemediationRecoveryMock.mock.calls[0][2];
+
+      await user.click(
+        screen.getByRole("link", {
+          name: "Back to remediation attempt",
+        }),
+      );
+
+      expect(signal?.aborted).toBe(true);
+
+      await act(async () => {
+        resolveReconciliation({
+          execution_id: executionId,
+          result: "succeeded",
+        });
+      });
+
+      await user.click(
+        await screen.findByRole("link", {
+          name: "Review remediation proposal",
+        }),
+      );
+
+      await user.click(
+        await screen.findByRole("link", {
+          name: "View execution results",
+        }),
+      );
+
+      expect(
+        await screen.findByText("Unable to confirm recovery reconciliation."),
+      ).toBeInTheDocument();
+
+      expect(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      ).toBeDisabled();
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+      expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
+    });
+
+    it("permits another explicit reconciliation after a confirmed nonterminal response and fresh retrieval", async () => {
+      reconcileRemediationRecoveryMock
+        .mockResolvedValueOnce({
+          execution_id: executionId,
+          result: "waiting_for_window",
+        })
+        .mockResolvedValueOnce({
+          execution_id: executionId,
+          result: "waiting_for_retry",
+        });
+
+      const user = await openRecoveryWorkspace();
+
+      await user.click(
+        await screen.findByRole("button", {
+          name: reconcileButton,
+        }),
+      );
+
+      expect(
+        await screen.findByText("Waiting for verification window"),
+      ).toBeInTheDocument();
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole("button", {
+            name: reconcileButton,
+          }),
+        ).toBeEnabled();
+      });
+
+      expect(getRemediationExecutionMock).toHaveBeenCalledTimes(2);
+
+      expect(
+        getRemediationRecoveryAttemptsMock.mock.calls.length,
+      ).toBeGreaterThanOrEqual(2);
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(1);
+
+      await user.click(
+        screen.getByRole("button", {
+          name: reconcileButton,
+        }),
+      );
+
+      expect(
+        await screen.findByText("Waiting for retry interval"),
+      ).toBeInTheDocument();
+
+      expect(reconcileRemediationRecoveryMock).toHaveBeenCalledTimes(2);
+
+      expect(getRemediationExecutionMock).toHaveBeenCalledTimes(3);
+
+      expect(screen.queryByText("Recovery verified.")).not.toBeInTheDocument();
+
+      expect(createRemediationExecutionMock).not.toHaveBeenCalled();
     });
 
     it("cancels pending recovery history retrieval on disconnection", async () => {

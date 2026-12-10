@@ -210,7 +210,7 @@ export default function ExecutionRecovery({
       await queryClient.invalidateQueries({
         queryKey: historyKey,
         exact: true,
-        refetchType: "none",
+        refetchType: "active",
       });
 
       signal.throwIfAborted();
