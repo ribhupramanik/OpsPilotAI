@@ -728,6 +728,40 @@ export const executionStatusSchema = z.enum([
 
 const executionJsonObjectSchema = z.record(z.string(), z.json());
 
+export const executionActionStatusSchema = z.enum([
+  "succeeded",
+  "failed",
+  "blocked",
+  "indeterminate",
+]);
+
+export const executionActionResultSchema = z
+  .object({
+    action: remediationActionTypeSchema,
+    status: executionActionStatusSchema,
+    details: executionJsonObjectSchema,
+    error_code: z.string().trim().min(1).max(50).nullable().optional(),
+  })
+  .catchall(z.json())
+  .refine(
+    (result) =>
+      (result.status === "succeeded") ===
+      ((result.error_code ?? null) === null),
+    {
+      message: "Action error code is inconsistent with its status.",
+      path: ["error_code"],
+    },
+  );
+
+const verifiedExecutionRecoverySchema = z.object({
+  status: z.literal("verified"),
+  evidence: executionJsonObjectSchema,
+});
+
+export type ExecutionActionStatus = z.infer<typeof executionActionStatusSchema>;
+
+export type ExecutionActionResult = z.infer<typeof executionActionResultSchema>;
+
 export const executionSchema = z
   .object({
     id: z.uuid(),
@@ -735,10 +769,10 @@ export const executionSchema = z
     approval_id: z.uuid().nullable(),
     operator_id: z.string().trim().min(1).max(255),
     status: executionStatusSchema,
-    plan_snapshot: executionJsonObjectSchema,
+    plan_snapshot: remediationPlanSchema,
     changes_state: z.boolean(),
     requires_approval: z.boolean(),
-    action_results: z.array(executionJsonObjectSchema),
+    action_results: z.array(executionActionResultSchema),
     verification_result: executionJsonObjectSchema.nullable(),
     error_code: z.string().trim().min(1).max(50).nullable(),
     created_at: timestampSchema,
@@ -864,8 +898,264 @@ export const executionSchema = z
         });
       }
     }
+
+    const plannedActions = execution.plan_snapshot.actions;
+
+    const actionResults = execution.action_results;
+
+    const planChangesState = plannedActions.some(
+      (action) => action.action === "reset_demo_fault",
+    );
+
+    if (
+      execution.changes_state !== planChangesState ||
+      execution.requires_approval !== planChangesState
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["plan_snapshot"],
+        message: "Execution policy classification does not match its plan.",
+      });
+    }
+
+    const inconsistentActionResults = actionResults.some(
+      (result, index) =>
+        result.action !== plannedActions[index]?.action ||
+        (index < actionResults.length - 1 && result.status !== "succeeded"),
+    );
+
+    if (inconsistentActionResults) {
+      context.addIssue({
+        code: "custom",
+        path: ["action_results"],
+        message: "Execution action results do not match the planned sequence.",
+      });
+    }
+
+    if (
+      execution.status === "succeeded" &&
+      (actionResults.length !== plannedActions.length ||
+        actionResults.some((result) => result.status !== "succeeded"))
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["action_results"],
+        message:
+          "Successful execution requires all planned actions to succeed.",
+      });
+    }
+
+    const acknowledgedAt = execution.acknowledgement_received_at;
+
+    const successfulReset = actionResults.some(
+      (result) =>
+        result.action === "reset_demo_fault" && result.status === "succeeded",
+    );
+
+    if (successfulReset !== (acknowledgedAt !== null)) {
+      context.addIssue({
+        code: "custom",
+        path: ["acknowledgement_received_at"],
+        message: "Successful reset must match the persisted acknowledgement.",
+      });
+    }
+
+    if (
+      execution.status === "pending_recovery" &&
+      (acknowledgedAt === null || execution.verification_result !== null)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["acknowledgement_received_at"],
+        message:
+          "Pending recovery requires an acknowledgement without completed verification.",
+      });
+    }
+
+    if (acknowledgedAt !== null) {
+      const acknowledgementTime = Date.parse(acknowledgedAt);
+
+      if (
+        !["pending_recovery", "succeeded", "indeterminate"].includes(
+          execution.status,
+        ) ||
+        !execution.changes_state ||
+        execution.started_at === null
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["acknowledgement_received_at"],
+          message:
+            "Execution status is incompatible with a reset acknowledgement.",
+        });
+      }
+
+      if (
+        execution.started_at !== null &&
+        acknowledgementTime < Date.parse(execution.started_at)
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["acknowledgement_received_at"],
+          message: "Reset acknowledgement cannot precede execution start.",
+        });
+      }
+
+      if (
+        execution.finished_at !== null &&
+        Date.parse(execution.finished_at) < acknowledgementTime
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["finished_at"],
+          message: "Execution cannot finish before reset acknowledgement.",
+        });
+      }
+    }
+
+    if (
+      execution.status === "succeeded" &&
+      execution.changes_state &&
+      !verifiedExecutionRecoverySchema.safeParse(execution.verification_result)
+        .success
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["verification_result"],
+        message:
+          "Successful state-changing execution requires verified recovery evidence.",
+      });
+    }
   });
 
 export type ExecutionStatus = z.infer<typeof executionStatusSchema>;
 
 export type RemediationExecution = z.infer<typeof executionSchema>;
+
+export const recoveryAttemptStatusSchema = z.enum([
+  "running",
+  "succeeded",
+  "retry",
+  "indeterminate",
+  "manual_review",
+  "interrupted",
+]);
+
+export const recoveryAttemptSchema = z
+  .object({
+    execution_id: z.uuid(),
+    attempt_number: z.number().int().min(1).max(5),
+    status: recoveryAttemptStatusSchema,
+    started_at: timestampSchema,
+    lease_expires_at: timestampSchema,
+    finished_at: timestampSchema.nullable(),
+    error_code: z
+      .string()
+      .regex(/^[a-z][a-z0-9_]{0,49}$/)
+      .nullable(),
+  })
+  .superRefine((attempt, context) => {
+    const startedAt = Date.parse(attempt.started_at);
+
+    const leaseExpiresAt = Date.parse(attempt.lease_expires_at);
+
+    if (leaseExpiresAt <= startedAt) {
+      context.addIssue({
+        code: "custom",
+        path: ["lease_expires_at"],
+        message: "Recovery lease must expire after the attempt starts.",
+      });
+    }
+
+    if ((attempt.status === "running") !== (attempt.finished_at === null)) {
+      context.addIssue({
+        code: "custom",
+        path: ["finished_at"],
+        message: "Finish timestamp is inconsistent with recovery status.",
+      });
+    }
+
+    if (
+      attempt.finished_at !== null &&
+      Date.parse(attempt.finished_at) < startedAt
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["finished_at"],
+        message: "Recovery attempt cannot finish before starting.",
+      });
+    }
+
+    const requiresError =
+      attempt.status !== "running" && attempt.status !== "succeeded";
+
+    if (requiresError !== (attempt.error_code !== null)) {
+      context.addIssue({
+        code: "custom",
+        path: ["error_code"],
+        message: "Error code is inconsistent with recovery status.",
+      });
+    }
+  });
+
+export type RecoveryAttemptStatus = z.infer<typeof recoveryAttemptStatusSchema>;
+
+export type RecoveryAttempt = z.infer<typeof recoveryAttemptSchema>;
+
+export const recoveryHistorySchema = z
+  .array(recoveryAttemptSchema)
+  .max(5)
+  .superRefine((attempts, context) => {
+    let previous: RecoveryAttempt | undefined;
+
+    for (const [index, attempt] of attempts.entries()) {
+      if (attempt.attempt_number !== index + 1) {
+        context.addIssue({
+          code: "custom",
+          path: [index, "attempt_number"],
+          message: "Recovery attempt numbers must be consecutive.",
+        });
+      }
+
+      if (
+        previous !== undefined &&
+        (previous.finished_at === null ||
+          (previous.status !== "retry" && previous.status !== "interrupted") ||
+          Date.parse(attempt.started_at) < Date.parse(previous.finished_at))
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: [index, "started_at"],
+          message: "Recovery attempt cannot follow the previous attempt.",
+        });
+      }
+
+      previous = attempt;
+    }
+  });
+
+export type RecoveryHistory = z.infer<typeof recoveryHistorySchema>;
+
+export const recoveryReconciliationResultSchema = z.enum([
+  "waiting_for_window",
+  "waiting_for_retry",
+  "in_progress",
+  "interrupted",
+  "retry",
+  "succeeded",
+  "indeterminate",
+  "manual_review",
+]);
+
+export const recoveryReconciliationSchema = z.object({
+  execution_id: z.uuid(),
+  result: recoveryReconciliationResultSchema,
+});
+
+export type RecoveryReconciliationResult = z.infer<
+  typeof recoveryReconciliationResultSchema
+>;
+
+export type RecoveryReconciliationResponse = z.infer<
+  typeof recoveryReconciliationSchema
+>;
