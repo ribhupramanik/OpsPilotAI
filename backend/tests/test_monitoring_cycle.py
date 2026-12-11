@@ -593,3 +593,174 @@ def test_monitoring_restarts_resolution_window_after_interruption(
         monitoring.session.commit.assert_called_once_with()
     else:
         monitoring.factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        "insufficient_evidence",
+        "collector_failure",
+        "stale_snapshot",
+    ],
+)
+def test_monitoring_preserves_timestamp_order_after_interruption(
+    monitoring,
+    interruption,
+):
+    for offset in (0, 15, 30):
+        evaluation_time = TIMESTAMP + offset
+        set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolution_candidate_since is None
+
+    evaluation_time = TIMESTAMP + 40
+
+    if interruption == "collector_failure":
+        monitoring.collector.collect.side_effect = RuntimeError("Collection failed")
+
+        with pytest.raises(RuntimeError, match="Collection failed"):
+            monitoring.cycle.run_once(
+                evaluation_time=evaluation_time,
+            )
+
+        monitoring.collector.collect.side_effect = None
+
+    else:
+        if interruption == "insufficient_evidence":
+            set_snapshot(
+                monitoring,
+                evaluation_time=evaluation_time,
+                availability=None,
+                request_rate=None,
+                error_rate_percent=None,
+                p95_latency_seconds=None,
+            )
+        else:
+            set_snapshot(
+                monitoring,
+                evaluation_time=TIMESTAMP + 30,
+            )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolution_candidate_since is None
+
+    for offset in (35, 40, 45, 60, 75, 90):
+        evaluation_time = TIMESTAMP + offset
+        set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolution_candidate_since is None
+
+    evaluation_time = TIMESTAMP + 105
+    set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=evaluation_time,
+    )
+
+    assert result.resolution_candidate_since == TIMESTAMP + 45
+
+    monitoring.factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "interval_seconds, offsets, expected_start",
+    [
+        (
+            5.0,
+            [0, 5, 16, *range(21, 77, 5)],
+            16,
+        ),
+        (
+            10.0,
+            [0, 10, 31, *range(41, 92, 10)],
+            31,
+        ),
+        (
+            15.0,
+            [0, 15, 30, 45, 60],
+            0,
+        ),
+        (
+            60.0,
+            [0, 60, 120, 180],
+            None,
+        ),
+    ],
+)
+def test_monitoring_resolution_respects_configured_interval(
+    monitoring,
+    interval_seconds,
+    offsets,
+    expected_start,
+):
+    cycle = MonitoringCycle(
+        metrics_collector=monitoring.collector,
+        incident_detector=IncidentDetector(),
+        loki_client=monitoring.loki,
+        session_factory=monitoring.factory,
+        interval_seconds=interval_seconds,
+    )
+
+    for offset in offsets[:-1]:
+        evaluation_time = TIMESTAMP + offset
+        set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+        result = cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolution_candidate_since is None
+
+    evaluation_time = TIMESTAMP + offsets[-1]
+    set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+    result = cycle.run_once(
+        evaluation_time=evaluation_time,
+    )
+
+    assert result.resolution_candidate_since == (
+        None if expected_start is None else TIMESTAMP + expected_start
+    )
+
+    monitoring.factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "interval_seconds",
+    [
+        True,
+        "15",
+        None,
+        0.0,
+        -1.0,
+        301.0,
+        float("nan"),
+        float("inf"),
+    ],
+)
+def test_monitoring_rejects_invalid_resolution_interval(
+    monitoring,
+    interval_seconds,
+):
+    with pytest.raises(
+        ValueError,
+        match="Invalid monitoring interval",
+    ):
+        MonitoringCycle(
+            metrics_collector=monitoring.collector,
+            incident_detector=IncidentDetector(),
+            loki_client=monitoring.loki,
+            session_factory=monitoring.factory,
+            interval_seconds=interval_seconds,
+        )

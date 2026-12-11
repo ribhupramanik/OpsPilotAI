@@ -207,6 +207,8 @@ def test_runtime_wires_dependencies_and_releases_resources(
 
         assert dependencies["session_factory"] is session_factory
 
+        assert dependencies["interval_seconds"] == settings.interval_seconds
+
         runner_class.assert_called_once_with(
             cycle=cycle_class.return_value,
             interval_seconds=30.0,
