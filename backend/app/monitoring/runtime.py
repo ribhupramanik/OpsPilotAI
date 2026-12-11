@@ -77,6 +77,7 @@ def run_monitoring(
                 incident_detector=IncidentDetector(),
                 loki_client=LokiClient(loki_http),
                 session_factory=session_factory,
+                interval_seconds=settings.interval_seconds,
             )
 
             runner = MonitoringRunner(

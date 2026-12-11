@@ -59,12 +59,28 @@ class MonitoringCycle:
         incident_detector: IncidentDetector,
         loki_client: LokiClient,
         session_factory: sessionmaker[Session],
+        interval_seconds: float = 15.0,
     ) -> None:
+        if (
+            isinstance(interval_seconds, bool)
+            or not isinstance(interval_seconds, (int, float))
+            or not math.isfinite(interval_seconds)
+            or not 1.0 <= interval_seconds <= 300.0
+        ):
+            raise ValueError("Invalid monitoring interval")
+
         self._metrics_collector = metrics_collector
         self._incident_detector = incident_detector
         self._loki_client = loki_client
         self._session_factory = session_factory
+
+        self._max_healthy_observation_gap = min(
+            2.0 * interval_seconds,
+            MAX_HEALTHY_OBSERVATION_GAP_SECONDS,
+        )
+
         self._healthy_window: tuple[float, float] | None = None
+        self._last_evaluation_time: float | None = None
 
     def run_once(
         self,
@@ -77,6 +93,14 @@ class MonitoringCycle:
         if not math.isfinite(evaluation_time) or evaluation_time < 1e-9:
             raise ValueError("Invalid evaluation timestamp")
 
+        is_new_observation = (
+            self._last_evaluation_time is None
+            or evaluation_time > self._last_evaluation_time
+        )
+
+        if is_new_observation:
+            self._last_evaluation_time = evaluation_time
+
         snapshot = self._metrics_collector.collect(
             evaluation_time=evaluation_time,
         )
@@ -88,7 +112,7 @@ class MonitoringCycle:
         if (
             detection.status == "healthy"
             and detection.evaluation_time == evaluation_time
-            and (previous_window is None or evaluation_time > previous_window[1])
+            and is_new_observation
         ):
             healthy_since = evaluation_time
 
@@ -97,7 +121,7 @@ class MonitoringCycle:
 
                 observation_gap = evaluation_time - previous_observation
 
-                if observation_gap <= MAX_HEALTHY_OBSERVATION_GAP_SECONDS:
+                if observation_gap <= self._max_healthy_observation_gap:
                     healthy_since = previous_start
 
             self._healthy_window = (
