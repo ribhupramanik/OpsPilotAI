@@ -56,6 +56,8 @@ def monitoring():
 
     session.execute.return_value.scalar_one.return_value = incident_id
 
+    session.execute.return_value.scalars.return_value.all.return_value = []
+
     factory = Mock(return_value=session)
 
     cycle = MonitoringCycle(
@@ -451,7 +453,8 @@ def test_monitoring_resolves_incidents_after_sustained_health(
     assert result.incident_ids == ()
     assert result.resolution_candidate_since == evaluation_time - 60
 
-    monitoring.factory.assert_not_called()
+    monitoring.factory.assert_called_once_with()
+    monitoring.session.commit.assert_called_once_with()
     monitoring.loki.query_range.assert_not_called()
 
 
@@ -588,11 +591,10 @@ def test_monitoring_restarts_resolution_window_after_interruption(
 
     assert result.resolution_candidate_since == TIMESTAMP + 45
 
-    if interruption == "recurring_incident":
-        monitoring.factory.assert_called_once_with()
-        monitoring.session.commit.assert_called_once_with()
-    else:
-        monitoring.factory.assert_not_called()
+    expected_transactions = 2 if interruption == "recurring_incident" else 1
+
+    assert monitoring.factory.call_count == expected_transactions
+    assert monitoring.session.commit.call_count == expected_transactions
 
 
 @pytest.mark.parametrize(
@@ -670,7 +672,8 @@ def test_monitoring_preserves_timestamp_order_after_interruption(
 
     assert result.resolution_candidate_since == TIMESTAMP + 45
 
-    monitoring.factory.assert_not_called()
+    monitoring.factory.assert_called_once_with()
+    monitoring.session.commit.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -733,7 +736,10 @@ def test_monitoring_resolution_respects_configured_interval(
         None if expected_start is None else TIMESTAMP + expected_start
     )
 
-    monitoring.factory.assert_not_called()
+    expected_transactions = 0 if expected_start is None else 1
+
+    assert monitoring.factory.call_count == expected_transactions
+    assert monitoring.session.commit.call_count == expected_transactions
 
 
 @pytest.mark.parametrize(
@@ -764,3 +770,178 @@ def test_monitoring_rejects_invalid_resolution_interval(
             session_factory=monitoring.factory,
             interval_seconds=interval_seconds,
         )
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "no_candidates",
+        "protected_candidate",
+        "resolved_candidate",
+    ],
+)
+def test_monitoring_persists_eligible_incident_resolutions(
+    monitoring,
+    outcome,
+):
+    incident_id = uuid4()
+
+    selection = Mock()
+    selection.scalars.return_value.all.return_value = (
+        [] if outcome == "no_candidates" else [incident_id]
+    )
+
+    update = Mock()
+    update.scalars.return_value.all.return_value = (
+        [incident_id] if outcome == "resolved_candidate" else []
+    )
+
+    monitoring.session.execute.side_effect = [
+        selection,
+        update,
+    ]
+
+    for offset in (0, 15, 30, 45):
+        evaluation_time = TIMESTAMP + offset
+
+        set_snapshot(
+            monitoring,
+            evaluation_time=evaluation_time,
+        )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolved_incident_ids == ()
+
+        monitoring.factory.assert_not_called()
+
+    evaluation_time = TIMESTAMP + 60
+
+    set_snapshot(
+        monitoring,
+        evaluation_time=evaluation_time,
+    )
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=evaluation_time,
+    )
+
+    assert result.detection.status == "healthy"
+    assert result.incident_ids == ()
+    assert result.resolution_candidate_since == TIMESTAMP
+
+    expected_ids = (incident_id,) if outcome == "resolved_candidate" else ()
+
+    assert result.resolved_incident_ids == expected_ids
+
+    assert monitoring.session.execute.call_count == (
+        1 if outcome == "no_candidates" else 2
+    )
+
+    monitoring.factory.assert_called_once_with()
+    monitoring.session.commit.assert_called_once_with()
+    monitoring.session.rollback.assert_not_called()
+    monitoring.session.close.assert_called_once_with()
+    monitoring.loki.query_range.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    [
+        "selection",
+        "update",
+        "commit",
+    ],
+)
+def test_monitoring_resolution_failure_rolls_back(
+    monitoring,
+    failure_stage,
+):
+    incident_id = uuid4()
+
+    selection = Mock()
+    selection.scalars.return_value.all.return_value = [incident_id]
+
+    update = Mock()
+    update.scalars.return_value.all.return_value = [incident_id]
+
+    error = RuntimeError("Incident resolution failed")
+
+    if failure_stage == "selection":
+        monitoring.session.execute.side_effect = error
+
+    elif failure_stage == "update":
+        monitoring.session.execute.side_effect = [
+            selection,
+            error,
+        ]
+
+    else:
+        monitoring.session.execute.side_effect = [
+            selection,
+            update,
+        ]
+
+        monitoring.session.commit.side_effect = error
+
+    for offset in (0, 15, 30, 45):
+        evaluation_time = TIMESTAMP + offset
+        set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+        monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        monitoring.factory.assert_not_called()
+
+    evaluation_time = TIMESTAMP + 60
+    set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+    with pytest.raises(
+        RuntimeError,
+        match="Incident resolution failed",
+    ):
+        monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+    monitoring.session.rollback.assert_called_once_with()
+    monitoring.session.close.assert_called_once_with()
+
+    if failure_stage == "commit":
+        monitoring.session.commit.assert_called_once_with()
+    else:
+        monitoring.session.commit.assert_not_called()
+
+    monitoring.session.execute.side_effect = None
+    monitoring.session.commit.side_effect = None
+
+    monitoring.factory.reset_mock()
+    monitoring.session.reset_mock()
+
+    for offset in (75, 90, 105, 120):
+        evaluation_time = TIMESTAMP + offset
+        set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolution_candidate_since is None
+        assert result.resolved_incident_ids == ()
+
+        monitoring.factory.assert_not_called()
+
+    evaluation_time = TIMESTAMP + 135
+    set_snapshot(monitoring, evaluation_time=evaluation_time)
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=evaluation_time,
+    )
+
+    assert result.resolution_candidate_since == TIMESTAMP + 75
+
+    monitoring.factory.assert_called_once_with()
+    monitoring.session.commit.assert_called_once_with()

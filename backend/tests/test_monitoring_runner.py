@@ -1,5 +1,7 @@
+from dataclasses import replace
 from threading import Event
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
@@ -323,3 +325,40 @@ def test_stop_requested_during_cycle_prevents_next_cycle(
     cycle.run_once.assert_called_once()
 
     assert stop_event.is_set()
+
+
+@pytest.mark.parametrize("resolved_count", [0, 2])
+def test_runner_logs_committed_incident_resolutions(
+    cycle,
+    stop_event,
+    resolved_count,
+):
+    resolved_ids = tuple(uuid4() for _ in range(resolved_count))
+
+    cycle.run_once.return_value = replace(
+        cycle.run_once.return_value,
+        resolved_incident_ids=resolved_ids,
+    )
+
+    runner = MonitoringRunner(
+        cycle=cycle,
+        clock=Mock(return_value=TIMESTAMP),
+    )
+
+    with patch("app.monitoring.runner.logger") as logger:
+        runner.run_forever(stop_event)
+
+    logger.info.assert_called_once()
+    logger.warning.assert_not_called()
+
+    message, *arguments = logger.info.call_args.args
+    formatted_message = message % tuple(arguments)
+
+    assert f"resolved={resolved_count}" in formatted_message
+
+    for incident_id in resolved_ids:
+        assert str(incident_id) in formatted_message
+
+    assert (
+        logger.info.call_args.kwargs["extra"]["event"] == "monitoring_cycle_completed"
+    )
