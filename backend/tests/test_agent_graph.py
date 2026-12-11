@@ -1,10 +1,11 @@
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import UUID
 
 import httpx
 import pytest
-from groq import APIConnectionError
+from groq import APIConnectionError, APIStatusError
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_groq import ChatGroq
@@ -1002,3 +1003,318 @@ def test_report_prompt_distinguishes_uncertainty_from_insufficient_evidence():
         "Root cause uncertainty alone does not require insufficient_evidence"
         in REPORT_PROMPT
     )
+
+
+@pytest.mark.parametrize(
+    "provider_code",
+    ["tool_use_failed", "json_validate_failed"],
+)
+def test_agent_recovers_from_report_generation_failure(
+    incident_context,
+    dependencies,
+    provider_code,
+):
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+    ]
+
+    report = dependencies.report_model.invoke.return_value
+
+    dependencies.report_model.invoke.side_effect = make_report_provider_error(
+        400, provider_code
+    )
+
+    fallback = dependencies.model.bind.return_value
+
+    fallback.invoke.return_value = AIMessage(
+        content=report.model_dump_json(),
+    )
+
+    result = dependencies.agent.investigate(incident_context)
+
+    assert result["status"] == "completed"
+    assert result["report"] == report
+    assert result["tool_calls_used"] == 1
+    assert len(result["evidence"]) == 2
+
+    dependencies.tools.get_metrics.assert_called_once_with(incident_context)
+
+    dependencies.tools.get_logs.assert_not_called()
+
+    dependencies.report_model.invoke.assert_called_once()
+    fallback.invoke.assert_called_once()
+
+    dependencies.model.bind.assert_called_once_with(
+        response_format={"type": "json_object"},
+    )
+
+    primary_messages = dependencies.report_model.invoke.call_args.args[0]
+
+    fallback_messages = fallback.invoke.call_args.args[0]
+
+    assert json.loads(primary_messages[1].content) == json.loads(
+        fallback_messages[1].content
+    )
+
+    assert "JSON" in fallback_messages[0].content
+
+    for field in InvestigationReport.model_fields:
+        assert f'"{field}"' in fallback_messages[0].content
+
+
+def make_report_provider_error(status_code, provider_code):
+    return APIStatusError(
+        "Synthetic provider failure",
+        response=httpx.Response(
+            status_code,
+            request=httpx.Request(
+                "POST",
+                "https://api.groq.com/openai/v1/chat/completions",
+            ),
+        ),
+        body={
+            "error": {
+                "code": provider_code,
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "status_code, provider_code",
+    [
+        (400, "invalid_request_error"),
+        (400, None),
+        (401, "invalid_api_key"),
+        (429, "rate_limit_exceeded"),
+        (503, "service_unavailable"),
+    ],
+)
+def test_agent_does_not_fallback_for_unclassified_provider_errors(
+    incident_context,
+    dependencies,
+    status_code,
+    provider_code,
+):
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+    ]
+
+    dependencies.report_model.invoke.side_effect = make_report_provider_error(
+        status_code,
+        provider_code,
+    )
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        dependencies.agent.investigate(incident_context)
+
+    assert exc.value.code == "provider_error"
+    assert exc.value.stage == "finalize"
+    assert exc.value.detail == f"http_{status_code}"
+
+    dependencies.report_model.invoke.assert_called_once()
+
+    dependencies.model.bind.return_value.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fallback_outcome",
+    [
+        "malformed_json",
+        "invalid_schema",
+        "unknown_evidence",
+        "provider_failure",
+        "non_message",
+        "non_text_content",
+    ],
+)
+def test_agent_rejects_invalid_fallback_reports(
+    incident_context,
+    dependencies,
+    fallback_outcome,
+):
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+    ]
+
+    dependencies.report_model.invoke.side_effect = make_report_provider_error(
+        400,
+        "tool_use_failed",
+    )
+
+    fallback = dependencies.model.bind.return_value
+
+    expected_code = "invalid_report"
+
+    if fallback_outcome == "malformed_json":
+        fallback.invoke.return_value = AIMessage(
+            content="invalid-sensitive-model-output",
+        )
+
+    elif fallback_outcome == "invalid_schema":
+        fallback.invoke.return_value = AIMessage(
+            content='{"status": "completed"}',
+        )
+
+    elif fallback_outcome == "unknown_evidence":
+        values = dependencies.report_model.invoke.return_value.model_dump()
+
+        values["hypotheses"][0]["evidence_ids"] = ["E999"]
+
+        fallback.invoke.return_value = AIMessage(
+            content=json.dumps(values),
+        )
+
+    elif fallback_outcome == "non_message":
+        fallback.invoke.return_value = {
+            "content": "invalid",
+        }
+
+    elif fallback_outcome == "non_text_content":
+        fallback.invoke.return_value = AIMessage(
+            content=[
+                {
+                    "type": "text",
+                    "text": "invalid",
+                },
+            ],
+        )
+
+    else:
+        fallback.invoke.side_effect = make_report_provider_error(
+            503,
+            "service_unavailable",
+        )
+
+        expected_code = "provider_error"
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        dependencies.agent.investigate(incident_context)
+
+    assert exc.value.code == expected_code
+    assert exc.value.stage == "finalize"
+
+    if fallback_outcome == "provider_failure":
+        assert exc.value.detail == "http_503"
+
+    assert "invalid-sensitive-model-output" not in str(exc.value)
+
+    dependencies.report_model.invoke.assert_called_once()
+    fallback.invoke.assert_called_once()
+
+    dependencies.tools.get_metrics.assert_called_once_with(incident_context)
+
+    dependencies.tools.get_logs.assert_not_called()
+
+
+def test_agent_prevents_fallback_after_deadline(
+    incident_context,
+    dependencies,
+):
+    clock = Mock(return_value=100.0)
+
+    agent = InvestigationAgent(
+        model=dependencies.model,
+        tools=dependencies.tools,
+        deadline_seconds=10.0,
+        clock=clock,
+    )
+
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+    ]
+
+    def expired_report(messages):
+        clock.return_value = 111.0
+
+        raise make_report_provider_error(
+            400,
+            "tool_use_failed",
+        )
+
+    dependencies.report_model.invoke.side_effect = expired_report
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        agent.investigate(incident_context)
+
+    assert exc.value.code == "deadline_exceeded"
+    assert exc.value.stage == "finalize"
+
+    dependencies.model.bind.return_value.invoke.assert_not_called()
+
+
+def test_report_prompt_accounts_for_histogram_interpolation():
+    prompt = REPORT_PROMPT.lower()
+
+    assert "histogram" in prompt
+    assert "interpolation" in prompt
+    assert "bucket" in prompt
+    assert "directly observed maximum" in prompt
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ({"code": "tool_use_failed"}, "tool_use_failed"),
+        ({"code": "json_validate_failed"}, "json_validate_failed"),
+        (None, None),
+        ({"error": "malformed"}, None),
+        ({"code": "unknown_error"}, None),
+    ],
+)
+def test_report_fallback_classifies_provider_body(body, expected):
+    from app.agents.graph import _report_fallback_code
+
+    error = make_report_provider_error(400, None)
+    error.body = body
+
+    assert _report_fallback_code(error) == expected
+
+
+def test_agent_rejects_fallback_report_after_deadline(
+    incident_context,
+    dependencies,
+):
+    clock = Mock(return_value=100.0)
+
+    agent = InvestigationAgent(
+        model=dependencies.model,
+        tools=dependencies.tools,
+        deadline_seconds=10.0,
+        clock=clock,
+    )
+
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Investigation complete"),
+    ]
+
+    dependencies.report_model.invoke.side_effect = make_report_provider_error(
+        400,
+        "tool_use_failed",
+    )
+
+    report = dependencies.report_model.invoke.return_value
+
+    fallback = dependencies.model.bind.return_value
+
+    def late_fallback(messages):
+        clock.return_value = 111.0
+
+        return AIMessage(
+            content=report.model_dump_json(),
+        )
+
+    fallback.invoke.side_effect = late_fallback
+
+    with pytest.raises(InvestigationExecutionError) as exc:
+        agent.investigate(incident_context)
+
+    assert exc.value.code == "deadline_exceeded"
+    assert exc.value.stage == "finalize"
+
+    fallback.invoke.assert_called_once()
