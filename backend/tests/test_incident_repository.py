@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -182,6 +182,160 @@ def test_database_failure_is_not_silently_ignored():
                 error_rate_percent=100.0,
             )
         )
+
+    session.commit.assert_not_called()
+    session.rollback.assert_not_called()
+
+
+def test_resolve_eligible_incidents_locks_and_updates_candidates():
+    session = Mock(spec=Session)
+
+    first_id = uuid4()
+    second_id = uuid4()
+
+    locked = Mock()
+    locked.scalars.return_value.all.return_value = [
+        first_id,
+        second_id,
+    ]
+
+    updated = Mock()
+    updated.scalars.return_value.all.return_value = [
+        first_id,
+    ]
+
+    session.execute.side_effect = [
+        locked,
+        updated,
+    ]
+
+    repository = IncidentRepository(session)
+
+    healthy_since = OBSERVED_AT + timedelta(seconds=60)
+
+    result = repository.resolve_eligible_incidents(
+        service_name="demo-api",
+        healthy_since=healthy_since,
+    )
+
+    assert result == (first_id,)
+
+    assert session.execute.call_count == 2
+
+    selection = session.execute.call_args_list[0].args[0]
+    update = session.execute.call_args_list[1].args[0]
+
+    selection_sql = str(
+        selection.compile(
+            dialect=postgresql.dialect(),
+            compile_kwargs={"literal_binds": True},
+        )
+    )
+
+    update_sql = str(
+        update.compile(
+            dialect=postgresql.dialect(),
+            compile_kwargs={"literal_binds": True},
+        )
+    )
+
+    assert "SELECT" in selection_sql
+    assert "FOR UPDATE" in selection_sql
+    assert "ORDER BY" in selection_sql
+    assert "demo-api" in selection_sql
+    assert "last_observed_at <" in selection_sql
+
+    for status in ("open", "investigating"):
+        assert f"'{status}'" in selection_sql
+
+    for kind in (
+        "target_unavailable",
+        "elevated_error_rate",
+        "high_latency",
+    ):
+        assert f"'{kind}'" in selection_sql
+
+    assert "UPDATE" in update_sql
+    assert "SET status='resolved'" in update_sql
+    assert "EXISTS" in update_sql
+    assert "NOT" in update_sql
+    assert "remediation_executions" in update_sql
+    assert "remediation_attempts" in update_sql
+    assert "investigations" in update_sql
+    assert "RETURNING" in update_sql
+
+    for status in (
+        "pending",
+        "running",
+        "pending_recovery",
+    ):
+        assert f"'{status}'" in update_sql
+
+    assert str(first_id) in update_sql
+    assert str(second_id) in update_sql
+
+    session.commit.assert_not_called()
+    session.rollback.assert_not_called()
+
+
+def test_resolve_eligible_incidents_skips_update_without_candidates():
+    session = Mock(spec=Session)
+
+    session.execute.return_value.scalars.return_value.all.return_value = []
+
+    repository = IncidentRepository(session)
+
+    result = repository.resolve_eligible_incidents(
+        service_name="demo-api",
+        healthy_since=OBSERVED_AT,
+    )
+
+    assert result == ()
+
+    session.execute.assert_called_once()
+    session.commit.assert_not_called()
+    session.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    [
+        "selection",
+        "update",
+    ],
+)
+def test_resolve_eligible_incidents_propagates_database_failure(
+    failure_stage,
+):
+    session = Mock(spec=Session)
+
+    locked = Mock()
+    locked.scalars.return_value.all.return_value = [
+        uuid4(),
+    ]
+
+    error = RuntimeError("Incident resolution database failure")
+
+    if failure_stage == "selection":
+        session.execute.side_effect = error
+    else:
+        session.execute.side_effect = [
+            locked,
+            error,
+        ]
+
+    repository = IncidentRepository(session)
+
+    with pytest.raises(
+        RuntimeError,
+        match="Incident resolution database failure",
+    ):
+        repository.resolve_eligible_incidents(
+            service_name="demo-api",
+            healthy_since=OBSERVED_AT,
+        )
+
+    assert session.execute.call_count == (1 if failure_stage == "selection" else 2)
 
     session.commit.assert_not_called()
     session.rollback.assert_not_called()
