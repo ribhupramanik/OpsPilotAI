@@ -69,10 +69,26 @@ PLANNING_PROMPT = (
     "or an unavailable monitoring target do not independently "
     "establish that a sandbox fault is active. "
     "Do not infer a fault state from operational symptoms. "
-    "Use diagnostic actions when a compatible captured fault "
-    "state is unavailable. "
+    "The sandbox_reset_candidate field is a deterministic backend "
+    "assessment of historical sandbox fault compatibility. "
+    "When sandbox_reset_candidate is true, the investigation contains "
+    "a captured fault state compatible with the incident type, "
+    "recorded as introduced no later than the first incident observation. "
+    "Consider this captured fault state alongside the operational evidence "
+    "when evaluating a conditional sandbox reset. "
+    "Uncertainty about alternative root cause hypotheses does not by itself "
+    "invalidate a compatible captured sandbox fault. "
+    "If the captured fault and operational evidence support a reset, "
+    "consider proposing it after the required diagnostic actions. "
+    "A compatible captured fault does not prove that it remains active "
+    "or establish that it is the sole root cause. "
+    "A true sandbox_reset_candidate does not require proposing a reset. "
+    "Diagnostic-only proposals and abstention remain valid outcomes. "
+    "When sandbox_reset_candidate is false, do not propose a reset. "
     "State-changing actions require separate human authorization "
     "and execution-time verification. "
+    "A planning candidate is not authorization, live fault verification, "
+    "execution eligibility or evidence of successful recovery. "
     "Do not generate commands, execution parameters or approval decisions. "
     "Do not execute any action. "
     "Preserve uncertainty and relevant investigation limitations. "
@@ -164,6 +180,7 @@ class RemediationPlanner:
         }
 
         payload = {
+            "sandbox_reset_candidate": reset_eligible,
             "incident_context": context.model_dump(
                 mode="json",
                 exclude={"incident_id", "title"},

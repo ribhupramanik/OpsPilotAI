@@ -671,7 +671,7 @@ def test_planner_filters_catalogue_by_fault_context(
         model=model,
     )
 
-    propose(
+    result = propose(
         planner,
         context=context,
     )
@@ -694,6 +694,21 @@ def test_planner_filters_catalogue_by_fault_context(
         expected.add("reset_demo_fault")
 
     assert actions == expected
+
+    assert payload["sandbox_reset_candidate"] is eligible
+
+    if context.fault_state is not None:
+        assert payload["incident_context"]["fault_state"] == (
+            context.fault_state.model_dump(mode="json")
+        )
+    else:
+        assert "fault_state" not in payload["incident_context"]
+
+    assert isinstance(result, RemediationPlan)
+
+    assert [action.action for action in result.actions] == [
+        "inspect_service_metrics",
+    ]
 
 
 @pytest.mark.parametrize(
