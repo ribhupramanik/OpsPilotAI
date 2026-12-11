@@ -80,7 +80,10 @@ from app.remediation.execution_repository import (
     ExecutionConflictError,
     ExecutionRepository,
 )
-from app.remediation.execution_safety import ExecutionSafetyError
+from app.remediation.execution_safety import (
+    ExecutionSafetyError,
+    validate_execution_eligibility,
+)
 from app.remediation.execution_schemas import ExecutionRequest
 from app.remediation.execution_service import ExecutionService
 from app.remediation.fault_client import (
@@ -6380,6 +6383,21 @@ def test_concurrent_reset_intent_reservation(
             "Synthetic interrupted reset execution",
             True,
         ),
+        (
+            "resolution_after_pending_reservation",
+            None,
+            False,
+        ),
+        (
+            "resolution_after_running_reservation",
+            None,
+            False,
+        ),
+        (
+            "resolution_before_reservation",
+            None,
+            False,
+        ),
     ],
 )
 def test_execution_service_persists_reset_intent(
@@ -6680,6 +6698,23 @@ def test_execution_service_persists_reset_intent(
 
             session.add(approval)
             session.commit()
+
+        if scenario in (
+            "resolution_after_pending_reservation",
+            "resolution_after_running_reservation",
+            "resolution_before_reservation",
+        ):
+            _verify_incident_resolution_concurrency(
+                factory=factory,
+                incident_id=incident_id,
+                attempt_id=attempt_id,
+                fingerprint=fingerprint,
+                operator_id=operator_id,
+                observed_at=observed_at,
+                scenario=scenario,
+            )
+
+            return
 
         def collect_evidence(*, authorized_fault, evaluation_time):
             nonlocal evidence, started_at
@@ -8507,9 +8542,61 @@ def test_execution_service_persists_reset_intent(
                 assert intent is None
 
         if scenario == "reset_acknowledged":
+            healthy_since = observed_at + timedelta(seconds=60)
+
+            with session_scope(factory) as observer:
+                execution = observer.get(
+                    RemediationExecution,
+                    execution_id,
+                )
+
+                assert execution is not None
+                assert execution.status == "pending_recovery"
+
+                resolved_ids = IncidentRepository(observer).resolve_eligible_incidents(
+                    service_name="demo-api",
+                    healthy_since=healthy_since,
+                )
+
+                assert incident_id not in resolved_ids
+
+                observer.rollback()
+
+            with session_scope(factory) as observer:
+                incident = observer.get(Incident, incident_id)
+
+                assert incident is not None
+                assert incident.status == "open"
+
             assert_durable_recovery_context(
                 execution_id,
             )
+
+            with session_scope(factory) as observer:
+                execution = observer.get(
+                    RemediationExecution,
+                    execution_id,
+                )
+
+                assert execution is not None
+                assert execution.status == "succeeded"
+
+                resolved_ids = IncidentRepository(observer).resolve_eligible_incidents(
+                    service_name="demo-api",
+                    healthy_since=healthy_since,
+                )
+
+                assert incident_id in resolved_ids
+
+                observer.commit()
+
+            with session_scope(factory) as observer:
+                incident = observer.get(Incident, incident_id)
+
+                assert incident is not None
+                assert incident.status == "resolved"
+                assert incident.first_observed_at == observed_at
+                assert incident.last_observed_at == observed_at
 
         else:
             assert_recovery_not_eligible(
@@ -10406,3 +10493,220 @@ def test_incident_resolution_postgres_lifecycle(
 
     finally:
         engine.dispose()
+
+
+def _verify_incident_resolution_concurrency(
+    *,
+    factory,
+    incident_id,
+    attempt_id,
+    fingerprint,
+    operator_id,
+    observed_at,
+    scenario,
+):
+    healthy_since = observed_at + timedelta(seconds=60)
+
+    resolution_first = scenario == "resolution_before_reservation"
+
+    first_ready = Event()
+    second_ready = Event()
+    release_first = Event()
+
+    backend_pids = {}
+
+    def resolve(session):
+        return IncidentRepository(session).resolve_eligible_incidents(
+            service_name="demo-api",
+            healthy_since=healthy_since,
+        )
+
+    def reserve(session):
+        (
+            attempt,
+            investigation,
+            incident,
+            approval,
+        ) = ExecutionService._load_authorization_records(
+            session,
+            attempt_id,
+        )
+
+        validate_execution_eligibility(
+            incident=incident,
+            investigation=investigation,
+            attempt=attempt,
+            approval=approval,
+            review_fingerprint=fingerprint,
+        )
+
+        assert approval is not None
+
+        repository = ExecutionRepository(session)
+
+        execution_id = repository.reserve(
+            attempt=attempt,
+            approval_id=approval.id,
+            operator_id=operator_id,
+            review_fingerprint=fingerprint,
+        )
+
+        if scenario == "resolution_after_running_reservation":
+            execution = session.get(
+                RemediationExecution,
+                execution_id,
+            )
+
+            assert execution is not None
+
+            repository.claim(
+                execution_id,
+                started_at=execution.created_at + timedelta(seconds=1),
+            )
+
+        return execution_id
+
+    first_operation = resolve if resolution_first else reserve
+    second_operation = reserve if resolution_first else resolve
+
+    def first_worker():
+        with session_scope(factory) as session:
+            session.execute(text("SET LOCAL statement_timeout = '20s'"))
+
+            backend_pids["first"] = session.scalar(text("SELECT pg_backend_pid()"))
+
+            result = first_operation(session)
+
+            first_ready.set()
+
+            assert release_first.wait(timeout=25)
+
+            session.commit()
+
+            return result
+
+    def second_worker():
+        with session_scope(factory) as session:
+            session.execute(text("SET LOCAL statement_timeout = '20s'"))
+
+            backend_pids["second"] = session.scalar(text("SELECT pg_backend_pid()"))
+
+            second_ready.set()
+
+            try:
+                result = second_operation(session)
+
+            except ExecutionSafetyError as error:
+                session.rollback()
+
+                return "rejected", error.code
+
+            session.commit()
+
+            return "completed", result
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_future = executor.submit(first_worker)
+
+        try:
+            assert first_ready.wait(timeout=10)
+
+            second_future = executor.submit(second_worker)
+
+            assert second_ready.wait(timeout=10)
+
+            assert backend_pids["first"] != backend_pids["second"]
+
+            blocked = False
+            deadline = monotonic() + 8
+
+            with session_scope(factory) as observer:
+                while monotonic() < deadline:
+                    blocked = observer.scalar(
+                        text("SELECT :first_pid = ANY(pg_blocking_pids(:second_pid))"),
+                        {
+                            "first_pid": backend_pids["first"],
+                            "second_pid": backend_pids["second"],
+                        },
+                    )
+
+                    if blocked:
+                        break
+
+                    sleep(0.05)
+
+            assert blocked, "Second transaction did not wait for the incident lock"
+
+            assert not second_future.done()
+
+        finally:
+            release_first.set()
+
+        first_result = first_future.result(timeout=25)
+
+        second_outcome, second_result = second_future.result(timeout=25)
+
+    with session_scope(factory) as session:
+        incident = session.get(Incident, incident_id)
+
+        assert incident is not None
+
+        executions = session.scalars(
+            select(RemediationExecution).where(
+                RemediationExecution.remediation_attempt_id == attempt_id
+            )
+        ).all()
+
+        if resolution_first:
+            assert incident_id in first_result
+            assert second_outcome == "rejected"
+            assert second_result == "incident_not_active"
+            assert incident.status == "resolved"
+            assert executions == []
+
+        else:
+            assert second_outcome == "completed"
+            assert incident_id not in second_result
+            assert incident.status == "open"
+
+            assert len(executions) == 1
+
+            execution = executions[0]
+
+            assert execution.id == first_result
+
+            expected_status = (
+                "running"
+                if scenario == "resolution_after_running_reservation"
+                else "pending"
+            )
+
+            assert execution.status == expected_status
+
+            assert execution.review_fingerprint == fingerprint
+
+        assert incident.first_observed_at == observed_at
+        assert incident.last_observed_at == observed_at
+
+    if resolution_first:
+        dispatcher = Mock(spec=ActionDispatcher)
+
+        service = ExecutionService(
+            session_factory=factory,
+            dispatcher=dispatcher,
+            clock=lambda: datetime.now(UTC),
+        )
+
+        with pytest.raises(
+            ExecutionSafetyError,
+            match="incident_not_active",
+        ):
+            service.run(
+                attempt_id=attempt_id,
+                request=ExecutionRequest(
+                    review_fingerprint=fingerprint,
+                ),
+                operator_id=operator_id,
+            )
+
+        assert dispatcher.mock_calls == []
