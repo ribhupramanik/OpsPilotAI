@@ -1,3 +1,5 @@
+import logging
+import re
 from uuid import UUID
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -13,6 +15,8 @@ from app.remediation.fault_binding import (
     select_stable_fault,
 )
 from app.remediation.fault_client import FaultControlClient
+
+logger = logging.getLogger("opspilot.investigation")
 
 
 class InvestigationService:
@@ -60,6 +64,29 @@ class InvestigationService:
                 )
 
                 session.commit()
+
+            detail = error.detail or ""
+
+            if detail != "provider_error" and not re.fullmatch(
+                r"http_[1-5][0-9]{2}",
+                detail,
+            ):
+                detail = "unavailable"
+
+            logger.warning(
+                "Investigation failed: "
+                "investigation_id=%s incident_id=%s "
+                "model=%s error_code=%s stage=%s detail=%s",
+                investigation_id,
+                incident_id,
+                self._model_name,
+                error.code,
+                error.stage,
+                detail,
+                extra={
+                    "event": "investigation_failed",
+                },
+            )
 
         else:
             after = capture_fault_state(
