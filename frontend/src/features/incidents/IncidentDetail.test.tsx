@@ -781,7 +781,17 @@ describe("Incident detail workspace", () => {
       expect(createInvestigationMock).toHaveBeenCalledTimes(1);
     });
 
-    it("preserves recorded investigation state across navigation", async () => {
+    it("preserves recorded investigation state and allows another investigation across navigation", async () => {
+      const nextInvestigationId = "c83dca31-5f1c-4c12-a2c8-712ae2983bcd";
+
+      createInvestigationMock
+        .mockResolvedValueOnce({
+          investigation_id: investigationId,
+        })
+        .mockResolvedValueOnce({
+          investigation_id: nextInvestigationId,
+        });
+
       renderDetail();
 
       const user = await connectOperator();
@@ -812,13 +822,30 @@ describe("Incident detail workspace", () => {
         }),
       ).toHaveAttribute("href", `/investigations/${investigationId}`);
 
-      expect(
-        screen.getByRole("button", {
-          name: "Start investigation",
-        }),
-      ).toBeDisabled();
+      const runAgainButton = screen.getByRole("button", {
+        name: "Run new investigation",
+      });
+
+      expect(runAgainButton).toBeEnabled();
 
       expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+
+      await user.click(runAgainButton);
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole("link", {
+            name: "View investigation",
+          }),
+        ).toHaveAttribute("href", `/investigations/${nextInvestigationId}`);
+      });
+
+      expect(createInvestigationMock).toHaveBeenCalledTimes(2);
+
+      expect(createInvestigationMock).toHaveBeenLastCalledWith(
+        validToken,
+        incident.id,
+      );
     });
 
     it("preserves uncertain investigation outcomes across navigation", async () => {
@@ -1155,5 +1182,168 @@ describe("Uncertain investigation outcome reconciliation", () => {
     ).not.toBeInTheDocument();
 
     expect(createInvestigationMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Repeated investigation submission", () => {
+  it("prevents duplicate submissions during a subsequent investigation", async () => {
+    const nextInvestigationId = "c83dca31-5f1c-4c12-a2c8-712ae2983bcd";
+
+    let resolveInvestigation!: (value: { investigation_id: string }) => void;
+
+    const pendingInvestigation = new Promise<{
+      investigation_id: string;
+    }>((resolve) => {
+      resolveInvestigation = resolve;
+    });
+
+    createInvestigationMock
+      .mockResolvedValueOnce({
+        investigation_id: investigationId,
+      })
+      .mockReturnValueOnce(pendingInvestigation);
+
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Start investigation",
+      }),
+    );
+
+    await screen.findByText("Investigation recorded.");
+
+    const runAgainButton = screen.getByRole("button", {
+      name: "Run new investigation",
+    });
+
+    await act(async () => {
+      runAgainButton.click();
+      runAgainButton.click();
+    });
+
+    expect(
+      await screen.findByText("Investigation in progress..."),
+    ).toBeInTheDocument();
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(2);
+
+    expect(
+      screen.getByRole("button", {
+        name: "Start investigation",
+      }),
+    ).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Back to incidents",
+      }),
+    );
+
+    await user.click(
+      await screen.findByRole("link", {
+        name: incident.title,
+      }),
+    );
+
+    expect(
+      await screen.findByText("Investigation in progress..."),
+    ).toBeInTheDocument();
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveInvestigation({
+        investigation_id: nextInvestigationId,
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("link", {
+          name: "View investigation",
+        }),
+      ).toHaveAttribute("href", `/investigations/${nextInvestigationId}`);
+    });
+
+    expect(
+      screen.getByRole("button", {
+        name: "Run new investigation",
+      }),
+    ).toBeEnabled();
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks further submissions after an uncertain subsequent investigation", async () => {
+    createInvestigationMock
+      .mockResolvedValueOnce({
+        investigation_id: investigationId,
+      })
+      .mockRejectedValueOnce(new ApiError("network_error"));
+
+    renderDetail();
+
+    const user = await connectOperator();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Start investigation",
+      }),
+    );
+
+    await screen.findByText("Investigation recorded.");
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Run new investigation",
+      }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Investigation creation could not be confirmed.",
+    );
+
+    expect(
+      screen.getByRole("button", {
+        name: "Start investigation",
+      }),
+    ).toBeDisabled();
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "View incident investigation history",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("region", {
+        name: "Unconfirmed investigation submission",
+      }),
+    ).toHaveTextContent(
+      "The outcome of the previous investigation request is uncertain.",
+    );
+
+    await user.click(
+      screen.getByRole("link", {
+        name: "Back to incident",
+      }),
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Investigation creation could not be confirmed.",
+    );
+
+    const startButton = screen.getByRole("button", {
+      name: "Start investigation",
+    });
+
+    expect(startButton).toBeDisabled();
+
+    await user.click(startButton);
+
+    expect(createInvestigationMock).toHaveBeenCalledTimes(2);
   });
 });

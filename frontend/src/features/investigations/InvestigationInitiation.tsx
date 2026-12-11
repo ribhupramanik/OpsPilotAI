@@ -47,7 +47,7 @@ export default function InvestigationInitiation({
     last_observed_at: incident.last_observed_at,
   }).success;
 
-  const [attempt] = useMutationState({
+  const attempts = useMutationState({
     filters: {
       mutationKey,
       exact: true,
@@ -55,6 +55,11 @@ export default function InvestigationInitiation({
     select: (entry) =>
       entry.state as MutationState<InvestigationCreatedResponse>,
   });
+
+  const attempt = attempts.at(-1);
+
+  const canStart =
+    eligible && (attempt === undefined || attempt.status === "success");
 
   const mutation = useMutation({
     mutationKey,
@@ -67,12 +72,19 @@ export default function InvestigationInitiation({
   });
 
   function startInvestigation() {
-    const existingAttempt = queryClient.getMutationCache().find({
-      mutationKey,
-      exact: true,
-    });
+    const existingAttempt = queryClient
+      .getMutationCache()
+      .findAll({
+        mutationKey,
+        exact: true,
+      })
+      .at(-1);
 
-    if (existingAttempt === undefined) {
+    if (
+      eligible &&
+      (existingAttempt === undefined ||
+        existingAttempt.state.status === "success")
+    ) {
       mutation.mutate();
     }
   }
@@ -188,12 +200,14 @@ export default function InvestigationInitiation({
 
         <button
           type="button"
-          disabled={!eligible || attempt !== undefined}
+          disabled={!canStart}
           onClick={startInvestigation}
           className="inline-flex items-center gap-2 rounded-lg border border-accent/30 bg-accent/10 px-4 py-2.5 text-sm font-medium text-accent transition-colors hover:bg-accent/20 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <Play className="h-4 w-4" />
-          Start investigation
+          {attempt?.status === "success"
+            ? "Run new investigation"
+            : "Start investigation"}
         </button>
       </div>
     </div>
