@@ -59,11 +59,14 @@ class MonitoringRunner:
                 logger.info(
                     "Monitoring cycle completed: "
                     "status=%s incidents=%d logs=%d "
-                    "log_evidence_status=%s",
+                    "log_evidence_status=%s resolved=%d "
+                    "resolved_ids=%s",
                     result.detection.status,
                     len(result.incident_ids),
                     len(result.logs),
                     result.log_evidence_status,
+                    len(result.resolved_incident_ids),
+                    ",".join(map(str, result.resolved_incident_ids)),
                     extra={
                         "event": "monitoring_cycle_completed",
                     },

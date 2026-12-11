@@ -10213,3 +10213,196 @@ def test_remediation_history_postgres_query(
 
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("initial_status", ["open", "investigating"])
+def test_incident_resolution_postgres_lifecycle(
+    postgres_infrastructure,
+    postgres_migrator_password,
+    monkeypatch,
+    initial_status,
+):
+    settings, _ = postgres_infrastructure
+
+    monkeypatch.setenv("OPSPILOT_POSTGRES_HOST", settings.host)
+    monkeypatch.setenv("OPSPILOT_POSTGRES_PORT", str(settings.port))
+    monkeypatch.setenv("OPSPILOT_POSTGRES_DATABASE", settings.database)
+    monkeypatch.setenv(
+        "OPSPILOT_POSTGRES_MIGRATOR_PASSWORD",
+        postgres_migrator_password,
+    )
+
+    config = Config(str(PROJECT_ROOT / "backend" / "alembic.ini"))
+    command.upgrade(config, "head")
+
+    engine = create_database_engine(settings)
+    factory = create_session_factory(engine)
+
+    service_name = f"resolution-test-{uuid4().hex}"
+
+    observed_at = datetime.now(UTC).replace(microsecond=0)
+    healthy_since = observed_at + timedelta(seconds=60)
+    recurrence_at = healthy_since + timedelta(seconds=120)
+
+    snapshot = OperationalMetricsSnapshot(
+        service_name=service_name,
+        evaluation_time=observed_at.timestamp(),
+        availability=1.0,
+        request_rate=4.0,
+        error_rate_percent=0.0,
+        p95_latency_seconds=1.475,
+        unavailable={},
+    )
+
+    detector = IncidentDetector()
+
+    try:
+        with session_scope(factory) as session:
+            repository = IncidentRepository(session)
+
+            (incident_id,) = repository.persist_detection(
+                detector.detect(snapshot),
+            )
+
+            incident = session.get(Incident, incident_id)
+            assert incident is not None
+
+            incident.status = initial_status
+
+            historical_description = incident.description
+
+            protected_records = [
+                Incident(
+                    id=uuid4(),
+                    title="Unrelated service incident",
+                    service_name=f"{service_name}-other",
+                    severity="critical",
+                    status="open",
+                    incident_kind="high_latency",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                ),
+                Incident(
+                    id=uuid4(),
+                    title="Manual incident",
+                    service_name=service_name,
+                    severity="high",
+                    status="open",
+                ),
+                Incident(
+                    id=uuid4(),
+                    title="Recent error-rate incident",
+                    service_name=service_name,
+                    severity="critical",
+                    status="open",
+                    incident_kind="elevated_error_rate",
+                    first_observed_at=healthy_since,
+                    last_observed_at=healthy_since,
+                ),
+                Incident(
+                    id=uuid4(),
+                    title="Unsupported incident kind",
+                    service_name=service_name,
+                    severity="high",
+                    status="open",
+                    incident_kind="custom_incident",
+                    first_observed_at=observed_at,
+                    last_observed_at=observed_at,
+                ),
+            ]
+
+            protected_ids = [record.id for record in protected_records]
+
+            session.add_all(protected_records)
+            session.commit()
+
+        with session_scope(factory) as session:
+            repository = IncidentRepository(session)
+
+            assert repository.resolve_eligible_incidents(
+                service_name=service_name,
+                healthy_since=healthy_since,
+            ) == (incident_id,)
+
+            session.rollback()
+
+        with session_scope(factory) as session:
+            incident = session.get(Incident, incident_id)
+
+            assert incident is not None
+            assert incident.status == initial_status
+
+        with session_scope(factory) as session:
+            repository = IncidentRepository(session)
+
+            assert repository.resolve_eligible_incidents(
+                service_name=service_name,
+                healthy_since=healthy_since,
+            ) == (incident_id,)
+
+            session.commit()
+
+        with session_scope(factory) as session:
+            incident = session.get(Incident, incident_id)
+
+            assert incident is not None
+            assert incident.status == "resolved"
+            assert incident.first_observed_at == observed_at
+            assert incident.last_observed_at == observed_at
+            assert incident.description == historical_description
+            assert incident.severity == "critical"
+
+            for protected_id in protected_ids:
+                protected = session.get(Incident, protected_id)
+
+                assert protected is not None
+                assert protected.status == "open"
+
+            repository = IncidentRepository(session)
+
+            assert (
+                repository.resolve_eligible_incidents(
+                    service_name=service_name,
+                    healthy_since=healthy_since,
+                )
+                == ()
+            )
+
+            recurrent_detection = detector.detect(
+                replace(
+                    snapshot,
+                    evaluation_time=recurrence_at.timestamp(),
+                )
+            )
+
+            (new_incident_id,) = repository.persist_detection(
+                recurrent_detection,
+            )
+
+            assert new_incident_id != incident_id
+
+            session.commit()
+
+        with session_scope(factory) as session:
+            historical = session.get(Incident, incident_id)
+            recurrent = session.get(Incident, new_incident_id)
+
+            assert historical is not None
+            assert historical.status == "resolved"
+            assert historical.first_observed_at == observed_at
+            assert historical.last_observed_at == observed_at
+
+            assert recurrent is not None
+            assert recurrent.status == "open"
+            assert recurrent.incident_kind == "high_latency"
+            assert recurrent.first_observed_at == recurrence_at
+            assert recurrent.last_observed_at == recurrence_at
+
+            assert IncidentRepository(session).persist_detection(
+                recurrent_detection,
+            ) == (new_incident_id,)
+
+            session.commit()
+
+    finally:
+        engine.dispose()

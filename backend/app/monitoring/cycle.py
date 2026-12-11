@@ -1,5 +1,6 @@
 import math
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -49,6 +50,7 @@ class MonitoringResult:
     logs: tuple[LokiLogEntry, ...]
     log_evidence_status: LogEvidenceStatus
     resolution_candidate_since: float | None = None
+    resolved_incident_ids: tuple[UUID, ...] = ()
 
 
 class MonitoringCycle:
@@ -108,6 +110,7 @@ class MonitoringCycle:
         detection = self._incident_detector.detect(snapshot)
 
         resolution_candidate_since = None
+        next_healthy_window = None
 
         if (
             detection.status == "healthy"
@@ -124,7 +127,7 @@ class MonitoringCycle:
                 if observation_gap <= self._max_healthy_observation_gap:
                     healthy_since = previous_start
 
-            self._healthy_window = (
+            next_healthy_window = (
                 healthy_since,
                 evaluation_time,
             )
@@ -133,6 +136,24 @@ class MonitoringCycle:
                 resolution_candidate_since = healthy_since
 
         if not detection.findings:
+            resolved_incident_ids = ()
+
+            if resolution_candidate_since is not None:
+                with session_scope(self._session_factory) as session:
+                    repository = IncidentRepository(session)
+
+                    resolved_incident_ids = repository.resolve_eligible_incidents(
+                        service_name=detection.service_name,
+                        healthy_since=datetime.fromtimestamp(
+                            resolution_candidate_since,
+                            tz=UTC,
+                        ),
+                    )
+
+                    session.commit()
+
+            self._healthy_window = next_healthy_window
+
             return MonitoringResult(
                 snapshot=snapshot,
                 detection=detection,
@@ -140,6 +161,7 @@ class MonitoringCycle:
                 logs=(),
                 log_evidence_status="not_requested",
                 resolution_candidate_since=resolution_candidate_since,
+                resolved_incident_ids=resolved_incident_ids,
             )
 
         logs, log_evidence_status = self._collect_logs(evaluation_time)
