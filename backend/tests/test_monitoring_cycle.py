@@ -375,3 +375,83 @@ def test_invalid_evaluation_time_is_rejected(
     monitoring.collector.collect.assert_not_called()
     monitoring.loki.query_range.assert_not_called()
     monitoring.factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "healthy_offsets, interrupted_at",
+    [
+        (
+            [0, 15, 30, 45, 60],
+            None,
+        ),
+        (
+            [0, 15, 45, 60, 75, 90, 105],
+            30,
+        ),
+        (
+            [0, 15, 90, 105, 120, 135, 150],
+            None,
+        ),
+    ],
+    ids=[
+        "continuous_healthy_window",
+        "insufficient_evidence_restarts_window",
+        "monitoring_gap_restarts_window",
+    ],
+)
+def test_monitoring_resolves_incidents_after_sustained_health(
+    monitoring,
+    healthy_offsets,
+    interrupted_at,
+):
+    offsets = list(healthy_offsets)
+
+    if interrupted_at is not None:
+        offsets.append(interrupted_at)
+
+    offsets.sort()
+
+    for offset in offsets[:-1]:
+        evaluation_time = TIMESTAMP + offset
+
+        if offset == interrupted_at:
+            set_snapshot(
+                monitoring,
+                evaluation_time=evaluation_time,
+                availability=None,
+                request_rate=None,
+                error_rate_percent=None,
+                p95_latency_seconds=None,
+            )
+        else:
+            set_snapshot(
+                monitoring,
+                evaluation_time=evaluation_time,
+            )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.incident_ids == ()
+        assert result.resolution_candidate_since is None
+
+    evaluation_time = TIMESTAMP + offsets[-1]
+
+    set_snapshot(
+        monitoring,
+        evaluation_time=evaluation_time,
+    )
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=evaluation_time,
+    )
+
+    assert result.detection.status == "healthy"
+    assert result.incident_ids == ()
+    assert result.resolution_candidate_since == evaluation_time - 60
+
+    monitoring.factory.assert_not_called()
+    monitoring.loki.query_range.assert_not_called()
+
+
