@@ -88,6 +88,7 @@ class MonitoringCycle:
         if (
             detection.status == "healthy"
             and detection.evaluation_time == evaluation_time
+            and (previous_window is None or evaluation_time > previous_window[1])
         ):
             healthy_since = evaluation_time
 
@@ -96,7 +97,7 @@ class MonitoringCycle:
 
                 observation_gap = evaluation_time - previous_observation
 
-                if 0 < observation_gap <= MAX_HEALTHY_OBSERVATION_GAP_SECONDS:
+                if observation_gap <= MAX_HEALTHY_OBSERVATION_GAP_SECONDS:
                     healthy_since = previous_start
 
             self._healthy_window = (

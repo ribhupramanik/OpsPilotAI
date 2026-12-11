@@ -455,3 +455,141 @@ def test_monitoring_resolves_incidents_after_sustained_health(
     monitoring.loki.query_range.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        "duplicate_timestamp",
+        "backward_timestamp",
+        "stale_snapshot",
+        "invalid_timestamp",
+        "collector_failure",
+        "recurring_incident",
+    ],
+)
+def test_monitoring_restarts_resolution_window_after_interruption(
+    monitoring,
+    interruption,
+):
+    for offset in (0, 15, 30):
+        evaluation_time = TIMESTAMP + offset
+
+        set_snapshot(
+            monitoring,
+            evaluation_time=evaluation_time,
+        )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolution_candidate_since is None
+
+    if interruption == "duplicate_timestamp":
+        evaluation_time = TIMESTAMP + 30
+
+        set_snapshot(
+            monitoring,
+            evaluation_time=evaluation_time,
+        )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolution_candidate_since is None
+
+    elif interruption == "backward_timestamp":
+        evaluation_time = TIMESTAMP + 25
+
+        set_snapshot(
+            monitoring,
+            evaluation_time=evaluation_time,
+        )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.resolution_candidate_since is None
+
+    elif interruption == "stale_snapshot":
+        set_snapshot(
+            monitoring,
+            evaluation_time=TIMESTAMP + 30,
+        )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=TIMESTAMP + 40,
+        )
+
+        assert result.resolution_candidate_since is None
+
+    elif interruption == "invalid_timestamp":
+        with pytest.raises(ValueError):
+            monitoring.cycle.run_once(
+                evaluation_time=float("nan"),
+            )
+
+    elif interruption == "collector_failure":
+        monitoring.collector.collect.side_effect = RuntimeError(
+            "Unexpected collection failure"
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match="Unexpected collection failure",
+        ):
+            monitoring.cycle.run_once(
+                evaluation_time=TIMESTAMP + 40,
+            )
+
+        monitoring.collector.collect.side_effect = None
+
+    else:
+        set_snapshot(
+            monitoring,
+            evaluation_time=TIMESTAMP + 40,
+            error_rate_percent=100.0,
+        )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=TIMESTAMP + 40,
+        )
+
+        assert result.detection.status == "incident"
+        assert result.incident_ids == (monitoring.incident_id,)
+        assert result.resolution_candidate_since is None
+
+    for offset in (45, 60, 75, 90):
+        evaluation_time = TIMESTAMP + offset
+
+        set_snapshot(
+            monitoring,
+            evaluation_time=evaluation_time,
+        )
+
+        result = monitoring.cycle.run_once(
+            evaluation_time=evaluation_time,
+        )
+
+        assert result.detection.status == "healthy"
+        assert result.resolution_candidate_since is None
+
+    evaluation_time = TIMESTAMP + 105
+
+    set_snapshot(
+        monitoring,
+        evaluation_time=evaluation_time,
+    )
+
+    result = monitoring.cycle.run_once(
+        evaluation_time=evaluation_time,
+    )
+
+    assert result.resolution_candidate_since == TIMESTAMP + 45
+
+    if interruption == "recurring_incident":
+        monitoring.factory.assert_called_once_with()
+        monitoring.session.commit.assert_called_once_with()
+    else:
+        monitoring.factory.assert_not_called()
