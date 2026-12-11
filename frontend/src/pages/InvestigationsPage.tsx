@@ -16,13 +16,15 @@ function UnconfirmedInvestigationSubmission({
 }: {
   incidentId: string;
 }) {
-  const [attempt] = useMutationState({
+  const attempts = useMutationState({
     filters: {
       mutationKey: investigationCreationKey(incidentId),
       exact: true,
     },
     select: (entry) => entry.state,
   });
+
+  const attempt = attempts.at(-1);
 
   if (
     attempt?.status !== "error" ||

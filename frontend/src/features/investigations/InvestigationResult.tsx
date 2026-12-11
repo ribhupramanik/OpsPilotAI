@@ -41,6 +41,54 @@ const sourceLabels = {
   loki: "Loki",
 };
 
+function getInvestigationFailureDetails(errorCode: string) {
+  switch (errorCode) {
+    case "provider_error":
+      return {
+        category: "Provider error",
+        guidance:
+          "Review the API service logs for the provider error before running another investigation.",
+      };
+
+    case "invalid_report":
+      return {
+        category: "Invalid AI response",
+        guidance:
+          "Review the investigation validation diagnostics before running another investigation.",
+      };
+
+    case "deadline_exceeded":
+      return {
+        category: "Investigation deadline exceeded",
+        guidance:
+          "Review provider and observability service responsiveness before running another investigation.",
+      };
+
+    default:
+      return {
+        category: "Unknown investigation failure",
+        guidance:
+          "Review the operational service logs before attempting another investigation.",
+      };
+  }
+}
+
+function getInvestigationStageLabel(errorStage: string): string {
+  switch (errorStage) {
+    case "reason":
+      return "Agent reasoning";
+
+    case "execute_tools":
+      return "Evidence collection";
+
+    case "finalize":
+      return "Report generation";
+
+    default:
+      return "Unknown stage";
+  }
+}
+
 function formatTimestamp(value: string): string {
   return new Date(value).toISOString().slice(0, 19).replace("T", " ") + " UTC";
 }
@@ -237,8 +285,39 @@ export default function InvestigationResult({
 
                 <p className="mt-2 text-sm leading-relaxed text-muted">
                   The investigation was recorded, but the AI agent did not
-                  produce a validated report. Review the operational service
-                  logs before attempting another investigation.
+                  produce a validated report.
+                </p>
+
+                <dl className="mt-4 grid gap-4 rounded-lg border border-border bg-background p-4 sm:grid-cols-2">
+                  <div>
+                    <dt className="text-xs font-medium text-muted">
+                      Failure category
+                    </dt>
+
+                    <dd className="mt-1 text-sm font-medium text-foreground">
+                      {
+                        getInvestigationFailureDetails(investigation.error_code)
+                          .category
+                      }
+                    </dd>
+                  </div>
+
+                  <div>
+                    <dt className="text-xs font-medium text-muted">
+                      Execution stage
+                    </dt>
+
+                    <dd className="mt-1 text-sm font-medium text-foreground">
+                      {getInvestigationStageLabel(investigation.error_stage)}
+                    </dd>
+                  </div>
+                </dl>
+
+                <p className="mt-4 text-sm leading-relaxed text-muted">
+                  {
+                    getInvestigationFailureDetails(investigation.error_code)
+                      .guidance
+                  }
                 </p>
 
                 <p className="mt-3 text-xs text-muted">
@@ -371,10 +450,7 @@ export default function InvestigationResult({
           </>
         )}
 
-        <RemediationInitiation
-          token={token}
-          investigation={investigation}
-        />
+        <RemediationInitiation token={token} investigation={investigation} />
 
         <ResultSection title="Investigation metadata">
           <div className="mb-5 flex items-center gap-3">
