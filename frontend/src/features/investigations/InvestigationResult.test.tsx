@@ -615,9 +615,9 @@ describe("Investigation result workspace", () => {
 
     expect(
       screen.getByRole("button", {
-        name: "Start investigation",
+        name: "Run new investigation",
       }),
-    ).toBeDisabled();
+    ).toBeEnabled();
 
     expect(createInvestigationMock).toHaveBeenCalledTimes(1);
 
@@ -1388,4 +1388,86 @@ describe("Remediation submission protection across workspaces", () => {
 
     expect(createRemediationAttemptMock).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("Investigation failure diagnostics", () => {
+  it.each([
+    {
+      errorCode: "provider_error",
+      errorStage: "finalize",
+      category: "Provider error",
+      stage: "Report generation",
+      guidance: "Review the API service logs for the provider error",
+    },
+    {
+      errorCode: "invalid_report",
+      errorStage: "reason",
+      category: "Invalid AI response",
+      stage: "Agent reasoning",
+      guidance: "Review the investigation validation diagnostics",
+    },
+    {
+      errorCode: "deadline_exceeded",
+      errorStage: "execute_tools",
+      category: "Investigation deadline exceeded",
+      stage: "Evidence collection",
+      guidance: "Review provider and observability service responsiveness",
+    },
+    {
+      errorCode: "sensitive-provider-error",
+      errorStage: "sensitive-internal-stage",
+      category: "Unknown investigation failure",
+      stage: "Unknown stage",
+      guidance: "Review the operational service logs",
+    },
+  ])(
+    "presents safe diagnostics for $errorCode at $errorStage",
+    async ({ errorCode, errorStage, category, stage, guidance }) => {
+      getInvestigationMock.mockResolvedValue({
+        ...investigation,
+        status: "failed",
+        report: null,
+        evidence: [],
+        tool_calls_used: null,
+        error_code: errorCode,
+        error_stage: errorStage,
+      });
+
+      renderResult();
+
+      await connectOperator();
+
+      const failure = await screen.findByRole("region", {
+        name: "Investigation failure",
+      });
+
+      expect(within(failure).getByText(category)).toBeInTheDocument();
+
+      expect(within(failure).getByText(stage)).toBeInTheDocument();
+
+      expect(failure).toHaveTextContent(guidance);
+
+      expect(
+        within(failure).queryByText(errorCode, {
+          exact: true,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        within(failure).queryByText(errorStage, {
+          exact: true,
+        }),
+      ).not.toBeInTheDocument();
+
+      expect(
+        screen.getByRole("button", {
+          name: "Generate remediation plan",
+        }),
+      ).toBeDisabled();
+
+      expect(createRemediationAttemptMock).not.toHaveBeenCalled();
+
+      expect(createInvestigationMock).not.toHaveBeenCalled();
+    },
+  );
 });
