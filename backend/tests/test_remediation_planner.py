@@ -932,3 +932,22 @@ def test_planner_does_not_retry_contextual_policy_rejection():
     assert captured.value.code == "policy_rejected"
 
     assert invoke.call_count == 1
+
+
+def test_planner_prompt_preserves_operational_measurement_scope():
+    from app.remediation.planner import PLANNING_PROMPT
+
+    assert (
+        "Do not treat investigation-derived estimates as measured operational facts"
+        in PLANNING_PROMPT
+    )
+
+    assert (
+        "Respect the observation time and measurement scope of supporting evidence"
+        in PLANNING_PROMPT
+    )
+
+    assert (
+        "Do not extrapolate request rates or log counts across the incident duration"
+        in PLANNING_PROMPT
+    )

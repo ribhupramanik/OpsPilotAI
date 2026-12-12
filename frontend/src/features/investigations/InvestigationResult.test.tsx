@@ -1457,7 +1457,7 @@ describe("Investigation failure diagnostics", () => {
         within(failure).queryByText(errorStage, {
           exact: true,
         }),
-      ).not.toBeInTheDocument();
+      ).not.toBeInTheDocument();ko
 
       expect(
         screen.getByRole("button", {
