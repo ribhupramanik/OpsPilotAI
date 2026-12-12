@@ -120,9 +120,12 @@ def test_metrics_tool_retrieves_incident_time_evidence(
 
     assert summaries == {
         "availability=1; target reachability at observation time",
-        "request_rate=4.8 requests/s; estimated order-request rate over preceding 60 seconds",
-        "error_rate_percent=100%; estimated HTTP 5xx percentage over preceding 60 seconds",
-        "p95_latency_seconds=0.0047 s; histogram-based estimated order-request p95 over preceding 60 seconds",
+        "request_rate=4.8 requests/s; estimated order-request rate "
+        "over preceding 60 seconds",
+        "error_rate_percent=100%; estimated HTTP 5xx percentage "
+        "over preceding 60 seconds",
+        "p95_latency_seconds=0.0047 s; histogram-based estimated "
+        "order-request p95 over preceding 60 seconds",
     }
 
 
@@ -150,7 +153,8 @@ def test_metrics_tool_preserves_partial_evidence(
 
     assert {observation.summary for observation in result.observations} == {
         "availability=1; target reachability at observation time",
-        "request_rate=4.8 requests/s; estimated order-request rate over preceding 60 seconds",
+        "request_rate=4.8 requests/s; estimated order-request rate "
+        "over preceding 60 seconds",
     }
 
     assert "error_rate_percent: query_failed" in result.limitations
