@@ -1,7 +1,7 @@
 import json
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -37,6 +37,15 @@ METRIC_UNITS = {
     "request_rate": " requests/s",
     "error_rate_percent": "%",
     "p95_latency_seconds": " s",
+}
+
+METRIC_SCOPES = {
+    "availability": "target reachability at observation time",
+    "request_rate": ("estimated order-request rate over preceding 60 seconds"),
+    "error_rate_percent": ("estimated HTTP 5xx percentage over preceding 60 seconds"),
+    "p95_latency_seconds": (
+        "histogram-based estimated order-request p95 over preceding 60 seconds"
+    ),
 }
 
 ALLOWED_UNAVAILABLE_REASONS = frozenset(
@@ -115,7 +124,7 @@ class InvestigationTools:
                 EvidenceObservation(
                     source="prometheus",
                     observed_at=context.last_observed_at,
-                    summary=f"{metric}={value:g}{unit}",
+                    summary=(f"{metric}={value:g}{unit}; {METRIC_SCOPES[metric]}"),
                 )
             )
 
@@ -138,9 +147,29 @@ class InvestigationTools:
         self,
         context: IncidentContext,
     ) -> ToolResult:
-        return self.get_logs_at(
+        result = self.get_logs_at(
             target_service=context.service_name,
             evaluation_time=context.last_observed_at,
+        )
+
+        scope = (
+            f"lookback: up to {LOG_WINDOW_SECONDS} seconds; "
+            f"retrieval limit: {LOG_LIMIT} records; "
+            "not an incident-wide request count"
+        )
+
+        if result.status == "possibly_truncated":
+            scope += "; retrieval may be truncated"
+
+        return replace(
+            result,
+            observations=tuple(
+                replace(
+                    observation,
+                    summary=f"{observation.summary}; {scope}",
+                )
+                for observation in result.observations
+            ),
         )
 
     def get_logs_at(
