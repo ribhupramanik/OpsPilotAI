@@ -1336,8 +1336,8 @@ def test_investigation_prompt_prohibits_unsupported_traffic_extrapolation(
     )
 
     assert (
-        "Do not estimate incident-wide request counts without incident-wide measurements"
-        in prompt
+        "Do not estimate incident-wide request counts "
+        "without incident-wide measurements" in prompt
     )
 
     assert "Do not infer missing requests from retrieved log counts alone" in prompt
@@ -1350,8 +1350,8 @@ def test_report_prompt_distinguishes_measurement_types():
     )
 
     assert (
-        "Incident observation timestamps do not establish continuous measurement coverage"
-        in REPORT_PROMPT
+        "Incident observation timestamps do not establish "
+        "continuous measurement coverage" in REPORT_PROMPT
     )
 
     assert (
