@@ -1318,3 +1318,42 @@ def test_agent_rejects_fallback_report_after_deadline(
     assert exc.value.stage == "finalize"
 
     fallback.invoke.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        REASONING_PROMPT,
+        REPORT_PROMPT,
+    ],
+)
+def test_investigation_prompt_prohibits_unsupported_traffic_extrapolation(
+    prompt,
+):
+    assert (
+        "Do not extrapolate a short-window request rate across the entire incident"
+        in prompt
+    )
+
+    assert (
+        "Do not estimate incident-wide request counts without incident-wide measurements"
+        in prompt
+    )
+
+    assert "Do not infer missing requests from retrieved log counts alone" in prompt
+
+
+def test_report_prompt_distinguishes_measurement_types():
+    assert (
+        "Distinguish instant observations from lookback-window estimates"
+        in REPORT_PROMPT
+    )
+
+    assert (
+        "Incident observation timestamps do not establish continuous measurement coverage"
+        in REPORT_PROMPT
+    )
+
+    assert (
+        "Do not treat histogram quantiles as exact request durations" in REPORT_PROMPT
+    )

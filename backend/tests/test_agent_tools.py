@@ -119,10 +119,10 @@ def test_metrics_tool_retrieves_incident_time_evidence(
     summaries = {observation.summary for observation in result.observations}
 
     assert summaries == {
-        "availability=1",
-        "request_rate=4.8 requests/s",
-        "error_rate_percent=100%",
-        "p95_latency_seconds=0.0047 s",
+        "availability=1; target reachability at observation time",
+        "request_rate=4.8 requests/s; estimated order-request rate over preceding 60 seconds",
+        "error_rate_percent=100%; estimated HTTP 5xx percentage over preceding 60 seconds",
+        "p95_latency_seconds=0.0047 s; histogram-based estimated order-request p95 over preceding 60 seconds",
     }
 
 
@@ -149,8 +149,8 @@ def test_metrics_tool_preserves_partial_evidence(
     assert len(result.observations) == 2
 
     assert {observation.summary for observation in result.observations} == {
-        "availability=1",
-        "request_rate=4.8 requests/s",
+        "availability=1; target reachability at observation time",
+        "request_rate=4.8 requests/s; estimated order-request rate over preceding 60 seconds",
     }
 
     assert "error_rate_percent: query_failed" in result.limitations
@@ -619,3 +619,61 @@ def test_malformed_json_with_valid_labels_is_excluded(
     assert result.observations == ()
 
     assert "1 invalid log records excluded" in result.limitations
+
+
+@pytest.mark.parametrize(
+    ("record_count", "expected_status"),
+    [
+        (47, "available"),
+        (100, "possibly_truncated"),
+    ],
+)
+def test_investigation_log_evidence_preserves_retrieval_scope(
+    incident_context,
+    dependencies,
+    record_count,
+    expected_status,
+):
+    tools, _, loki = dependencies
+
+    context = incident_context.model_copy(
+        update={
+            "first_observed_at": OBSERVED_AT - timedelta(hours=1),
+        }
+    )
+
+    loki.query_range.return_value = [
+        make_log(
+            {
+                "status_code": 200,
+                "duration_ms": 1007.31,
+            },
+            timestamp_ns=END_NS - (index + 1) * 1000,
+        )
+        for index in range(record_count)
+    ]
+
+    result = tools.get_logs(context)
+
+    assert result.status == expected_status
+    assert len(result.observations) == 1
+
+    observation = result.observations[0]
+
+    assert observation.observed_at == OBSERVED_AT
+
+    assert f"{record_count} order-request log records" in observation.summary
+    assert "lookback: up to 60 seconds" in observation.summary
+    assert "retrieval limit: 100 records" in observation.summary
+    assert "not an incident-wide request count" in observation.summary
+
+    if expected_status == "possibly_truncated":
+        assert "retrieval may be truncated" in observation.summary
+
+    loki.query_range.assert_called_once_with(
+        LOG_QUERY,
+        start_ns=START_NS,
+        end_ns=END_NS,
+        limit=100,
+        direction="backward",
+    )
