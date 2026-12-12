@@ -6,6 +6,7 @@ from app.observability.prometheus import (
 )
 
 SERVICE_NAME = "demo-api"
+METRIC_LOOKBACK_SECONDS = 60
 
 AVAILABILITY_QUERY = 'up{job="demo-api"}'
 

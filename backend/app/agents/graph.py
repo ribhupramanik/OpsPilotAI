@@ -2,6 +2,7 @@ import json
 import logging
 import math
 from collections.abc import Callable
+from datetime import UTC, timedelta
 from time import monotonic
 from typing import Literal
 from uuid import uuid4
@@ -34,7 +35,9 @@ from app.agents.state import (
     InvestigationState,
     initialize_investigation,
 )
-from app.agents.tools import InvestigationTools
+from app.agents.tools import EPOCH, InvestigationTools
+from app.monitoring.cycle import LOG_LIMIT, LOG_WINDOW_SECONDS
+from app.observability.metrics import METRIC_LOOKBACK_SECONDS
 
 logger = logging.getLogger("opspilot.investigation")
 MAX_TOOL_CALLS = 2
@@ -110,6 +113,15 @@ REASONING_PROMPT = (
 REPORT_PROMPT = (
     "Generate a structured operational incident investigation report. "
     "Use only the supplied incident context and operational evidence. "
+    "Use measurement_context as the authoritative query scope. "
+    "Describe the measurement window explicitly in the summary. "
+    "Query boundaries describe requested measurement scope, "
+    "not guaranteed continuous data coverage. "
+    "Do not describe the incident observation span as the "
+    "measurement window. "
+    "Normal histogram interpolation is not an instrumentation fault. "
+    "Do not present unsupported mechanisms as evidence-supported hypotheses. "
+    "A low confidence label does not justify an unsupported hypothesis. "
     "Every hypothesis must reference existing evidence identifiers. "
     "Reference every evidence identifier needed to support each hypothesis. "
     "Distinguish observed symptoms from possible root causes. "
@@ -168,23 +180,6 @@ REPORT_PROMPT = (
 
 def _report_fallback_code(error: APIError) -> str | None:
     return structured_output_failure_code(error)
-
-    body = error.body
-
-    if not isinstance(body, dict):
-        return None
-
-    payload = body.get("error", body)
-
-    if not isinstance(payload, dict):
-        return None
-
-    code = payload.get("code")
-
-    if code in ("tool_use_failed", "json_validate_failed"):
-        return code
-
-    return None
 
 
 class InvestigationAgent:
@@ -317,6 +312,68 @@ class InvestigationAgent:
             mode="json",
             exclude={"incident_id", "title"},
         )
+
+    @staticmethod
+    def _measurement_context(
+        context: IncidentContext,
+        evidence: list[EvidenceRecord],
+    ) -> dict:
+        evidence_windows = {}
+
+        for record in evidence:
+            evaluated_at = record.observed_at.astimezone(UTC)
+
+            window = {
+                "kind": "unknown",
+                "evaluated_at": evaluated_at.isoformat(),
+            }
+
+            if record.source == "loki":
+                start_at = max(
+                    EPOCH,
+                    evaluated_at - timedelta(seconds=LOG_WINDOW_SECONDS),
+                )
+
+                window.update(
+                    kind="bounded_log_retrieval",
+                    query_start_at=start_at.isoformat(),
+                    lookback_seconds=LOG_WINDOW_SECONDS,
+                    retrieval_limit=LOG_LIMIT,
+                )
+
+            else:
+                metric, separator, _ = record.summary.partition("=")
+
+                if separator and metric == "availability":
+                    window["kind"] = "instant_reachability"
+
+                elif separator and metric in (
+                    "request_rate",
+                    "error_rate_percent",
+                    "p95_latency_seconds",
+                ):
+                    start_at = evaluated_at - timedelta(
+                        seconds=METRIC_LOOKBACK_SECONDS,
+                    )
+
+                    window.update(
+                        kind="metric_lookback",
+                        query_start_at=start_at.isoformat(),
+                        lookback_seconds=METRIC_LOOKBACK_SECONDS,
+                    )
+
+            evidence_windows[record.evidence_id] = window
+
+        observation_span = (
+            context.last_observed_at.astimezone(UTC)
+            - context.first_observed_at.astimezone(UTC)
+        ).total_seconds()
+
+        return {
+            "incident_observation_span_seconds": observation_span,
+            "continuous_incident_coverage_established": False,
+            "evidence_windows": evidence_windows,
+        }
 
     def _reason(
         self,
@@ -603,6 +660,10 @@ class InvestigationAgent:
         else:
             payload = {
                 "incident_context": self._model_context(state["incident_context"]),
+                "measurement_context": self._measurement_context(
+                    state["incident_context"],
+                    evidence,
+                ),
                 "evidence": [record.model_dump(mode="json") for record in evidence],
                 "limitations": limitations,
             }
