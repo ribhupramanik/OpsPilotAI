@@ -6,7 +6,7 @@ from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
-from groq import APIError, APIStatusError
+from groq import APIError
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import (
     AIMessage,
@@ -20,7 +20,10 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import ValidationError
 
-from app.agents.llm import provider_error_detail
+from app.agents.llm import (
+    provider_error_detail,
+    structured_output_failure_code,
+)
 from app.agents.schemas import (
     EvidenceRecord,
     IncidentContext,
@@ -164,8 +167,7 @@ REPORT_PROMPT = (
 
 
 def _report_fallback_code(error: APIError) -> str | None:
-    if not isinstance(error, APIStatusError) or error.status_code != 400:
-        return None
+    return structured_output_failure_code(error)
 
     body = error.body
 

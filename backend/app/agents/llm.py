@@ -11,6 +11,28 @@ def provider_error_detail(error: APIError) -> str:
     return "provider_error"
 
 
+def structured_output_failure_code(error: APIError) -> str | None:
+    if not isinstance(error, APIStatusError) or error.status_code != 400:
+        return None
+
+    body = error.body
+
+    if not isinstance(body, dict):
+        return None
+
+    payload = body.get("error", body)
+
+    if not isinstance(payload, dict):
+        return None
+
+    code = payload.get("code")
+
+    if code in ("tool_use_failed", "json_validate_failed"):
+        return code
+
+    return None
+
+
 def create_llm(settings: LLMSettings) -> ChatGroq:
     return ChatGroq(
         model=settings.model,
