@@ -96,3 +96,42 @@ def test_state_changing_actions_always_require_approval():
 def test_catalogue_keys_match_action_definitions():
     for action, definition in ACTION_CATALOGUE.items():
         assert definition.action == action
+
+
+@pytest.mark.parametrize(
+    ("action", "required_phrases"),
+    [
+        (
+            "check_service_health",
+            (
+                "current health endpoint",
+                "not historical application health",
+            ),
+        ),
+        (
+            "inspect_service_metrics",
+            (
+                "execution-time evaluation",
+                "preceding 60 seconds",
+                "histogram-based p95 estimate",
+            ),
+        ),
+        (
+            "inspect_service_logs",
+            (
+                "execution-time evaluation",
+                "up to 60 seconds",
+                "100 records",
+                "not complete incident history",
+            ),
+        ),
+    ],
+)
+def test_diagnostic_descriptions_preserve_execution_scope(
+    action,
+    required_phrases,
+):
+    description = get_action_definition(action).description.lower()
+
+    for phrase in required_phrases:
+        assert phrase in description

@@ -5,9 +5,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from groq import APIError
+from groq import APIError, APIStatusError
 from langchain_core.exceptions import OutputParserException
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langsmith.utils import tracing_is_enabled
 from pydantic import ValidationError
 
@@ -17,6 +17,7 @@ from app.agents.schemas import (
     InvestigationReport,
 )
 from app.remediation.planner import (
+    PLANNING_PROMPT,
     RemediationAbstention,
     RemediationPlanner,
     RemediationPlanningError,
@@ -935,7 +936,6 @@ def test_planner_does_not_retry_contextual_policy_rejection():
 
 
 def test_planner_prompt_preserves_operational_measurement_scope():
-    from app.remediation.planner import PLANNING_PROMPT
 
     assert (
         "Do not treat investigation-derived estimates as measured operational facts"
@@ -951,3 +951,311 @@ def test_planner_prompt_preserves_operational_measurement_scope():
         "Do not extrapolate request rates or log counts across the incident duration"
         in PLANNING_PROMPT
     )
+
+
+def test_planner_prompt_respects_diagnostic_capabilities():
+    assert (
+        "Do not claim capabilities beyond the supplied action descriptions"
+        in PLANNING_PROMPT
+    )
+
+    assert (
+        "Execution-time observations do not establish historical health"
+        in PLANNING_PROMPT
+    )
+
+    assert (
+        "Bounded log retrieval does not provide complete incident history"
+        in PLANNING_PROMPT
+    )
+
+    assert (
+        "Distinguish actions available for execution "
+        "from additional diagnostic recommendations" in PLANNING_PROMPT
+    )
+
+
+def make_planner_provider_error(status_code, provider_code):
+    return APIStatusError(
+        "Sensitive provider failure",
+        response=httpx.Response(
+            status_code,
+            request=httpx.Request(
+                "POST",
+                "https://api.groq.com/openai/v1/chat/completions",
+            ),
+        ),
+        body={
+            "error": {
+                "code": provider_code,
+                "message": "Sensitive generated content",
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "provider_code",
+    [
+        "tool_use_failed",
+        "json_validate_failed",
+    ],
+)
+def test_planner_recovers_from_provider_structured_output_failure(
+    provider_code,
+):
+    model = make_model()
+
+    primary = model.with_structured_output.return_value
+    fallback = model.bind.return_value
+
+    primary.invoke.side_effect = make_planner_provider_error(
+        400,
+        provider_code,
+    )
+
+    fallback.invoke.return_value = AIMessage(
+        content=make_plan().model_dump_json(),
+    )
+
+    planner = RemediationPlanner(model=model)
+
+    result = propose(planner)
+
+    assert isinstance(result, RemediationPlan)
+
+    assert result.actions[0].action == "inspect_service_metrics"
+
+    primary.invoke.assert_called_once()
+    fallback.invoke.assert_called_once()
+
+    model.bind.assert_called_once_with(
+        response_format={"type": "json_object"},
+    )
+
+    primary_messages = primary.invoke.call_args.args[0]
+    fallback_messages = fallback.invoke.call_args.args[0]
+
+    assert json.loads(primary_messages[1].content) == json.loads(
+        fallback_messages[1].content
+    )
+
+    assert PLANNING_PROMPT in fallback_messages[0].content
+
+    for field in RemediationProposal.model_fields:
+        assert f'"{field}"' in fallback_messages[0].content
+
+    assert "Sensitive generated content" not in str(fallback_messages)
+    assert "Sensitive provider failure" not in str(fallback_messages)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "provider_code"),
+    [
+        (400, "invalid_request_error"),
+        (400, None),
+        (401, "invalid_api_key"),
+        (429, "rate_limit_exceeded"),
+        (503, "service_unavailable"),
+        (503, "tool_use_failed"),
+    ],
+)
+def test_planner_does_not_fallback_for_unclassified_provider_errors(
+    status_code,
+    provider_code,
+):
+    model = make_model()
+
+    primary = model.with_structured_output.return_value
+
+    primary.invoke.side_effect = make_planner_provider_error(
+        status_code,
+        provider_code,
+    )
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as captured:
+        propose(planner)
+
+    assert captured.value.code == "provider_error"
+    assert captured.value.detail == f"http_{status_code}"
+
+    primary.invoke.assert_called_once()
+    model.bind.assert_not_called()
+
+    assert "Sensitive generated content" not in str(captured.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "not valid JSON",
+        "{}",
+        '{"summary": "Invalid proposal", "actions": []}',
+    ],
+)
+def test_planner_rejects_invalid_json_fallback(content):
+    model = make_model()
+
+    primary = model.with_structured_output.return_value
+    fallback = model.bind.return_value
+
+    primary.invoke.side_effect = make_planner_provider_error(
+        400,
+        "tool_use_failed",
+    )
+
+    fallback.invoke.return_value = AIMessage(content=content)
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as captured:
+        propose(planner)
+
+    assert captured.value.code == "invalid_plan"
+
+    primary.invoke.assert_called_once()
+    fallback.invoke.assert_called_once()
+
+
+def test_planner_fallback_cannot_bypass_reset_eligibility():
+    model = make_model()
+
+    primary = model.with_structured_output.return_value
+    fallback = model.bind.return_value
+
+    primary.invoke.side_effect = make_planner_provider_error(
+        400,
+        "json_validate_failed",
+    )
+
+    fallback.invoke.return_value = AIMessage(
+        content=make_reset_proposal().model_dump_json(),
+    )
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as captured:
+        propose(planner)
+
+    assert captured.value.code == "policy_rejected"
+
+    primary.invoke.assert_called_once()
+    fallback.invoke.assert_called_once()
+
+
+def test_planner_fallback_rejects_unknown_evidence_references():
+    model = make_model()
+
+    primary = model.with_structured_output.return_value
+    fallback = model.bind.return_value
+
+    primary.invoke.side_effect = make_planner_provider_error(
+        400,
+        "tool_use_failed",
+    )
+
+    proposal = make_plan()
+    proposal.actions[0].evidence_ids = ["E999"]
+
+    fallback.invoke.return_value = AIMessage(
+        content=proposal.model_dump_json(),
+    )
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as captured:
+        propose(planner)
+
+    assert captured.value.code == "invalid_plan"
+    assert captured.value.detail == "unknown_evidence_reference"
+
+    primary.invoke.assert_called_once()
+    fallback.invoke.assert_called_once()
+
+
+def test_planner_does_not_retry_failed_json_fallback():
+    model = make_model()
+
+    primary = model.with_structured_output.return_value
+    fallback = model.bind.return_value
+
+    primary.invoke.side_effect = make_planner_provider_error(
+        400,
+        "tool_use_failed",
+    )
+
+    fallback.invoke.side_effect = make_planner_provider_error(
+        429,
+        "rate_limit_exceeded",
+    )
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as captured:
+        propose(planner)
+
+    assert captured.value.code == "provider_error"
+    assert captured.value.detail == "http_429"
+
+    primary.invoke.assert_called_once()
+    fallback.invoke.assert_called_once()
+
+
+def test_planner_does_not_fallback_after_structured_correction():
+    model = make_model()
+
+    primary = model.with_structured_output.return_value
+
+    primary.invoke.side_effect = [
+        OutputParserException("Invalid structured output"),
+        make_planner_provider_error(
+            400,
+            "tool_use_failed",
+        ),
+    ]
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as captured:
+        propose(planner)
+
+    assert captured.value.code == "provider_error"
+    assert captured.value.detail == "http_400"
+
+    assert primary.invoke.call_count == 2
+
+    model.bind.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        AIMessage(content=[{"type": "text", "text": "{}"}]),
+    ],
+)
+def test_planner_rejects_unexpected_json_fallback_response(response):
+    model = make_model()
+
+    primary = model.with_structured_output.return_value
+    fallback = model.bind.return_value
+
+    primary.invoke.side_effect = make_planner_provider_error(
+        400,
+        "tool_use_failed",
+    )
+
+    fallback.invoke.return_value = response
+
+    planner = RemediationPlanner(model=model)
+
+    with pytest.raises(RemediationPlanningError) as captured:
+        propose(planner)
+
+    assert captured.value.code == "invalid_plan"
+    assert captured.value.detail == "unexpected_output_type"
+
+    primary.invoke.assert_called_once()
+    fallback.invoke.assert_called_once()
