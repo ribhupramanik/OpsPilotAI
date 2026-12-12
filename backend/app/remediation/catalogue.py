@@ -25,7 +25,11 @@ ACTION_CATALOGUE: Mapping[str, ActionDefinition] = MappingProxyType(
     {
         "check_service_health": ActionDefinition(
             action="check_service_health",
-            description="Inspect the current health of the sandbox service.",
+            description=(
+                "Inspect the current health endpoint of the sandbox service; "
+                "this establishes endpoint responsiveness, "
+                "not historical application health."
+            ),
             risk_level="low",
             changes_state=False,
             requires_approval=False,
@@ -33,7 +37,12 @@ ACTION_CATALOGUE: Mapping[str, ActionDefinition] = MappingProxyType(
         ),
         "inspect_service_metrics": ActionDefinition(
             action="inspect_service_metrics",
-            description="Retrieve operational metrics for the sandbox service.",
+            description=(
+                "Retrieve an execution-time evaluation of target reachability "
+                "and order-request metrics over the preceding 60 seconds, "
+                "including request rate, HTTP 5xx percentage and "
+                "a histogram-based p95 estimate."
+            ),
             risk_level="low",
             changes_state=False,
             requires_approval=False,
@@ -41,7 +50,12 @@ ACTION_CATALOGUE: Mapping[str, ActionDefinition] = MappingProxyType(
         ),
         "inspect_service_logs": ActionDefinition(
             action="inspect_service_logs",
-            description="Retrieve bounded operational logs for the sandbox service.",
+            description=(
+                "Retrieve bounded order-request logs at execution-time evaluation "
+                "using a lookback of up to 60 seconds and a limit of 100 records. "
+                "This provides retrieved log evidence, "
+                "not complete incident history."
+            ),
             risk_level="low",
             changes_state=False,
             requires_approval=False,

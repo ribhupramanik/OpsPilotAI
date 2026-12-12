@@ -1,16 +1,20 @@
 import json
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from groq import APIError
 from langchain_core.exceptions import OutputParserException
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 from langsmith import tracing_context
 from pydantic import ValidationError
 
-from app.agents.llm import provider_error_detail
+from app.agents.llm import (
+    provider_error_detail,
+    structured_output_failure_code,
+)
 from app.agents.schemas import (
     EvidenceRecord,
     IncidentContext,
@@ -30,6 +34,8 @@ from app.remediation.schemas import (
     RemediationProposal,
 )
 
+logger = logging.getLogger("opspilot.remediation")
+
 PlanningErrorCode = Literal[
     "insufficient_evidence",
     "unsupported_service",
@@ -44,6 +50,11 @@ PLANNING_PROMPT = (
     "Generate a structured remediation proposal using the supplied "
     "incident context, investigation report and operational evidence. "
     "Use only actions and targets defined in the supplied action catalogue. "
+    "Do not claim capabilities beyond the supplied action descriptions. "
+    "Execution-time observations do not establish historical health. "
+    "Bounded log retrieval does not provide complete incident history. "
+    "Distinguish actions available for execution "
+    "from additional diagnostic recommendations. "
     "Propose between zero and four unique actions in execution order. "
     "If no appropriate action can be justified, return an empty action list. "
     "For an empty action list, explain the decision in the summary "
@@ -127,12 +138,57 @@ class RemediationPlanner:
         *,
         model: ChatGroq,
     ) -> None:
+        self._raw_model = model
+
         self._model = model.with_structured_output(
             RemediationProposal,
             method="function_calling",
         )
 
         self._policy_engine = RemediationPolicyEngine()
+
+    def _generate_json_fallback(
+        self,
+        *,
+        payload: dict,
+        provider_code: str,
+    ) -> RemediationProposal:
+        logger.info(
+            "Remediation planning JSON fallback: provider_code=%s",
+            provider_code,
+            extra={
+                "event": "remediation_planning_json_fallback",
+            },
+        )
+
+        prompt = (
+            PLANNING_PROMPT + "\nReturn exactly one JSON object conforming "
+            "to the following JSON schema. "
+            "Do not include Markdown fences or explanatory text.\n"
+            + json.dumps(RemediationProposal.model_json_schema())
+        )
+
+        response = self._raw_model.bind(
+            response_format={"type": "json_object"},
+        ).invoke(
+            [
+                SystemMessage(content=prompt),
+                HumanMessage(content=json.dumps(payload)),
+            ],
+        )
+
+        if not isinstance(response, AIMessage) or not isinstance(
+            response.content,
+            str,
+        ):
+            raise RemediationPlanningError(
+                code="invalid_plan",
+                detail="unexpected_output_type",
+            )
+
+        return RemediationProposal.model_validate_json(
+            response.content,
+        )
 
     def propose(
         self,
@@ -214,6 +270,17 @@ class RemediationPlanner:
             with tracing_context(enabled=False):
                 try:
                     result = self._model.invoke(messages)
+
+                except APIError as exc:
+                    fallback_code = structured_output_failure_code(exc)
+
+                    if fallback_code is None:
+                        raise
+
+                    result = self._generate_json_fallback(
+                        payload=payload,
+                        provider_code=fallback_code,
+                    )
 
                 except (OutputParserException, ValidationError):
                     result = self._model.invoke(
