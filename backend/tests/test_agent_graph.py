@@ -1057,6 +1057,17 @@ def test_agent_recovers_from_report_generation_failure(
         fallback_messages[1].content
     )
 
+    payload = json.loads(fallback_messages[1].content)
+
+    assert "measurement_context" in payload
+
+    assert (
+        payload["measurement_context"]["continuous_incident_coverage_established"]
+        is False
+    )
+
+    assert set(payload["measurement_context"]["evidence_windows"]) == {"E1", "E2"}
+
     assert "JSON" in fallback_messages[0].content
 
     for field in InvestigationReport.model_fields:
@@ -1356,4 +1367,179 @@ def test_report_prompt_distinguishes_measurement_types():
 
     assert (
         "Do not treat histogram quantiles as exact request durations" in REPORT_PROMPT
+    )
+
+
+@pytest.mark.parametrize(
+    "incident_span_seconds",
+    [
+        3600,
+        30,
+        0,
+    ],
+)
+def test_report_payload_distinguishes_incident_and_measurement_windows(
+    incident_context,
+    dependencies,
+    incident_span_seconds,
+):
+    context = incident_context.model_copy(
+        update={
+            "first_observed_at": (
+                OBSERVED_AT - timedelta(seconds=incident_span_seconds)
+            ),
+        },
+    )
+
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        request_tool("get_logs", "call-2"),
+    ]
+
+    result = dependencies.agent.investigate(context)
+
+    messages = dependencies.report_model.invoke.call_args.args[0]
+
+    payload = json.loads(messages[1].content)
+
+    measurement_context = payload["measurement_context"]
+
+    assert (
+        measurement_context["incident_observation_span_seconds"]
+        == incident_span_seconds
+    )
+
+    assert measurement_context["continuous_incident_coverage_established"] is False
+
+    windows = measurement_context["evidence_windows"]
+
+    assert set(windows) == {"E1", "E2", "E3"}
+
+    assert windows["E1"] == {
+        "kind": "instant_reachability",
+        "evaluated_at": OBSERVED_AT.isoformat(),
+    }
+
+    assert windows["E2"] == {
+        "kind": "metric_lookback",
+        "evaluated_at": OBSERVED_AT.isoformat(),
+        "query_start_at": (OBSERVED_AT - timedelta(seconds=60)).isoformat(),
+        "lookback_seconds": 60,
+    }
+
+    assert windows["E3"] == {
+        "kind": "bounded_log_retrieval",
+        "evaluated_at": OBSERVED_AT.isoformat(),
+        "query_start_at": (OBSERVED_AT - timedelta(seconds=60)).isoformat(),
+        "lookback_seconds": 60,
+        "retrieval_limit": 100,
+    }
+
+    assert payload["evidence"] == [
+        record.model_dump(mode="json") for record in result["evidence"]
+    ]
+
+
+def test_report_measurement_windows_use_individual_evidence_timestamps(
+    incident_context,
+    dependencies,
+):
+    logs_observed_at = OBSERVED_AT + timedelta(milliseconds=8)
+
+    dependencies.tools.get_logs.return_value = ToolResult(
+        status="available",
+        observations=(
+            EvidenceObservation(
+                source="loki",
+                observed_at=logs_observed_at,
+                summary="47 order-request log records",
+            ),
+        ),
+        limitations=(),
+    )
+
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        request_tool("get_logs", "call-2"),
+    ]
+
+    dependencies.agent.investigate(incident_context)
+
+    messages = dependencies.report_model.invoke.call_args.args[0]
+
+    payload = json.loads(messages[1].content)
+
+    windows = payload["measurement_context"]["evidence_windows"]
+
+    assert windows["E2"]["evaluated_at"] == OBSERVED_AT.isoformat()
+
+    assert windows["E3"]["evaluated_at"] == logs_observed_at.isoformat()
+
+    assert (
+        windows["E3"]["query_start_at"]
+        == (logs_observed_at - timedelta(seconds=60)).isoformat()
+    )
+
+
+def test_report_measurement_context_covers_all_supported_metrics(
+    incident_context,
+    dependencies,
+):
+    dependencies.tools.get_metrics.return_value = ToolResult(
+        status="available",
+        observations=tuple(
+            EvidenceObservation(
+                source="prometheus",
+                observed_at=OBSERVED_AT,
+                summary=summary,
+            )
+            for summary in (
+                "availability=1",
+                "request_rate=0.8 requests/s",
+                "error_rate_percent=0%",
+                "p95_latency_seconds=1.475 s",
+                "unknown_metric=10",
+            )
+        ),
+        limitations=(),
+    )
+
+    dependencies.reasoning_model.invoke.side_effect = [
+        request_tool("get_metrics", "call-1"),
+        AIMessage(content="Sufficient operational evidence collected"),
+    ]
+
+    dependencies.agent.investigate(incident_context)
+
+    messages = dependencies.report_model.invoke.call_args.args[0]
+
+    payload = json.loads(messages[1].content)
+
+    windows = payload["measurement_context"]["evidence_windows"]
+
+    assert windows["E1"]["kind"] == "instant_reachability"
+
+    for evidence_id in ("E2", "E3", "E4"):
+        assert windows[evidence_id]["kind"] == "metric_lookback"
+        assert windows[evidence_id]["lookback_seconds"] == 60
+
+    assert windows["E5"] == {
+        "kind": "unknown",
+        "evaluated_at": OBSERVED_AT.isoformat(),
+    }
+
+
+def test_report_prompt_requires_explicit_measurement_scope():
+    assert "Use measurement_context as the authoritative query scope" in REPORT_PROMPT
+
+    assert "Describe the measurement window explicitly in the summary" in REPORT_PROMPT
+
+    assert (
+        "Normal histogram interpolation is not an instrumentation fault"
+        in REPORT_PROMPT
+    )
+
+    assert (
+        "Do not present unsupported mechanisms as evidence-supported hypotheses"
+        in REPORT_PROMPT
     )
