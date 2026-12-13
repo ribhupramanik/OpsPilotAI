@@ -69,7 +69,6 @@ describe("OpsPilotAI application shell", () => {
     ["/incidents", "Incidents", "Incidents"],
     ["/investigations", "Investigations", "Investigations"],
     ["/remediation", "Remediation", "Remediation"],
-    ["/recovery", "Recovery", "Recovery"],
   ])(
     "renders the correct workspace for %s",
     (path, heading, label) => {
@@ -126,4 +125,36 @@ describe("OpsPilotAI application shell", () => {
       screen.getByText("Not connected"),
     ).toBeInTheDocument();
   });
+
+it("does not expose an unfinished recovery workspace", () => {
+  render(
+    <MemoryRouter>
+      <App />
+    </MemoryRouter>,
+  );
+
+  const navigation = screen.getByRole("navigation", {
+    name: "Main navigation",
+  });
+
+  expect(
+    within(navigation).queryByRole("link", { name: "Recovery" }),
+  ).not.toBeInTheDocument();
+});
+
+it("redirects the legacy recovery route to remediation", async () => {
+  render(
+    <MemoryRouter initialEntries={["/recovery"]}>
+      <App />
+    </MemoryRouter>,
+  );
+
+  expect(
+    await screen.findByRole("heading", { name: "Remediation" }),
+  ).toBeInTheDocument();
+
+  expect(
+    screen.getByRole("link", { name: "Remediation" }),
+  ).toHaveAttribute("aria-current", "page");
+});
 });

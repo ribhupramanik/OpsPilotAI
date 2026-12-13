@@ -6,7 +6,6 @@ import InvestigationResultPage from "./pages/InvestigationResultPage";
 import OverviewPage from "./pages/OverviewPage";
 import RemediationResultPage from "./pages/RemediationResultPage";
 import RemediationPage from "./pages/RemediationPage";
-import WorkspacePage from "./pages/WorkspacePage";
 import { OperatorSessionProvider } from "./features/auth/OperatorSessionProvider";
 import InvestigationsPage from "./pages/InvestigationsPage";
 import RemediationReviewPage from "./pages/RemediationReviewPage";
@@ -52,12 +51,7 @@ export default function App() {
 
           <Route
             path="recovery"
-            element={
-              <WorkspacePage
-                title="Recovery"
-                description="Track execution progress, recovery attempts and independent verification."
-              />
-            }
+            element={<Navigate to="/remediation" replace />}
           />
 
           <Route path="*" element={<Navigate to="/" replace />} />
