@@ -12,11 +12,10 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App";
 import { ApiError } from "../../lib/api/client";
-import {
-  getIncident,
-  listIncidents,
-} from "../../lib/api/endpoints";
+import { getIncident, listIncidents } from "../../lib/api/endpoints";
 import type { Incident, IncidentListResponse } from "../../lib/api/schemas";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import RecentIncidents from "../dashboard/RecentIncidents";
 
 vi.mock("../../lib/api/endpoints", () => ({
   getIncident: vi.fn(),
@@ -723,7 +722,7 @@ describe("Incident Explorer", () => {
     ).toBeDisabled();
   });
 
-    it("provides detail navigation for every incident", async () => {
+  it("provides detail navigation for every incident", async () => {
     renderExplorer();
 
     await connectOperator();
@@ -737,10 +736,7 @@ describe("Incident Explorer", () => {
         within(table).getByRole("link", {
           name: incident.title,
         }),
-      ).toHaveAttribute(
-        "href",
-        `/incidents/${incident.id}`,
-      );
+      ).toHaveAttribute("href", `/incidents/${incident.id}`);
     }
   });
 
@@ -763,15 +759,55 @@ describe("Incident Explorer", () => {
       await screen.findByRole("link", {
         name: incidents[1].title,
       }),
-    ).toHaveAttribute(
-      "href",
-      `/incidents/${incidents[1].id}`,
-    );
+    ).toHaveAttribute("href", `/incidents/${incidents[1].id}`);
 
     expect(
       screen.queryByRole("link", {
         name: incidents[0].title,
       }),
     ).not.toBeInTheDocument();
+  });
+
+  it("uses consistent severity and status indicators in recent incidents", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+          gcTime: 0,
+        },
+      },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <RecentIncidents token={validToken} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const table = await screen.findByRole("table");
+
+    for (const incident of incidents) {
+      const row = within(table).getByRole("row", {
+        name: new RegExp(incident.title),
+      });
+
+      const severity =
+        incident.severity.charAt(0).toUpperCase() + incident.severity.slice(1);
+
+      const status =
+        incident.status.charAt(0).toUpperCase() + incident.status.slice(1);
+
+      expect(within(row).getByText(severity)).toHaveAttribute(
+        "data-severity",
+        incident.severity,
+      );
+
+      expect(within(row).getByText(status)).toHaveAttribute(
+        "data-status",
+        incident.status,
+      );
+    }
   });
 });

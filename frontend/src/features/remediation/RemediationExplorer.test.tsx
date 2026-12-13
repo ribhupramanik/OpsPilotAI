@@ -194,23 +194,18 @@ describe("Remediation Explorer", () => {
       name: "Remediation history",
     });
 
-    for (const heading of [
+    expect(
+      within(table)
+        .getAllByRole("columnheader")
+        .map((heading) => heading.textContent?.trim()),
+    ).toEqual([
       "Incident",
-      "Service",
       "Outcome",
       "Risk",
       "State change",
       "Approval requirement",
-      "Model",
       "Created at",
-      "Result",
-    ]) {
-      expect(
-        within(table).getByRole("columnheader", {
-          name: heading,
-        }),
-      ).toBeInTheDocument();
-    }
+    ]);
 
     for (const attempt of attempts) {
       const row = within(table).getByRole("row", {
@@ -227,8 +222,14 @@ describe("Remediation Explorer", () => {
         within(row).getByText("2026-12-09 04:55:00 UTC"),
       ).toBeInTheDocument();
 
+      const incidentCell = within(row).getAllByRole("cell")[0];
+
       expect(
-        within(row).getByRole("link", {
+        within(incidentCell).getByText(attempt.service_name),
+      ).toBeInTheDocument();
+
+      expect(
+        within(incidentCell).getByRole("link", {
           name: "View remediation attempt",
         }),
       ).toHaveAttribute("href", `/remediation/${attempt.id}`);
