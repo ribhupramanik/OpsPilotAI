@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+cd "$ROOT"
+
+COMPOSE_FILES=(
+    -f compose.yaml
+    -f compose.database.yaml
+    -f compose.migrations.yaml
+    -f compose.redis.yaml
+    -f compose.demo.yaml
+    -f compose.prometheus.yaml
+    -f compose.loki.yaml
+    -f compose.alloy.yaml
+    -f compose.grafana.yaml
+    -f compose.runtime.yaml
+)
+
+compose() {
+    docker compose \
+        --project-name opspilot \
+        --env-file "$ROOT/.env" \
+        "${COMPOSE_FILES[@]}" \
+        "$@"
+}
+
+usage() {
+    printf '%s\n' \
+        "Usage: ./opspilot <command>" \
+        "" \
+        "Commands:" \
+        "  build [--no-cache]  Build backend image" \
+        "  start               Build and start the stack" \
+        "  stop                Stop services and preserve data" \
+        "  status              Show container status" \
+        "  logs [service]      Show recent container logs" \
+        "  help                Show available commands"
+}
+
+invalid_command() {
+    usage >&2
+    exit 2
+}
+
+command="${1:-help}"
+
+if [ "$#" -gt 0 ]; then
+    shift
+fi
+
+case "$command" in
+    build)
+        if [ "$#" -eq 0 ]; then
+            compose build api
+        elif [ "$#" -eq 1 ] && [ "$1" = "--no-cache" ]; then
+            compose build --no-cache api
+        else
+            invalid_command
+        fi
+        ;;
+    start)
+        [ "$#" -eq 0 ] || invalid_command
+
+        compose config --quiet
+        compose build api
+        compose up -d --no-build --wait --wait-timeout 120
+        ;;
+    stop)
+        [ "$#" -eq 0 ] || invalid_command
+
+        compose stop
+        ;;
+    status)
+        [ "$#" -eq 0 ] || invalid_command
+
+        compose ps -a
+        ;;
+    logs)
+        if [ "$#" -eq 0 ]; then
+            compose logs --tail 100
+        elif [ "$#" -eq 1 ] && [[ "$1" != -* ]]; then
+            compose logs --tail 100 -- "$1"
+        else
+            invalid_command
+        fi
+        ;;
+    help|-h|--help)
+        [ "$#" -eq 0 ] || invalid_command
+
+        usage
+        ;;
+    *)
+        invalid_command
+        ;;
+esac
