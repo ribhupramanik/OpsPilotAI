@@ -162,55 +162,45 @@ export default function RemediationExplorer({
             <div className="flex min-h-72 flex-col items-center justify-center gap-3 p-6 text-center">
               <Inbox className="h-9 w-9 text-muted" />
 
-              <p className="text-sm font-medium">No remediation attempts found.</p>
+              <p className="text-sm font-medium">
+                No remediation attempts found.
+              </p>
 
               <p className="max-w-sm text-xs leading-relaxed text-muted">
-                No persisted remediation attempts match the selected filters
-                and page.
+                No persisted remediation attempts match the selected filters and
+                page.
               </p>
             </div>
           ) : (
             <div className="overflow-x-auto">
               <table
                 aria-label="Remediation history"
-                className="w-full min-w-320 text-left"
+                className="w-full min-w-[720px] text-left"
               >
                 <thead className="border-b border-border bg-background/40">
                   <tr className="text-xs font-medium text-muted">
-                    <th scope="col" className="px-6 py-4">
+                    <th scope="col" className="px-5 py-4">
                       Incident
                     </th>
 
-                    <th scope="col" className="px-4 py-4">
-                      Service
-                    </th>
-
-                    <th scope="col" className="px-4 py-4">
+                    <th scope="col" className="px-3 py-4">
                       Outcome
                     </th>
 
-                    <th scope="col" className="px-4 py-4">
+                    <th scope="col" className="px-3 py-4">
                       Risk
                     </th>
 
-                    <th scope="col" className="px-4 py-4">
+                    <th scope="col" className="px-3 py-4">
                       State change
                     </th>
 
-                    <th scope="col" className="px-4 py-4">
+                    <th scope="col" className="px-3 py-4">
                       Approval requirement
                     </th>
 
-                    <th scope="col" className="px-4 py-4">
-                      Model
-                    </th>
-
-                    <th scope="col" className="px-4 py-4">
+                    <th scope="col" className="px-5 py-4">
                       Created at
-                    </th>
-
-                    <th scope="col" className="px-6 py-4">
-                      Result
                     </th>
                   </tr>
                 </thead>
@@ -221,19 +211,26 @@ export default function RemediationExplorer({
                       key={attempt.id}
                       className="transition-colors hover:bg-surface-raised/50"
                     >
-                      <td className="max-w-72 px-6 py-5">
+                      <td className="max-w-64 px-5 py-4">
                         <p className="break-words text-sm font-medium text-foreground">
                           {attempt.incident_title}
                         </p>
-                      </td>
 
-                      <td className="px-4 py-5">
-                        <span className="text-xs text-muted">
+                        <p className="mt-1 text-xs text-muted">
                           {attempt.service_name}
-                        </span>
+                        </p>
+
+                        <Link
+                          to={`/remediation/${attempt.id}`}
+                          aria-label="View remediation attempt"
+                          className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-accent transition-colors hover:text-foreground"
+                        >
+                          View attempt
+                          <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
+                        </Link>
                       </td>
 
-                      <td className="px-4 py-5">
+                      <td className="px-3 py-4">
                         <span
                           data-status={attempt.status}
                           className="inline-flex whitespace-nowrap rounded-md border border-border px-2.5 py-1 text-xs font-medium data-[status=planned]:border-success/20 data-[status=planned]:bg-success/10 data-[status=planned]:text-success data-[status=abstained]:border-warning/20 data-[status=abstained]:bg-warning/10 data-[status=abstained]:text-warning data-[status=failed]:border-danger/20 data-[status=failed]:bg-danger/10 data-[status=failed]:text-danger"
@@ -242,7 +239,7 @@ export default function RemediationExplorer({
                         </span>
                       </td>
 
-                      <td className="px-4 py-5">
+                      <td className="px-3 py-4">
                         <span
                           data-risk={attempt.risk_level ?? "unavailable"}
                           className="whitespace-nowrap text-xs font-medium text-muted data-[risk=low]:text-success data-[risk=medium]:text-warning data-[risk=high]:text-danger"
@@ -253,7 +250,7 @@ export default function RemediationExplorer({
                         </span>
                       </td>
 
-                      <td className="px-4 py-5">
+                      <td className="px-3 py-4">
                         <span className="whitespace-nowrap text-xs text-muted">
                           {attempt.changes_state === null
                             ? "Unavailable"
@@ -263,10 +260,10 @@ export default function RemediationExplorer({
                         </span>
                       </td>
 
-                      <td className="px-4 py-5">
+                      <td className="px-3 py-4">
                         <span
                           data-required={attempt.requires_approval}
-                          className="whitespace-nowrap text-xs font-medium text-muted data-[required=true]:text-warning"
+                          className="text-xs font-medium text-muted data-[required=true]:text-warning"
                         >
                           {attempt.requires_approval === null
                             ? "Unavailable"
@@ -276,29 +273,17 @@ export default function RemediationExplorer({
                         </span>
                       </td>
 
-                      <td className="px-4 py-5">
-                        <span className="font-mono text-xs text-muted">
-                          {attempt.model_name}
-                        </span>
-                      </td>
-
-                      <td className="px-4 py-5">
+                      <td className="px-5 py-4">
                         <time
                           dateTime={attempt.created_at}
-                          className="whitespace-nowrap text-xs tabular-nums text-muted"
+                          className="text-xs tabular-nums text-muted"
                         >
                           {formatTimestamp(attempt.created_at)}
                         </time>
-                      </td>
 
-                      <td className="px-6 py-5">
-                        <Link
-                          to={`/remediation/${attempt.id}`}
-                          className="inline-flex items-center gap-2 whitespace-nowrap text-xs font-medium text-accent transition-colors hover:text-foreground"
-                        >
-                          View remediation attempt
-                          <ArrowUpRight className="h-4 w-4" />
-                        </Link>
+                        <p className="mt-1 break-all font-mono text-xs text-muted">
+                          {attempt.model_name}
+                        </p>
                       </td>
                     </tr>
                   ))}
