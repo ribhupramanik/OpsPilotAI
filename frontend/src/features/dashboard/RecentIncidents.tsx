@@ -116,13 +116,19 @@ export default function RecentIncidents({ token }: RecentIncidentsProps) {
                   </td>
 
                   <td className="px-6 py-4">
-                    <span className="inline-flex rounded-md border border-border bg-background px-2.5 py-1 text-xs text-foreground">
+                    <span
+                      data-severity={incident.severity}
+                      className="inline-flex rounded-md border border-border bg-background px-2.5 py-1 text-xs text-foreground data-[severity=critical]:border-danger/20 data-[severity=critical]:bg-danger/10 data-[severity=critical]:text-danger data-[severity=high]:border-warning/20 data-[severity=high]:bg-warning/10 data-[severity=high]:text-warning data-[severity=medium]:text-muted data-[severity=low]:text-accent"
+                    >
                       {formatLabel(incident.severity)}
                     </span>
                   </td>
 
                   <td className="px-6 py-4">
-                    <span className="inline-flex rounded-md border border-border bg-background px-2.5 py-1 text-xs text-foreground">
+                    <span
+                      data-status={incident.status}
+                      className="inline-flex rounded-md border border-border bg-background px-2.5 py-1 text-xs text-foreground data-[status=open]:border-danger/20 data-[status=open]:bg-danger/10 data-[status=open]:text-danger data-[status=investigating]:border-accent/20 data-[status=investigating]:bg-accent/10 data-[status=investigating]:text-accent data-[status=resolved]:border-success/20 data-[status=resolved]:bg-success/10 data-[status=resolved]:text-success"
+                    >
                       {formatLabel(incident.status)}
                     </span>
                   </td>

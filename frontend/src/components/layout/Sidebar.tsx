@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   BrainCircuit,
   LayoutDashboard,
-  RefreshCw,
   ShieldCheck,
 } from "lucide-react";
 import { NavLink } from "react-router-dom";
@@ -29,11 +28,6 @@ const navigation = [
     label: "Remediation",
     path: "/remediation",
     icon: ShieldCheck,
-  },
-  {
-    label: "Recovery",
-    path: "/recovery",
-    icon: RefreshCw,
   },
 ];
 
