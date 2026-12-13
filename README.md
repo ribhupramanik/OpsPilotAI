@@ -28,6 +28,30 @@ Unlike a monitoring dashboard that only reports alerts, OpsPilotAI connects dete
 - **Operator console:** React and TypeScript UI for dashboard metrics, incidents, investigation history, remediation review, execution results and recovery evidence.
 - **Reproducible local infrastructure:** Docker Compose, Alembic migrations, a tested lifecycle CLI, restricted service credentials and automated quality checks.
 
+## Application Showcase
+
+### Operator Console
+
+![OpsPilotAI operations overview](docs/screenshots/overview.png)
+
+The operator console provides a unified view of operational incidents, AI investigations, remediation proposals and recovery status.
+
+### Verified Recovery
+
+![Independent recovery verification](docs/screenshots/recovery.png)
+
+In a controlled high-latency sandbox incident, OpsPilotAI successfully executed all four approved actions and independently verified recovery.
+
+| Metric | Before remediation | After remediation |
+|---|---:|---:|
+| P95 request latency | 1,475 ms | 4.75 ms |
+| Request throughput | 0.80 req/s | 3.93 req/s |
+| HTTP error rate | 0% | 0% |
+
+The observed P95 latency reduction was approximately **99.68%** in this controlled sandbox run. These results are not production performance benchmarks.
+
+**[View the complete application screenshot gallery](docs/screenshots/README.md)** — including AI investigation, Prometheus and Loki evidence, fingerprint-bound authorization, conditional fault reset and Grafana observability.
+
 ## Quick start
 
 ### Prerequisites
